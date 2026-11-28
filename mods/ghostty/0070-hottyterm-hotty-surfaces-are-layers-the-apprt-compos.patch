@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Fri, 27 Nov 2026 20:30:12 +0100
-Subject: [PATCH 70/73] hottyterm: hotty surfaces are layers the apprt
+Subject: [PATCH 70/75] hottyterm: hotty surfaces are layers the apprt
  composites
 
 A surface placed above the text on the active screen is a layer: its

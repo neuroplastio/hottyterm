@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 28 Nov 2026 23:41:26 +0100
+Subject: [PATCH 75/75] hottyterm: a delta goes in through the inlet while a
+ paint has the host
+
+The stream thread waited for the paint thread on every hotty command it
+parsed while a paint ran. hotty-blitz's inlet takes a chunk or a delta
+without the host (queued for a surface rendering away, or held for the
+host's next call or render); only a command the inlet holds for the
+host still waits for it. No lines in upstream files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index b7f3dcc00..9d89412d5 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -633,6 +633,7 @@ test "Hotty.trace: SIGTERM is sent again to the process, past a thread that bloc
+ // --- hotty-blitz C ABI -----------------------------------------------------
+ 
+ pub const Host = opaque {};
++pub const Inlet = opaque {};
+ 
+ pub const Config = extern struct {
+     cell_w: u32,
+@@ -685,7 +686,10 @@ const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, us
+ extern fn hotty_host_new(cfg: *const Config) ?*Host;
+ extern fn hotty_host_free(h: *Host) void;
+ extern fn hotty_host_configure(h: *Host, cfg: *const Config) void;
+-extern fn hotty_host_osc(h: *Host, body: [*]const u8, len: usize, fx: *const Effects) void;
++extern fn hotty_host_osc(h: *Host, body: ?[*]const u8, len: usize, fx: *const Effects) void;
++extern fn hotty_host_inlet(h: *const Host) ?*Inlet;
++extern fn hotty_inlet_free(i: *Inlet) void;
++extern fn hotty_inlet_osc(i: *const Inlet, body: [*]const u8, len: usize) bool;
+ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+@@ -903,6 +907,9 @@ pub const Hotty = struct {
+     alloc: Allocator,
+     settings: Settings = .{},
+     host: ?*Host = null,
++    /// The host's inlet: a command from the stream while a paint has the
++    /// host goes in through it, and waits for the host only if it must.
++    inlet: ?*Inlet = null,
+     /// Surface name (owned) → its image.
+     placed: std.StringHashMapUnmanaged(Placed) = .empty,
+     /// The view's top left at the renderer's last frame (`viewMoved`).
+@@ -1137,6 +1144,8 @@ pub const Hotty = struct {
+         // The host first: once it is freed, no fetching thread calls `wake`.
+         if (self.host) |h| hotty_host_free(h);
+         self.host = null;
++        if (self.inlet) |i| hotty_inlet_free(i);
++        self.inlet = null;
+         if (self.wakeup) |*w| w.deinit();
+         self.wakeup = null;
+         self.setLink(null);
+@@ -1418,6 +1427,7 @@ pub const Hotty = struct {
+         const cfg = self.config(t);
+         self.host = hotty_host_new(&cfg);
+         if (self.host) |h| {
++            self.inlet = hotty_host_inlet(h);
+             // The pointer passes through what a surface does not take
+             // (SPEC §9.3): `hit` asks the surface.
+             hotty_host_set_passthrough(h, true);
+@@ -1479,12 +1489,19 @@ pub const Hotty = struct {
+             return;
+         }
+         const t: *terminal.Terminal = handler.terminal;
++        const body = value.content[osc_prefix.len..];
++        // While a paint has the host, a chunk, or a delta for a surface
++        // rendering away, goes in without it; a command it holds waits.
++        var held = false;
++        if (self.painting) if (self.inlet) |i| {
++            if (hotty_inlet_osc(i, body.ptr, body.len)) return;
++            held = true;
++        };
+         const h = self.ensureHost(t) orelse return;
+         // `a=edit` is the screen's the program is on now.
+         self.syncScreen(t);
+-        const body = value.content[osc_prefix.len..];
+         const fx = self.effects();
+-        hotty_host_osc(h, body.ptr, body.len, &fx);
++        hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
+         self.apply(t);
+         // No render to queue: Termio queued one when this output arrived,
+         // and the renderer draws it once the parse lets go of the lock,
