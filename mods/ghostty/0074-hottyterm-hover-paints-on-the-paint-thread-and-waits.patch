@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 28 Nov 2026 17:15:30 +0100
+Subject: [PATCH] hottyterm: hover paints on the paint thread, and waits for no
+ paint
+
+A mouse move over a surface painted it inline on the app's thread with
+the terminal's lock held, after waiting out any paint under way: on a
+surface that animates, two whole paints per move, the renderer and the
+frame clock waiting on both. A move now hands hover to the paint thread
+as a finger's move does (pending_hover, takePending), and hover's
+restyle is painted there (inputPaint).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 29 ++++++++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 6904748a..b7f3dcc0 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -977,6 +977,10 @@ pub const Hotty = struct {
+     /// surface took (`wheel_took`).
+     pending_move: ?struct { px: f64, py: f64, mods: u32 } = null,
+     pending_wheel: ?struct { px: f64, py: f64, dx: f64, dy: f64, mods: u32 } = null,
++    /// The latest mouse move with no button held, for hover: a move that
++    /// came while the paint thread had the host waits for it here, rather
++    /// than the app's thread waiting out the paint.
++    pending_hover: ?struct { px: f64, py: f64, mods: u32 } = null,
+     /// What the host said of the gesture's last move and scroll.
+     touch_last: Touch = .cells,
+     wheel_took: bool = false,
+@@ -3007,6 +3011,16 @@ pub const Hotty = struct {
+     /// A captured surface gets moves even outside its placement. With no
+     /// capture, the topmost surface under the pointer gets hover.
+     fn pointer(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, mods: u32) bool {
++        // A paint under way: hover waits for the paint thread, which hands
++        // the latest move over before its next paint (`takePending`). The
++        // pointer counts as over the surface it was last over.
++        if (self.painting and self.paint_thread != null and !self.taking and
++            self.captured_buttons.empty() and !self.program_hold)
++        {
++            self.pending_hover = .{ .px = px, .py = py, .mods = mods };
++            self.paint_wanted = true;
++            return self.hover_len > 0;
++        }
+         self.wheel_took = false;
+         self.shape = null;
+         self.setLink(null);
+@@ -3039,8 +3053,13 @@ pub const Hotty = struct {
+                 self.setLink(if (hotty_host_hyperlink(h, name.ptr)) |u| std.mem.span(u) else null);
+             }
+         }
+-        if (self.render(t)) self.drew = true;
+-        self.schedule(t);
++        // Hover's restyle is painted by the paint thread, not here with the
++        // lock held: on a surface that animates that is a whole paint, and
++        // the renderer and the app's thread would wait it out.
++        if (captured) {
++            if (self.render(t)) self.drew = true;
++        } else self.inputPaint(t, h);
++        if (!self.taking) self.schedule(t);
+         return captured or target != null;
+     }
+ 
+@@ -3182,11 +3201,15 @@ pub const Hotty = struct {
+     /// The caller holds the lock and has the host; what it changed is
+     /// painted next, by the paint thread.
+     fn takePending(self: *Hotty) void {
+-        if (self.pending_move == null and self.pending_wheel == null) return;
++        if (self.pending_move == null and self.pending_wheel == null and self.pending_hover == null) return;
+         if (self.taking) return;
+         const t = self.streamHandler().terminal;
+         self.taking = true;
+         defer self.taking = false;
++        if (self.pending_hover) |m| {
++            self.pending_hover = null;
++            _ = self.pointer(t, m.px, m.py, m.mods);
++        }
+         if (self.pending_move) |m| {
+             self.pending_move = null;
+             _ = self.touch(t, .move, m.px, m.py, m.mods, false);
