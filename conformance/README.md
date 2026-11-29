@@ -1,5 +1,5 @@
 The unchanged hotty conformance vectors from `neuroplastio/hotty` tag
-`v0.8.0`, commit `ed985a74af914a0c4af46cce137184d03b67301a`.
+`v0.10.0`, commit `bb7ec84a6e653e4d50fce7a2accc3905d347f704`.
 They are licensed under [Apache-2.0](LICENSE-APACHE), as the spec states.
 The format is described by that tag's `conformance/README.md`.
 
@@ -9,7 +9,7 @@ runs both hit vectors from this snapshot through a real hottyterm PTY,
 including quiet suppression, request numbers and replies. It needs HOTTY_DIR
 for the Python wire client. With an output directory and `versions` as
 its second argument, it runs the three query negotiation vectors instead,
-including 0.7 compatibility and EVERSION.
+including 0.9 compatibility and EVERSION.
 
 `scripts/reduced-motion-check.sh` tests the GTK preference and idle repaint; `probe-macos.yml`'s `reduced_motion` mode tests
 the macOS preference on its disposable runner.
