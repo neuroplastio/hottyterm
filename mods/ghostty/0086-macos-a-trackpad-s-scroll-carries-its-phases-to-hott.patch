@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 22:57:38 +0100
+Subject: [PATCH 86/88] macos: a trackpad's scroll carries its phases to
+ hotty-blitz
+
+scrollWheel tells hotty.zig the scroll's NSEventPhase and momentum phase
+before it hands the scroll on, through hottyterm_surface_scroll_phase. A
+trackpad's scroll reaches hotty-blitz with a begin, updates and an end,
+with the fingers' velocity at the end from its last 100 ms, then the
+platform's momentum as such; a wheel's notches have none.
+
+Upstream lines: one added in include/ghostty.h, two in
+macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift, four in
+src/apprt/embedded.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/ghostty.h                             |  1 +
+ .../Surface View/SurfaceView_AppKit.swift     |  2 +
+ src/apprt/embedded.zig                        |  4 ++
+ src/termio/hotty.zig                          | 57 +++++++++++++++++--
+ 4 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 46fe2cf68..20e671df0 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1239,6 +1239,7 @@ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
+                                                  ghostty_input_mouse_state_e,
+                                                  ghostty_input_mouse_button_e,
+                                                  ghostty_input_mods_e);
++GHOSTTY_API void hottyterm_surface_scroll_phase(ghostty_surface_t, uint32_t, uint32_t);
+ GHOSTTY_API bool hottyterm_surface_control_click(ghostty_surface_t,
+                                                 ghostty_input_mouse_state_e,
+                                                 double, double, ghostty_input_mods_e);
+diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
+index acdc10fde..d8f640f60 100644
+--- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
++++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
+@@ -1140,6 +1140,8 @@ extension Ghostty {
+                 y: y,
+                 mods: .init(precision: precision, momentum: .init(event.momentumPhase))
+             )
++            // hottyterm: the scroll's phases go with it to HOTTY.
++            if let surface { hottyterm_surface_scroll_phase(surface, UInt32(event.phase.rawValue), UInt32(event.momentumPhase.rawValue)) }
+             surfaceModel.sendMouseScroll(scrollEvent)
+         }
+ 
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 0b326d1cf..7f6596d65 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2185,6 +2185,10 @@ pub const CAPI = struct {
+         );
+     }
+ 
++    export fn hottyterm_surface_scroll_phase(surface: *Surface, phase: u32, momentum: u32) void {
++        @import("../termio/hotty.zig").appKitScrollPhase(&surface.core_surface, phase, momentum);
++    }
++
+     export fn hottyterm_surface_control_click(surface: *Surface, action: input.MouseButtonState, x: f64, y: f64, mods: c_int) bool {
+         const pos = surface.cursorPosToPixels(.{ .x = @floatCast(x), .y = @floatCast(y) }) catch return false;
+         surface.cursor_pos = pos;
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 12c7af42c..ce249d5a4 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1118,6 +1118,9 @@ pub const Hotty = struct {
+     /// The scroll the apprt hands Surface.scrollCallback next is a
+     /// finger's pan, the terminal's (`touchPans`): its phase.
+     pan: ?ScrollPhase = null,
++    /// The phase the platform gave the scroll it hands
++    /// Surface.scrollCallback next (AppKit's, `appKitScrollPhase`).
++    next_phase: ?ScrollPhase = null,
+     /// The surface a touchpad's pinch began over, which has it to its end
+     /// (`pinch`); empty for none, or one the terminal has. The angle it
+     /// has turned since, in degrees.
+@@ -4895,11 +4898,14 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+ }
+ 
+ /// What Surface.scrollCallback's offsets are to the host: a finger's pan
+-/// the apprt said comes (`pan`), else a touchpad's precise scroll or a
+-/// wheel's notches, with the platform's momentum where it says.
++/// the apprt said comes (`pan`), else a touchpad's precise scroll, with the
++/// phase the platform gave it (`next_phase`) and the fingers' velocity at
++/// its end, or a wheel's notches.
+ fn scrollOf(hs: *Hotty, m: anytype, xoff: f64, yoff: f64, scroll_mods: input.ScrollMods, mods: u32) Scroll {
+     const pan = hs.pan;
+     hs.pan = null;
++    const said = hs.next_phase;
++    hs.next_phase = null;
+     if (!scroll_mods.precision) return .{
+         .kind = .mouse,
+         .dx = -xoff,
+@@ -4908,12 +4914,22 @@ fn scrollOf(hs: *Hotty, m: anytype, xoff: f64, yoff: f64, scroll_mods: input.Scr
+         .mods = mods,
+     };
+     const k: f64 = hs.css_scale;
++    const dx = -xoff;
++    const dy = -yoff * m.precision;
++    if (pan) |p| return .{ .kind = .touch, .dx = dx / k, .dy = dy / k, .precise = true, .phase = p, .mods = mods };
++    if (said) |p| {
++        if (p == .begin) hs.swipe = null;
++        const ms: u32 = @truncate(@as(u96, @bitCast(@divFloor(std.Io.Timestamp.now(global.io(), .awake).nanoseconds, std.time.ns_per_ms))));
++        var sc = hs.swipeScroll(ms, dx, dy, p == .end, mods);
++        if (p != .end) sc.phase = p;
++        return sc;
++    }
+     return .{
+-        .kind = if (pan != null) .touch else .touchpad,
+-        .dx = -xoff / k,
+-        .dy = -yoff * m.precision / k,
++        .kind = .touchpad,
++        .dx = dx / k,
++        .dy = dy / k,
+         .precise = true,
+-        .phase = if (pan) |p| p else switch (scroll_mods.momentum) {
++        .phase = switch (scroll_mods.momentum) {
+             .began, .changed, .stationary => .momentum,
+             else => .none,
+         },
+@@ -4921,6 +4937,35 @@ fn scrollOf(hs: *Hotty, m: anytype, xoff: f64, yoff: f64, scroll_mods: input.Scr
+     };
+ }
+ 
++/// AppKit's phases of the scroll it hands Surface.scrollCallback next, as
++/// NSEventPhase bits (began 1, stationary 2, changed 4, ended 8, cancelled
++/// 16, may begin 32): a trackpad's fingers' `phase`, then the momentum's
++/// `momentumPhase` after a fling. None for a wheel.
++pub fn appKitScrollPhase(s: *Surface, phase: u32, momentum: u32) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    s.io.terminal_stream.handler.hotty.next_phase = appKitPhase(phase, momentum);
++}
++
++fn appKitPhase(phase: u32, momentum: u32) ?ScrollPhase {
++    if (phase & 1 != 0) return .begin;
++    if (phase & (2 | 4) != 0) return .update;
++    if (phase & (8 | 16) != 0) return .end;
++    if (momentum & (1 | 2 | 4 | 8 | 16) != 0) return .momentum;
++    return null;
++}
++
++test appKitPhase {
++    const t = std.testing;
++    try t.expectEqual(ScrollPhase.begin, appKitPhase(1, 0).?);
++    try t.expectEqual(ScrollPhase.update, appKitPhase(4, 0).?);
++    try t.expectEqual(ScrollPhase.end, appKitPhase(8, 0).?);
++    try t.expectEqual(ScrollPhase.momentum, appKitPhase(0, 4).?);
++    // A wheel's notch, and fingers resting before they move.
++    try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(0, 0));
++    try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(32, 0));
++}
++
+ /// A finger on the apprt's surface, by the platform's handle for it
+ /// (`seq`), at its pixel `pos`: the apprt passes every phase of every
+ /// finger here, and does with it what the result says (`Touch`). Over a
