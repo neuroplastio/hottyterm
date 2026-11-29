@@ -69,7 +69,7 @@ carry it and whether Ghostty might want it; neuroplast.io/modding lists them.
 | | |
 | --- | --- |
 | upstream | `ghostty-org/ghostty` at `0fa3d577` (2026-11-06, the commit tagged `vt-1.0.0`, libghostty-vt's first release; the app is "1.4.1-dev"; Zig 0.17) |
-| patches | 54, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
+| patches | 88, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
 | new code | `src/termio/hotty.zig`, 3867 lines: all of the hotty logic |
 | upstream files touched | 37 files, 1504 lines added and 211 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
 | branding | generated on top from [`brand/`](brand/) (below), never kept as a patch |
@@ -83,7 +83,8 @@ The hooks:
 | `src/config/Config.zig` | the `hotty-net` setting |
 | `src/Surface.zig` | keys, clicks, hover and the wheel go to the surfaces first; the font size, for the CSS px; `mouseReport` and `mouseShiftCapture` public, for a finger in the program's areas |
 | `src/build/GhosttyExe.zig` | links `libhotty_blitz` (`HOTTY_BLITZ_LIB`) |
-| `src/apprt/gtk/class/surface.zig` | a touch drag scrolls, where the finger touched; a touch over a surface, or in an area of the program's cells, goes to hotty-blitz, taps included |
+| `src/apprt/gtk/class/surface.zig` | every finger goes to hotty-blitz first, by its own id, taps included, and GTK's touch drag scrolls only a finger hotty-blitz left to the terminal; a scroll in surface units is precise; the seat's pointers are watched for the media features |
+| `include/ghostty.h`, `src/apprt/embedded.zig`, `SurfaceView_AppKit.swift` | on macOS, a trackpad's scroll phases, its magnify and rotate, and a tablet's pen reach hotty.zig |
 
 ## How it works
 
@@ -93,13 +94,15 @@ The hooks:
 - **The protocol is hotty-blitz's,** at the commit in
   [`hotty-blitz-ref`](hotty-blitz-ref), which a release's notes name too.
   hotty-blitz takes the hotty version's MAJOR.MINOR (gov P-5 rule 6): its
-  0.8.x speaks hotty 0.8 and 0.7 too (HOST.md §5 in hotty), and a program talks
-  to it with an SDK of 0.8.x, or of 0.7.x. Its capabilities name it
-  (`"host": "hotty-blitz"`, `"version": "0.8.0"`).
-  A 0.7-only query gets 0.7; a query listing both gets 0.8. The 0.8 host
-  adds the `scroll` delta op, `tab=program` in fields, `default` in keymaps,
-  `hit`, reduced motion and session-local resources. Its contract is the
-  unchanged [v0.8.0 vectors](conformance/vectors.json).
+  0.10.x speaks hotty 0.10 and 0.9 too (HOST.md §5 in hotty), and a program
+  talks to it with an SDK of 0.10.x, or of 0.9.x. Its capabilities name it
+  (`"host": "hotty-blitz"`, `"version": "0.10.0"`). A 0.9-only query gets
+  0.9; a query listing both gets 0.10; an 0.8 program gets `EVERSION` and
+  falls back to its cells. The 0.10 host adds the kind of pointer, a drag
+  per finger, two fingers' gestures, a touchpad's pinch and the wheel for
+  an element that asks (below); a 0.9 session hears none of them, and a
+  second finger ends its drag. The surfaces' `pointer` and `hover` media
+  features follow the device in both.
 - **Native, not the polyfill.** A program sends hottyterm OSC 7279 and
   nothing else, and the linked hotty-blitz lays out and renders every
   surface. No kitty graphics crosses the pty: turning surfaces into kitty
@@ -135,28 +138,58 @@ The hooks:
   scroll=1`, `2` or `3`) takes the wheel, a touchpad's scroll or a touch drag
   while something in it can move that way; where nothing can, the gesture
   reaches the cells as if it were over them, unless `overscroll-behavior`
-  stops it. hotty-blitz decides, through `hotty_host_wheel`.
-- **Touch** (SPEC §9.1, GTK only): every phase of a touch that begins over a
-  surface goes to hotty-blitz (`hotty_host_touch`), taps included, and none
-  to the pointer. It drags when the touched element opts in to drags and its
-  `touch-action` allows no pan along the first move past 8 CSS px; its moves
-  wait until then. Otherwise it pans, and the terminal scrolls with it as
-  with any touch, from where the finger touched (`hotty_host_wheel` first).
-  A second finger cancels it. A touch over the cells is the terminal's, and
-  taps and scrolls where the finger is, not where the mouse pointer was.
-  hottyterm takes no long press. `scripts/touch-check.py` is the manual
-  check, since the headless display cannot touch.
-- **Touch in the cells** (SPEC §9.6, GTK only): a program that reports the
+  stops it. hotty-blitz decides, through `hotty_host_scroll`. A touchpad's
+  scroll goes whole, in pixels with its phases (a begin, updates and an
+  end), and a wheel's notches as lines, so the surface knows which is
+  precise. hottyterm neither bounces at an edge nor coasts after a fling
+  (SPEC §5.3 leaves both to the host); on macOS, AppKit's momentum after a
+  trackpad's fling scrolls on as it comes.
+- **The kind of pointer** (SPEC §8, §9): presses and moves carry the device
+  they came from, a mouse, a pen or a touch, and hotty-blitz tells a 0.10
+  program when the kind changes. A touchpad is a mouse, as in a browser.
+  On GTK, a pen is known by its tool; on macOS, by the tablet saying its
+  pen is near. The media features follow the device: on GTK, the seat's
+  pointers, read again when one is plugged in or out (a touchscreen alone
+  is `pointer: coarse` and `hover: none`); on a Mac, always a trackpad's or
+  a mouse's, `fine` with hover, which a pen does not change.
+- **Touch** (SPEC §9.1, §9.8, Linux): every finger that touches a surface
+  goes to hotty-blitz (`hotty_host_input`) by its own id, taps included,
+  before GTK's gestures see it, and hotty-blitz decides each one. A finger
+  drags when the touched element opts in to drags and its `touch-action`
+  allows no pan along its first move past 8 CSS px; its moves wait until
+  then. Two fingers can drag at once, each with its own `finger`, so two
+  faders or a joystick and a button work together. A finger that would pan
+  scrolls the terminal as with any touch, from where it touched
+  (`hotty_host_scroll` first), and once one pans, the others are the
+  terminal's. Two fingers on an element with `gesture` in its `data-on`
+  are a gesture: a pinch, a turn, a two-finger pan. A long press on an
+  element with `contextmenu` is a `contextmenu`. A touch over the cells is
+  the terminal's, and taps and scrolls where the finger is, not where the
+  mouse pointer was. `scripts/touch-check.py` is the manual check, since
+  the headless display cannot touch. Macs have no touchscreen.
+- **A touchpad's pinch** (SPEC §9.8): over an element with `gesture`, a
+  touchpad's pinch and rotation are the same gesture as two fingers on a
+  touchscreen, with `"pointer": "mouse"`, from the platform's begin to its
+  end. On GTK, its centre moves with the fingers. On macOS, a trackpad's
+  magnify and rotate are one pinch, its centre fixed at the pointer.
+  Anywhere else, a pinch does nothing, as before.
+- **The wheel for an element** (SPEC §9.9): over an element with `wheel`
+  in its `data-on`, the wheel, a touchpad's scroll, and Ctrl with either
+  are the program's, in CSS pixels, with `precise`; nothing scrolls.
+- **Untested on a Mac:** the trackpad's scroll phases and momentum, its
+  magnify and rotate, and a tablet's pen. They build, but no one has used
+  them on a Mac yet.
+- **Touch in the cells** (SPEC §9.6, Linux): a program that reports the
   mouse names areas of its cells with `a=touch`, kept per screen. A touch
   that begins in one, while the viewport shows the screen and without Alt,
-  goes to hotty-blitz (`hotty_host_cells_touch`) and waits as on a surface:
-  a drag the area's way, or a tap, is the mouse's primary button, which
-  Ghostty reports itself (`mouseReport`) in the program's mode and
-  encoding, from the press where the touch began to the release where it
-  lifts, or on the last cell at a second finger. Nothing is selected, and
-  Shift is left out unless `mouse-shift-capture` gives it to the program.
-  The other way scrolls as any touch does. `scripts/touch-cells-check.py`
-  is the manual check.
+  goes to hotty-blitz (`hotty_host_input`, with no surface) and waits as on
+  a surface: a drag the area's way, or a tap, is the mouse's primary
+  button, which Ghostty reports itself (`mouseReport`) in the program's
+  mode and encoding, from the press where the touch began to the release
+  where it lifts, or on the last cell at a second finger. Nothing is
+  selected, and Shift is left out unless `mouse-shift-capture` gives it to
+  the program. The other way scrolls as any touch does.
+  `scripts/touch-cells-check.py` is the manual check.
 - **The network** (SPEC §7.2): surfaces fetch nothing until the user grants
   it with `hotty-net`, in CSP syntax (`hotty-net = img-src https:`), and then
   only what a document also asks for with `<meta name="hotty-network">`.
@@ -464,9 +497,9 @@ Releases are versioned like the other neuroplastio projects: CalVer from the
 commit's UTC date, then the short commit, e.g. `26.09.29-dev.1e81d70`. The tag is
 the version; the notes name the Ghostty and hotty-blitz commits the build used.
 The hotty version it speaks goes beside the name, never in it (gov P-5 rule 6):
-in the release's title and its notes' first line (`26.10.21-dev.1e81d70 — hotty
-0.8`), in `--version` and the About window (`hottyterm 26.10.21-dev.1e81d70 ·
-hotty 0.8 (hotty-blitz 0.8.0)`), and in the cask's and the AUR package's
+in the release's title and its notes' first line (`26.12.01-dev.1e81d70 — hotty
+0.10`), in `--version` and the About window (`hottyterm 26.12.01-dev.1e81d70 ·
+hotty 0.10 (hotty-blitz 0.10.0)`), and in the cask's and the AUR package's
 descriptions. `scripts/versions.sh` says all of it from a hotty-blitz checkout. A
 docs-only push builds on Linux but makes no release; run the workflow by hand for
 one. A change in hotty-blitz reaches a release when `hotty-blitz-ref` moves to it,
