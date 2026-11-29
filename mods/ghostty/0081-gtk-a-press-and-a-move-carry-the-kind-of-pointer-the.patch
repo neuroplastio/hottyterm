@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 22:36:10 +0100
+Subject: [PATCH 81/88] gtk: a press and a move carry the kind of pointer they
+ come from
+
+The legacy controller reads each press's, release's and move's GDK
+device before the other controllers see it: a pen by its tool or its
+device's source, a touchpad where GDK tells it from a mouse, a mouse
+otherwise. hotty-blitz tells a 0.10 program when the kind changes and
+puts it on presses, clicks and drags (SPEC 9: pointer). A pen's barrel,
+its secondary button, is the platform's context gesture.
+
+No upstream lines: src/termio/hotty.zig only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 2e94b9d02..9c47e0527 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -3187,7 +3187,9 @@ pub const Hotty = struct {
+             .button = dom,
+             .mods = mods,
+             .count = count,
+-            .flags = if (context) input_context else 0,
++            // A pen's secondary button is its barrel's: the platform's
++            // context gesture.
++            .flags = if (context or (self.pointer_kind == .pen and dom == 2)) input_context else 0,
+         }) == 2;
+     }
+ 
+@@ -4173,6 +4175,7 @@ pub fn gtkMouseButton(
+             if (core) |s| gtkTouch(s, event, render_widget);
+             return 0;
+         },
++        .button_press, .button_release, .motion_notify => if (core) |s| gtkPointerKind(s, event),
+         else => {},
+     }
+     if (kind != .button_press and kind != .button_release) return 0;
+@@ -4782,6 +4785,28 @@ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("
+     _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
+ }
+ 
++/// What a GDK press or move comes from (SPEC §9: pointer), set before the
++/// controllers that hand it on see it: a pen by its tool or its device, a
++/// touchpad where the platform tells it from a mouse (X11 does, Wayland
++/// does not), a mouse otherwise.
++fn gtkPointerKind(s: *Surface, event: *@import("gdk").Event) void {
++    const device = event.getDevice();
++    const kind: Device = if (event.getDeviceTool()) |tool| switch (tool.getToolType()) {
++        .pen, .eraser, .brush, .pencil, .airbrush => .pen,
++        else => .mouse,
++    } else if (device) |d| switch (d.getSource()) {
++        .pen => .pen,
++        .touchpad => .touchpad,
++        else => .mouse,
++    } else .mouse;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    // Only the app's thread sets it: no lock to read it here.
++    if (hs.pointer_kind == kind) return;
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    hs.pointer_kind = kind;
++}
++
+ /// The reports of the mouse that a finger in the program's area made
+ /// (SPEC §9.6), as Ghostty reports the mouse's (Surface.mouseReport): in
+ /// the program's mode and encoding, the primary button held from the press

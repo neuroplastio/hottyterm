@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 29 Nov 2026 19:05:03 +0100
-Subject: [PATCH 78/78] hottyterm: a change of layers takes a fresh image
+Subject: [PATCH 78/88] hottyterm: a change of layers takes a fresh image
  generation
 
 When the layers changed, syncLayers bumped the screen's kitty image

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 29 Nov 2026 01:00:25 +0100
-Subject: [PATCH 76/78] hottyterm: a layer shown pixel for pixel is drawn as
+Subject: [PATCH 76/88] hottyterm: a layer shown pixel for pixel is drawn as
  the frame is
 
 At a fractional scale GTK draws a scaled texture through an offscreen

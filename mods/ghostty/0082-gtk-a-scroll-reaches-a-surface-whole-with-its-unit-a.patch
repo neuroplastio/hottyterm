@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 22:37:17 +0100
+Subject: [PATCH 82/88] gtk: a scroll reaches a surface whole, with its unit
+ and phases
+
+The legacy controller reads each GDK scroll event before GTK's scroll
+controllers see it: a touchpad's deltas are pixels (the controllers
+report a tenth, which Ghostty multiplies by 10), both axes at once,
+precise, with a begin, updates, and an end at GDK's stop with the
+fingers' velocity as they lift; a wheel's are notches, lines to
+hotty-blitz. A surface that takes it keeps it from the controllers;
+otherwise they hand it to the terminal as before, and the scroll callback
+offers hotty-blitz only a finger's pan.
+
+No upstream lines: src/termio/hotty.zig only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 130 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 123 insertions(+), 7 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 9c47e0527..4c780895b 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1063,6 +1063,11 @@ pub const Hotty = struct {
+     /// The scroll the apprt hands Surface.scrollCallback next is a
+     /// finger's pan, the terminal's (`touchPans`): its phase.
+     pan: ?ScrollPhase = null,
++    /// A touchpad's scroll under way, as the platform reports it, from the
++    /// first event after its fingers touched to its stop: when its last
++    /// event came, in the platform's milliseconds, and its latest deltas,
++    /// for the fingers' velocity as they lift (`liftVelocity`).
++    swipe: ?struct { at: u32, n: usize = 0, recent: [8]struct { at: u32, dx: f64, dy: f64 } = undefined } = null,
+     wheel_took: bool = false,
+     wheel_at: i96 = 0,
+     /// The paint thread is handing pending input over: it paints next.
+@@ -3288,6 +3293,56 @@ pub const Hotty = struct {
+         return took;
+     }
+ 
++    /// A touchpad's scroll by (`dx`, `dy`) device pixels at the platform's
++    /// `time` (milliseconds), or its `stop`: its phase, a begin after a
++    /// stop or a pause, and at the stop the fingers' velocity.
++    fn swipeScroll(self: *Hotty, time: u32, dx: f64, dy: f64, stop: bool, mods: u32) Scroll {
++        const k: f64 = self.css_scale;
++        var sc: Scroll = .{ .kind = .touchpad, .dx = dx / k, .dy = dy / k, .precise = true, .mods = mods };
++        if (stop) {
++            sc.phase = .end;
++            const v = self.liftVelocity(time);
++            sc.vx = v[0];
++            sc.vy = v[1];
++            self.swipe = null;
++            return sc;
++        }
++        const fresh = if (self.swipe) |w| time -% w.at > swipe_pause_ms else true;
++        if (fresh) self.swipe = .{ .at = time };
++        sc.phase = if (fresh) .begin else .update;
++        const w = &self.swipe.?;
++        w.at = time;
++        w.recent[w.n % w.recent.len] = .{ .at = time, .dx = sc.dx, .dy = sc.dy };
++        w.n += 1;
++        return sc;
++    }
++
++    /// A pause longer than this between a touchpad's scroll events begins
++    /// another scroll, for a device that sends no stop.
++    const swipe_pause_ms = 150;
++
++    /// The touchpad's scroll's velocity as its fingers lifted at `time`, in
++    /// CSS px a second: its deltas over the last 100 ms, none if the
++    /// fingers rested longer than that.
++    fn liftVelocity(self: *Hotty, time: u32) [2]f32 {
++        const w = self.swipe orelse return .{ 0, 0 };
++        var sx: f64 = 0;
++        var sy: f64 = 0;
++        var first: ?u32 = null;
++        const n = @min(w.n, w.recent.len);
++        for (0..n) |i| {
++            const e = w.recent[(w.n - 1 - i) % w.recent.len];
++            if (time -% e.at > 100) break;
++            sx += e.dx;
++            sy += e.dy;
++            first = e.at;
++        }
++        const from = first orelse return .{ 0, 0 };
++        // At least a frame: the deltas came over it.
++        const secs = @as(f64, @floatFromInt(@max(time -% from, 8))) / 1000;
++        return .{ @floatCast(sx / secs), @floatCast(sy / secs) };
++    }
++
+     /// How soon a scroll comes after the last for it to be the same
+     /// gesture's, whose surface takes it while a paint is under way.
+     const wheel_gesture_ms = 100;
+@@ -4176,6 +4231,7 @@ pub fn gtkMouseButton(
+             return 0;
+         },
+         .button_press, .button_release, .motion_notify => if (core) |s| gtkPointerKind(s, event),
++        .scroll => return if (core) |s| @intFromBool(gtkScroll(s, @ptrCast(event), render_widget)) else 0,
+         else => {},
+     }
+     if (kind != .button_press and kind != .button_release) return 0;
+@@ -4657,6 +4713,9 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
++        // GTK's scrolls reached the host whole, before its controllers
++        // (`gtkScroll`): only a finger's pan comes this way.
++        if (comptime apprt.runtime == apprt.gtk) if (hs.pan == null) break :took false;
+         const sc = scrollOf(hs, s.config.mouse_scroll_multiplier, xoff, yoff, scroll_mods, hostMods(s.mouse.mods));
+         const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
+         drew = hs.drew;
+@@ -4765,7 +4824,6 @@ pub fn touchPanEnd(s: *Surface, seq: ?*anyopaque) void {
+ /// go on to scroll with what the host leaves to the terminal
+ /// (`touchPans`), and take a long press (`surfaceLongPress`).
+ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("gtk").Widget) void {
+-    const scale = @import("../apprt/gtk/scale.zig");
+     const phase: TouchPhase = switch (event.getEventType()) {
+         .touch_begin => .down,
+         .touch_update => .move,
+@@ -4773,16 +4831,74 @@ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("
+         .touch_cancel => .cancel,
+         else => return,
+     };
++    const pos = gtkEventPos(event, render_widget) orelse return;
++    const mods = @import("../apprt/gtk/key.zig").translateMods(event.getModifierState());
++    _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
++}
++
++/// Where a GDK event happened, in the terminal's device pixels: GDK's
++/// position is the window's GdkSurface's, the terminal's pixels the render
++/// widget's.
++fn gtkEventPos(event: *@import("gdk").Event, render_widget: *@import("gtk").Widget) ?apprt.CursorPos {
++    const scale = @import("../apprt/gtk/scale.zig");
+     var x: f64 = 0;
+     var y: f64 = 0;
+-    if (event.getPosition(&x, &y) == 0) return;
+-    // GDK's position is the window's GdkSurface's; the terminal's pixels
+-    // are the render widget's, in device pixels.
++    if (event.getPosition(&x, &y) == 0) return null;
+     const origin = scale.widgetSurfaceOrigin(render_widget);
+     const k = scale.widgetSurfaceScale(render_widget);
+-    const pos: apprt.CursorPos = .{ .x = @floatCast((x - origin.x) * k), .y = @floatCast((y - origin.y) * k) };
+-    const mods = @import("../apprt/gtk/key.zig").translateMods(event.getModifierState());
+-    _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
++    return .{ .x = @floatCast((x - origin.x) * k), .y = @floatCast((y - origin.y) * k) };
++}
++
++/// A GDK scroll event, read whole before GTK's scroll controllers split
++/// it into an axis each and scale a touchpad's to a tenth: a touchpad's
++/// deltas are pixels, both axes at once (libinput holds one at 0 for a
++/// swipe's first events), with its phase from its first event to its stop
++/// (`is_stop`, its fingers lifting) and their velocity then; a wheel's are
++/// notches, lines to the host. True if a surface took it: the controllers
++/// never see it. Otherwise they hand it to Surface.scrollCallback, which
++/// does not offer it again (`surfaceScroll`).
++fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@import("gtk").Widget) bool {
++    const ev: *@import("gdk").Event = @ptrCast(event);
++    var dx: f64 = 0;
++    var dy: f64 = 0;
++    switch (event.getDirection()) {
++        .smooth => event.getDeltas(&dx, &dy),
++        .up => dy = -1,
++        .down => dy = 1,
++        .left => dx = -1,
++        .right => dx = 1,
++        else => {},
++    }
++    const precise = event.getUnit() == .surface;
++    const stop = event.isStop() != 0;
++    if (dx == 0 and dy == 0 and !stop) return false;
++    // A scroll event has no position of its own: the pointer's.
++    const pos = s.rt_surface.getCursorPos() catch return false;
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    const k = @import("../apprt/gtk/scale.zig").widgetSurfaceScale(render_widget);
++    const m = s.config.mouse_scroll_multiplier;
++    const mods = hostMods(@import("../apprt/gtk/key.zig").translateMods(ev.getModifierState()));
++    var drew = false;
++    const took = took: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
++            .kind = .mouse,
++            .dx = dx,
++            .dy = dy * m.discrete,
++            .unit = .lines,
++            .mods = mods,
++        };
++        const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    deliver(s, took or drew);
++    // The stop goes on to the controllers, which end their own gesture.
++    return took and !stop;
+ }
+ 
+ /// What a GDK press or move comes from (SPEC §9: pointer), set before the
