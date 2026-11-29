@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Fri, 27 Nov 2026 20:30:03 +0100
-Subject: [PATCH 69/77] hottyterm: a hold's end draws only a frame the hold
+Subject: [PATCH 69/78] hottyterm: a hold's end draws only a frame the hold
  kept back
 
 The end of a hotty hold queued a render every time, so every paint of a

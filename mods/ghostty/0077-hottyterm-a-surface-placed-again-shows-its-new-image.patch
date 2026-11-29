@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 29 Nov 2026 17:09:33 +0100
-Subject: [PATCH 77/77] hottyterm: a surface placed again shows its new image
+Subject: [PATCH 77/78] hottyterm: a surface placed again shows its new image
  as a layer
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sat, 28 Nov 2026 17:15:30 +0100
-Subject: [PATCH 74/77] hottyterm: hover paints on the paint thread, and waits
+Subject: [PATCH 74/78] hottyterm: hover paints on the paint thread, and waits
  for no paint
 
 A mouse move over a surface painted it inline on the app's thread with
