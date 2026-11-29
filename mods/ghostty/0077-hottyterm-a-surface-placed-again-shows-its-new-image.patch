@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 29 Nov 2026 17:09:33 +0100
+Subject: [PATCH 77/77] hottyterm: a surface placed again shows its new image
+ as a layer
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/renderer/hotty_layers.zig | 82 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 71 insertions(+), 11 deletions(-)
+
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 8da558753..7c6f5e60a 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -103,9 +103,10 @@ const Layer = struct {
+     newest: ?*Buffer = null,
+     /// What changed since the apprt last took the pixels.
+     pending: Region = .{},
+-    /// Counts writes: what the apprt took is current while its version is
+-    /// this one.
+-    version: u64 = 1,
++    /// Stamped at each write from the layers' count (`Layers.stamp`), so
++    /// no two layers' pixels share one: what the apprt took is current
++    /// while its version is this one.
++    version: u64,
+     /// Seen by the sync under way (`keep`).
+     kept: bool = true,
+ 
+@@ -151,7 +152,7 @@ const Layer = struct {
+ 
+     /// Writes `rects` of `frame` (premultiplied, rows `stride` apart), or
+     /// all of it.
+-    fn write(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool) bool {
++    fn write(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool, version: u64) bool {
+         const whole = [_]Rect{.{ .x = 0, .y = 0, .w = self.w, .h = self.h }};
+         const rs: []const Rect = if (full) &whole else rects;
+         const b = self.writable() orelse return false;
+@@ -165,7 +166,7 @@ const Layer = struct {
+         for (self.bufs.items) |o| if (o != b) for (rs) |r| o.stale.add(r);
+         for (rs) |r| self.pending.add(r);
+         self.newest = b;
+-        self.version +%= 1;
++        self.version = version;
+         return true;
+     }
+ };
+@@ -193,6 +194,8 @@ pub const Layers = struct {
+     synced: bool = false,
+     /// How the apprt is told a layer has new pixels, when not by a redraw.
+     notifier: ?Notifier = null,
++    /// The last version given to a layer's pixels.
++    stamp: u64 = 0,
+ 
+     pub const Notifier = struct {
+         ctx: *anyopaque,
+@@ -253,7 +256,8 @@ pub const Layers = struct {
+             l.w = w;
+             l.h = h;
+         }
+-        return l.write(frame, stride, rects, full);
++        self.stamp += 1;
++        return l.write(frame, stride, rects, full, self.stamp);
+     }
+ 
+     /// Starts a sync: what `keep` does not name by `endSync` is let go.
+@@ -265,16 +269,21 @@ pub const Layers = struct {
+     }
+ 
+     /// Surface `name` is a layer, of image `image_id`, `w` by `h`. If it is
+-    /// new, its pixels are `straight`'s (straight alpha), premultiplied.
++    /// new, or its image is, its pixels are `straight`'s (straight alpha),
++    /// premultiplied: a surface placed again has a new image, whose first
++    /// frame went to the image and not to the layer.
+     pub fn keep(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8) void {
+         if (self.layers.getPtr(name)) |l| {
+-            l.kept = true;
+-            l.image_id = image_id;
+-            return;
++            if (l.image_id == image_id) {
++                l.kept = true;
++                return;
++            }
++            self.drop(name);
+         }
+         if (straight.len != @as(usize, w) * h * 4) return;
+         const owned = alloc.dupe(u8, name) catch return;
+-        var l: Layer = .{ .image_id = image_id, .w = w, .h = h };
++        self.stamp += 1;
++        var l: Layer = .{ .image_id = image_id, .w = w, .h = h, .version = self.stamp };
+         const b = l.writable() orelse {
+             alloc.free(owned);
+             return;
+@@ -437,3 +446,54 @@ test "a sync lets go of what it does not keep" {
+     try std.testing.expect(!ls.composited(1));
+     try std.testing.expect(ls.composited(2));
+ }
++
++test "a surface placed again shows its new image" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var old: [2 * 1 * 4]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("frame", 3, 2, 1, &old);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++
++    // Placed again at another size: a new image, which the layer shows.
++    var new: [1 * 1 * 4]u8 = .{ 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("frame", 4, 1, 1, &new);
++    try std.testing.expect(ls.endSync());
++    try std.testing.expect(ls.take(3, 0, &changed) == null);
++    const shown = ls.take(4, 0, &changed).?;
++    defer shown.buffer.release();
++    try std.testing.expectEqual(@as(u32, 1), shown.w);
++    try std.testing.expectEqual(@as(u8, 0), shown.buffer.data[0]);
++}
++
++test "an image id used again is never taken as current" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var white: [4]u8 = @splat(255);
++    var black: [4]u8 = .{ 0, 0, 0, 255 };
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 5, 1, 1, &white);
++    _ = ls.endSync();
++    const a = ls.take(5, 0, &changed).?;
++    a.buffer.release();
++    ls.beginSync();
++    _ = ls.endSync();
++
++    // Another surface's layer takes id 5: the apprt's texture of "a",
++    // still at a's version, is not current.
++    ls.beginSync();
++    ls.keep("b", 5, 1, 1, &black);
++    _ = ls.endSync();
++    const b = ls.take(5, a.version, &changed).?;
++    defer b.buffer.release();
++    try std.testing.expectEqual(@as(u8, 0), b.buffer.data[0]);
++}

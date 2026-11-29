@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Fri, 27 Nov 2026 20:30:12 +0100
-Subject: [PATCH 71/76] gtk: hotty layers are GL textures over the terminal's
+Subject: [PATCH 71/77] gtk: hotty layers are GL textures over the terminal's
 
 RenderSurface snapshots each hotty layer as its own texture over the
 terminal's, where the frame says it shows, clipped to its placement. A
