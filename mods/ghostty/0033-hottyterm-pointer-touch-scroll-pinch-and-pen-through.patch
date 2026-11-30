@@ -125,8 +125,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../Surface View/SurfaceView_AppKit.swift     |   27 +
  src/apprt/embedded.zig                        |   13 +
  src/apprt/gtk/class/surface.zig               |   44 +-
- src/termio/hotty.zig                          | 1009 ++++++++++++++---
- 5 files changed, 920 insertions(+), 177 deletions(-)
+ src/termio/hotty.zig                          | 1011 ++++++++++++++---
+ 5 files changed, 922 insertions(+), 177 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
 index 46fe2cf68..d5cd609ba 100644
@@ -316,7 +316,7 @@ index 01b9a8960..522e0716c 100644
  
          // Give the render surface a pointer to the core surface so it
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 3bb362370..c1400da2b 100644
+index 3bb362370..6748ce3d5 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -676,9 +676,108 @@ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
@@ -559,10 +559,10 @@ index 3bb362370..c1400da2b 100644
 +    pinch_len: usize = 0,
 +    pinch_angle: f64 = 0,
 +    /// AppKit's magnify and rotate gestures under way, which hotty-blitz
-+    /// hears as one pinch (`appKitGesture`), and the magnification summed.
++    /// hears as one pinch (`appKitGesture`), and its scale since the begin.
 +    mac_magnify: bool = false,
 +    mac_rotate: bool = false,
-+    mac_scale: f64 = 0,
++    mac_scale: f64 = 1,
 +    /// The device's pointers, kept before the lazy host exists so that it
 +    /// starts with them (`surfacePointers`).
 +    pointers: Pointers = .{},
@@ -1293,7 +1293,7 @@ index 3bb362370..c1400da2b 100644
          drew = hs.drew;
          hs.drew = false;
          break :took took;
-@@ -4485,14 +4902,138 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+@@ -4485,14 +4902,140 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
      return took;
  }
  
@@ -1349,8 +1349,10 @@ index 3bb362370..c1400da2b 100644
 +/// magnification) or rotate (by `amount` degrees, counter-clockwise)
 +/// gesture at `pos`, with its NSEventPhase bits (SPEC §9.8). AppKit sends
 +/// the two as gestures of their own, which may overlap: hotty-blitz hears
-+/// one pinch from the first's begin to the last's end, its scale 1 plus
-+/// the magnification summed, its angle the rotation summed, clockwise.
++/// one pinch from the first's begin to the last's end, its scale each
++/// event's 1 plus magnification multiplied, as Safari's gesture scale is,
++/// so it stays above 0 however fast the fingers close; its angle the
++/// rotation summed, clockwise.
 +/// True if a surface takes it.
 +pub fn appKitGesture(s: *Surface, rotate: bool, phase: u32, amount: f64, pos: apprt.CursorPos, mods: input.Mods) bool {
 +    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
@@ -1363,15 +1365,15 @@ index 3bb362370..c1400da2b 100644
 +        const was = hs.mac_magnify or hs.mac_rotate;
 +        const active = if (rotate) &hs.mac_rotate else &hs.mac_magnify;
 +        if (phase & 1 != 0) active.* = true;
-+        if (!was) hs.mac_scale = 0;
-+        if (!rotate) hs.mac_scale += amount;
++        if (!was) hs.mac_scale = 1;
++        if (!rotate) hs.mac_scale *= @max(1 + amount, 0.01);
 +        if (phase & (8 | 16) != 0) active.* = false;
 +        const now = hs.mac_magnify or hs.mac_rotate;
 +        // A gesture's event outside its begin and end: nothing to tell.
 +        if (!was and !now) break :took false;
 +        const p: Pinch = .{
 +            .phase = if (!was) 0 else if (now) 1 else if (phase & 16 != 0) 3 else 2,
-+            .scale = 1 + hs.mac_scale,
++            .scale = hs.mac_scale,
 +            .mods = hostMods(mods),
 +        };
 +        const took = hs.pinch(&s.io.terminal, tp.x, tp.y, p, if (rotate) -amount else 0);
@@ -1440,7 +1442,7 @@ index 3bb362370..c1400da2b 100644
      const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
      const tp = coord.convert(.terminal, s.size).terminal;
      var drew = false;
-@@ -4501,14 +5042,14 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+@@ -4501,14 +5044,14 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
          defer s.renderer_state.mutex.unlock(global.io());
          const hs = &s.io.terminal_stream.handler.hotty;
          // A touch that only focuses the split, as a click then does
@@ -1459,7 +1461,7 @@ index 3bb362370..c1400da2b 100644
          touchMouse(s, hs);
          drew = hs.drew;
          hs.drew = false;
-@@ -4518,6 +5059,182 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+@@ -4518,6 +5061,182 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
      return r;
  }
  
