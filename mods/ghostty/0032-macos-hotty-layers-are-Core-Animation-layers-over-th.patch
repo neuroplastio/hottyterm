@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 32/34] macos: hotty layers are Core Animation layers over the
+Subject: [PATCH 32/35] macos: hotty layers are Core Animation layers over the
  terminal's
 
 Each hotty layer is a CALayer, clipped to its placement, whose contents
@@ -28,10 +28,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  pkg/macos/animation.zig               |   8 +
  src/renderer/Metal.zig                |  20 +-
  src/renderer/generic.zig              |   7 +
- src/renderer/metal/HottyLayers.zig    | 585 ++++++++++++++++++++++++++
+ src/renderer/metal/HottyLayers.zig    | 586 ++++++++++++++++++++++++++
  src/renderer/metal/IOSurfaceLayer.zig |  12 +-
  src/renderer/metal/Target.zig         |   5 +
- 6 files changed, 633 insertions(+), 4 deletions(-)
+ 6 files changed, 634 insertions(+), 4 deletions(-)
  create mode 100644 src/renderer/metal/HottyLayers.zig
 
 diff --git a/pkg/macos/animation.zig b/pkg/macos/animation.zig
@@ -144,10 +144,10 @@ index 81885b5d7..70d78620c 100644
              defer frame_ctx.complete(sync);
 diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
 new file mode 100644
-index 000000000..024bff9c5
+index 000000000..0bd01b43f
 --- /dev/null
 +++ b/src/renderer/metal/HottyLayers.zig
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,586 @@
 +//! hottyterm: hotty surfaces as Core Animation layers over the terminal's
 +//! (hotty_layers.zig). Each shows an IOSurface the window server composites
 +//! with the terminal's; a change to one writes only what changed into an
@@ -318,12 +318,13 @@ index 000000000..024bff9c5
 +    store.setNotifier(null);
 +}
 +
-+/// A layer has new pixels. The paint thread, under the store's lock.
-+fn notify(ctx: *anyopaque) void {
++/// A layer has new pixels: the main thread shows them. The paint thread.
++fn notify(ctx: *anyopaque) bool {
 +    const self: *HottyLayers = @ptrCast(@alignCast(ctx));
-+    if (self.queued.swap(true, .acq_rel)) return;
++    if (self.queued.swap(true, .acq_rel)) return true;
 +    self.retain();
 +    dispatch_async_f(@ptrCast(macos.dispatch.queue.getMain()), self, &queuedUpdate);
++    return true;
 +}
 +
 +fn queuedUpdate(ctx: ?*anyopaque) callconv(.c) void {

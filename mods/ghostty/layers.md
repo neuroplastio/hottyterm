@@ -18,12 +18,16 @@ layer's pixels share. A change of layers marks the image storage mutated
 A layer also keeps its surface's loops, the infinite animations
 hotty-blitz offers once it has seen them whole (`Loops`), for an apprt
 that plays them; a surface that is no layer declines them. They come off
-with the frame after them, under the store's lock.
+with the frame after them, under the store's lock. An apprt's notifier
+runs on the painting thread, outside the store's lock, and may take the
+pixels and show them itself (Wayland's subsurfaces do); a layer it leaves
+untaken gets a redraw.
 
 **Why we carry it:** it's stages 1 and 2a of `docs/compositor.md`, the
 browser's model: only a surface's changed pixels move, and its loops run
 in the compositor. The apprt patches
-(`layers-gtk.md`, `layers-macos.md`) composite them.
+(`layers-gtk.md`, `layers-wayland.md`, `layers-macos.md`) composite
+them.
 
 **For upstream:** no. It's built on hotty's surfaces. Animated kitty
 images could use the same idea, but not this code.

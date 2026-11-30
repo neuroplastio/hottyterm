@@ -12,7 +12,9 @@ newest on the GPU (`glCopyImageSubData`), only the rectangles that changed
 are uploaded (`glTexSubImage2D`), and GTK waits on a fence. Without GL, a
 layer is a memory texture. A layer shown at its own size is appended as a
 plain texture, as the terminal's frame is, so at a fractional scale GTK
-doesn't resample it through an offscreen.
+doesn't resample it through an offscreen. On Wayland most layers are
+subsurfaces instead (`layers-wayland.md`); this draws the rest, and all of
+them on X11.
 
 **Why we carry it:** GTK 4.24's GL renderer uploads a memory texture
 whole, even with an update region, so the layers upload their own

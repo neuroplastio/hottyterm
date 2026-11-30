@@ -96,6 +96,135 @@ terminal's Metal frame no longer draws surfaces.
 The C ABI changes (hotty-blitz paints into a buffer the host owns, per
 surface). The spec does not.
 
+## Stage 1 on Wayland: layers are subsurfaces (days)
+
+Measured on a headless sway with an AMD GPU, one 30×2-cell surface with a
+pulsing dot at 144 Hz: 0.08–0.09 cores in all, of which GTK's main thread is
+0.052, Mesa's submit thread 0.011, and the paint thread 0.004. hotty-blitz
+draws each frame from its loop cache in 0.01 ms. The main thread's profile is
+GTK's own (libgallium, GTK's snapshot and widget code, GObject type checks):
+every animation frame of a GL-texture layer is a snapshot and a GSK render of
+the whole window. So on Wayland a layer gets out of GTK's frame altogether.
+
+**Each layer is a `wl_subsurface` of the window's `wl_surface`, in desync
+mode, and the paint thread commits its pixels** right after it paints (the
+store's notifier). The compositor composites it, as the window server does on
+the Mac. An animation frame costs the main thread nothing but reading the
+buffer's release off the socket, which wakes it anyway.
+
+- **The buffer is `wl_shm`,** one memfd pool per buffer, ARGB8888 (the
+  format every compositor has), premultiplied, swizzled from the store's
+  RGBA as on the Mac. A frame copies the rectangles that changed, then
+  attach, damage, commit, flush: no GPU work in hottyterm, no GL context on
+  the paint thread, no Mesa submit. The compositor uploads the damage
+  (wlroots uploads only the damaged part of an shm buffer). A dmabuf would
+  need a GL or Vulkan context on the paint thread, a GPU submit and a fence
+  for a few hundred pixels, and the compositor imports it per commit too.
+  Worth it only for large layers that change whole, which plx has none of.
+- **Up to three buffers a layer.** A write goes to the newest buffer when
+  the compositor has released it (wlroots releases shm as soon as it has
+  uploaded), else to another free one, brought up to date from the store's
+  newest pixels with what it missed. Releases come on the default queue, so
+  GTK's main loop dispatches them; buffers are destroyed only there. When
+  all three are held the frame stays in the store, and the next release
+  commits it.
+- **Clipping is the copy.** The buffer holds only what shows: the placement,
+  within the terminal's frame and the clips of the widgets around it, clear
+  outside. `wp_viewport.set_destination` gives its size in surface units.
+  Positions and sizes on Wayland are whole surface units; at scale `n/120`
+  a multiple of `120/gcd(n, 120)` units is a whole number of device pixels,
+  so the buffer is that much wider and taller, rounded out, with the
+  placement inside at its exact pixel. Each buffer pixel lands on one device
+  pixel: no resampling, text stays sharp. At scales 1 and 2 that is no
+  padding or one pixel. A scroll that keeps the visible part only moves the
+  subsurface; one that changes what is clipped writes a new buffer. A
+  placement shown at another size than its pixels stays a GL texture.
+- **Stacking.** A subsurface is above or below the whole window surface, so
+  whatever GTK draws over the terminal (the search bar, the URL label, the
+  resize and read-only overlays, the bell border, the unfocused-split dim,
+  the drag handle, the drop highlight, the scrollbar, toasts, and dialogs
+  drawn in the window such as the command palette or a close confirmation)
+  would be under the layers. Popovers, menus and tooltips are surfaces of
+  their own, above. The selection and the cursor are in the terminal's
+  frame and were under layers already; the hotty menu is a layer itself.
+  So **a layer GTK draws something over is a GL texture again** for as long
+  as it is covered, and so is a later layer that overlaps one. What GTK
+  draws is read from its own render nodes after each frame it paints: for
+  every widget painted after the terminal (the later siblings of the render
+  surface and of each widget around it, up to the window, less popovers),
+  the bounds of its last render node. A widget that draws nothing (an
+  unrevealed revealer, the idle drop target, a faded scrollbar) has none.
+  A floating window's rounded corners count as drawn over. Something that
+  appears over a layer shows under it for one refresh; when it goes, the
+  switch back is in step.
+- **GTK's own offload of the terminal is off while a layer is a
+  subsurface.** GTK restacks its subsurface only when its stacking changes,
+  so one it made after ours would sit above the layers. Off is what the
+  terminal already gets whenever there are layers: its snapshot is no
+  longer a lone texture, which offload needs. GTK draws the layers of the
+  frame that turns offload off, so it is off before any subsurface shows.
+- **Moving in step with the terminal.** Where a layer shows comes with the
+  terminal's frame. `set_position` and the stacking are state of the
+  window's surface, so they go out in the render surface's snapshot and
+  apply with GTK's commit of that frame. When the buffer must change too (a
+  clip, a resize, the scale), the subsurface is put in sync mode for that
+  frame and its commit waits for GTK's; it goes back to desync at the frame
+  clock's after-paint, once GDK has committed. Pixels the paint thread
+  commits meanwhile wait with it. A frame that doesn't move a layer leaves
+  its subsurface alone. A move of the render surface without a new frame (a
+  split dragged) is caught in the frame clock's layout phase.
+- **Fractional scale** is GTK's (`gdk_surface_get_scale`, from
+  `wp_fractional_scale_v1`), with the padding above. Without that protocol
+  GTK draws at the next whole scale and the compositor scales the window,
+  layers alike.
+- **Hiding and going.** A layer covered, or gone from the frame, has a
+  NULL buffer attached in sync with GTK's commit, and a gone one is
+  destroyed after it. An unmapped render surface (a zoomed split, a hidden
+  tab) hides its layers; an unmapped window hides its subsurfaces with it.
+  GTK keeps a `wl_surface` for the life of its `GdkSurface` (4.24 makes it
+  at construction), so a new one comes with a new realize, and unrealize
+  destroys every subsurface. Their input region is empty: the pointer stays
+  GTK's.
+- **The objects.** The parent is `gdk_wayland_surface_get_wl_surface` of
+  the native. `wl_subcompositor`, `wp_viewporter` and `wl_shm` are bound
+  by the winproto's registry, which Ghostty already keeps on GTK's
+  `wl_display` (main thread, default queue). libwayland's requests are safe
+  from any thread; a lock per render surface keeps the main thread's
+  placement and the paint thread's commits apart.
+- **Without subsurfaces** (X11, or no `wl_subcompositor` or
+  `wp_viewporter`) a layer is the GL texture it is today.
+- **Not done:** frame callbacks. A hidden window's layers are committed at
+  the paint thread's pace, as they were drawn before.
+
+**What it saves**, on the same headless sway at 2560×1440 and 144 Hz, one
+30×2-cell surface, per thread over 10 s (two rounds each, which agreed to
+0.002 cores):
+
+| page | GL textures | subsurfaces |
+|---|---|---|
+| pulsing dot | 0.070 cores: main 0.047, Mesa submit 0.011, paint 0.005, io 0.005 | 0.015: paint 0.006, main 0.004, io 0.004 |
+| spinner | 0.069 | 0.015 |
+| three dots | 0.069 | 0.015 |
+
+(The trace thread, 0.002–0.004 in every run, is the rig's.) Over the
+whole process, interleaved A/B rounds give 0.07–0.08 cores against 0.02 for
+each of the three, and 0.00 for both with a still surface or none. GTK
+presents
+1.6 frames a second instead of 144 for an animated layer, the cursor's
+blink; the main thread now only dispatches buffer releases, and the
+paint thread's extra 0.001 is the copy into the shm buffer. A still
+surface and none cost the same as before. The pixels are the same: a
+still layer's screenshot matches the GL path's exactly, a translucent one
+over text within 1 per channel on its anti-aliased edges, and the pulsing
+dot's coverage within rounding at the same phase. A toast over a layer
+draws above it (the layer is a texture while covered), and a layer
+scrolled with the text lands where the texture did.
+
+Not verified: Hyprland (it has its own subsurface and shm code, not
+wlroots'; how soon it releases a buffer decides how many a layer uses),
+fractional scales (the headless output was at 1), and X11 and other
+compositors without `wp_viewporter`, which keep the GL path untouched.
+
 ## Stage 2a: the loops run in the compositor (weeks)
 
 Landed on macOS: hotty-blitz 0.10.2 and patches 0030 and 0032

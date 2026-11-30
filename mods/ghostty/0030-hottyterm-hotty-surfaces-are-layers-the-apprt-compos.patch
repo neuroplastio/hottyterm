@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 30/34] hottyterm: hotty surfaces are layers the apprt
+Subject: [PATCH 30/35] hottyterm: hotty surfaces are layers the apprt
  composites
 
 This is, in order:
@@ -59,10 +59,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/renderer.zig              |   1 +
  src/renderer/State.zig        |   4 +
  src/renderer/generic.zig      |  43 +-
- src/renderer/hotty_layers.zig | 721 ++++++++++++++++++++++++++++++++++
+ src/renderer/hotty_layers.zig | 743 ++++++++++++++++++++++++++++++++++
  src/renderer/image.zig        |  23 +-
  src/termio/hotty.zig          | 218 +++++++++-
- 7 files changed, 992 insertions(+), 19 deletions(-)
+ 7 files changed, 1014 insertions(+), 19 deletions(-)
  create mode 100644 src/renderer/hotty_layers.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
@@ -229,10 +229,10 @@ index 962113d37..81885b5d7 100644
              try self.uploadBackgroundImage();
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
 new file mode 100644
-index 000000000..d7af66ad5
+index 000000000..5fbb5f391
 --- /dev/null
 +++ b/src/renderer/hotty_layers.zig
-@@ -0,0 +1,721 @@
+@@ -0,0 +1,743 @@
 +//! hottyterm: hotty surfaces the apprt composites over the terminal's frame,
 +//! as a browser composites layers. A change to one writes its pixels here
 +//! and asks the apprt for a draw: no terminal frame is drawn for it. The
@@ -253,7 +253,8 @@ index 000000000..d7af66ad5
 +//! the one without the other.
 +//!
 +//! The terminal's lock may be held when this mutex is taken, never the
-+//! other way round.
++//! other way round; a notifier (`notify_mutex`) takes it, never the other
++//! way round either.
 +
 +const std = @import("std");
 +const builtin = @import("builtin");
@@ -439,6 +440,8 @@ index 000000000..d7af66ad5
 +    loops: ?*Loops = null,
 +    /// To be taken off with the next frame (`Layers.takeOff`).
 +    take_off: bool = false,
++    /// The version the apprt last took (`take`).
++    taken: u64 = 0,
 +
 +    fn deinit(self: *Layer) void {
 +        if (self.loops) |l| l.release();
@@ -533,30 +536,44 @@ index 000000000..d7af66ad5
 +    /// Whether the sync under way made or let go of a layer.
 +    synced: bool = false,
 +    /// How the apprt is told a layer has new pixels, when not by a redraw.
++    /// Set and called under `notify_mutex`, not `mutex`.
 +    notifier: ?Notifier = null,
++    notify_mutex: std.Io.Mutex = .init,
 +    /// The last version given to a layer's pixels.
 +    stamp: u64 = 0,
 +
 +    pub const Notifier = struct {
 +        ctx: *anyopaque,
-+        /// Called under the lock: it only asks for a draw.
-+        f: *const fn (*anyopaque) void,
++        /// Called on the thread that painted, without the store's lock, so
++        /// it may take the pixels itself: true when it showed them, false
++        /// when the apprt wants a redraw for them as well.
++        f: *const fn (*anyopaque) bool,
 +    };
 +
++    /// Waits for a notification under way, so a notifier let go of is
++    /// never called after.
 +    pub fn setNotifier(self: *Layers, n: ?Notifier) void {
-+        self.lock();
-+        defer self.unlock();
++        self.notify_mutex.lockUncancelable(global.io());
++        defer self.notify_mutex.unlock(global.io());
 +        self.notifier = n;
 +    }
 +
 +    /// Tells the apprt a layer has new pixels: false when it has no
-+    /// notifier and wants a redraw.
++    /// notifier, or its notifier wants a redraw.
 +    pub fn notify(self: *Layers) bool {
++        self.notify_mutex.lockUncancelable(global.io());
++        defer self.notify_mutex.unlock(global.io());
++        const n = self.notifier orelse return false;
++        return n.f(n.ctx);
++    }
++
++    /// Whether a layer has pixels the apprt has not taken.
++    pub fn untaken(self: *Layers) bool {
 +        self.lock();
 +        defer self.unlock();
-+        const n = self.notifier orelse return false;
-+        n.f(n.ctx);
-+        return true;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| if (l.version != l.taken) return true;
++        return false;
 +    }
 +
 +    pub fn deinit(self: *Layers) void {
@@ -758,7 +775,8 @@ index 000000000..d7af66ad5
 +    };
 +
 +    /// Image `image_id`'s newest pixels, if their version is not
-+    /// `version`. `changed` is valid until the next call. Main thread.
++    /// `version` (versions start at 1). `changed` is valid until the next
++    /// call. One caller at a time per layer.
 +    pub fn take(self: *Layers, image_id: u32, version: u64, changed: *std.ArrayListUnmanaged(Rect)) ?Taken {
 +        self.lock();
 +        defer self.unlock();
@@ -775,6 +793,7 @@ index 000000000..d7af66ad5
 +            };
 +            l.pending.rects.clearRetainingCapacity();
 +            if (l.loops) |lp| lp.retain();
++            l.taken = l.version;
 +            return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items, .loops = l.loops };
 +        }
 +        return null;
@@ -807,10 +826,13 @@ index 000000000..d7af66ad5
 +
 +    var changed: std.ArrayListUnmanaged(Rect) = .empty;
 +    defer Layers.freeRects(&changed);
++    try std.testing.expect(ls.untaken());
 +    const first = ls.take(7, 0, &changed).?;
++    try std.testing.expect(!ls.untaken());
 +    // Held: the next write goes elsewhere.
 +    var frame: [w * h * 4]u8 = @splat(0);
 +    try std.testing.expect(ls.write("s", w, h, &frame, w * 4, &.{.{ .x = 1, .y = 0, .w = 1, .h = 1 }}, false));
++    try std.testing.expect(ls.untaken());
 +    const second = ls.take(7, first.version, &changed).?;
 +    try std.testing.expect(second.buffer != first.buffer);
 +    try std.testing.expectEqualSlices(Rect, &.{.{ .x = 1, .y = 0, .w = 1, .h = 1 }}, second.changed);

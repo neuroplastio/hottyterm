@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 02/34] hottyterm: the pointer, hover, the wheel and keys reach
+Subject: [PATCH 02/35] hottyterm: the pointer, hover, the wheel and keys reach
  a surface
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

@@ -1,0 +1,1148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 11:46:13 +0100
+Subject: [PATCH 35/35] gtk: hotty layers are Wayland subsurfaces the paint
+ thread commits
+
+On Wayland each hotty layer is a wl_subsurface of the window's surface,
+in desync mode, with wl_shm buffers (up to three) that the paint thread
+fills with the rectangles that changed and commits right after it paints
+(the store's notifier). GTK draws no frame for an animation: a pulsing
+dot at 144 Hz no longer costs a snapshot and GSK render of the window.
+
+The render surface's snapshot places the layers with each terminal frame,
+so a move goes out with GTK's commit of it; a subsurface whose buffer
+changes too is synchronized for that frame and back to desync after GDK
+commits it. Buffers hold only what shows (clipped to the frame and the
+widgets around it), padded to whole surface units at a fractional scale,
+shown through wp_viewporter. A layer GTK draws something over (a later
+widget whose last render node meets it, or a floating window's corners),
+and one shown at another size stay GL textures. GTK's offload of the
+terminal is off while there are layers, so no subsurface of GTK's sits
+above them; GTK draws the frame that turns it off. Subsurfaces have
+an empty input region. X11 is unchanged.
+
+The logic is in src/apprt/gtk/hotty_subsurfaces.zig. Upstream files get
+hooks: render_surface.zig (25 lines), Globals.zig (8, the three globals),
+SharedDeps.zig (5, viewporter's protocol) and gtk.zig (1, its tests):
+39 lines.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/apprt/gtk.zig                          |   1 +
+ src/apprt/gtk/class/render_surface.zig     |  29 +-
+ src/apprt/gtk/hotty_subsurfaces.zig        | 929 +++++++++++++++++++++
+ src/apprt/gtk/winproto/wayland/Globals.zig |   8 +
+ src/build/SharedDeps.zig                   |   5 +
+ 5 files changed, 968 insertions(+), 4 deletions(-)
+ create mode 100644 src/apprt/gtk/hotty_subsurfaces.zig
+
+diff --git a/src/apprt/gtk.zig b/src/apprt/gtk.zig
+index 9e07186e9..015ecb252 100644
+--- a/src/apprt/gtk.zig
++++ b/src/apprt/gtk.zig
+@@ -19,4 +19,5 @@ test {
+     _ = @import("gtk/media.zig");
+     _ = @import("gtk/portal.zig");
+     _ = @import("gtk/scale.zig");
++    if (@import("build_options").wayland) _ = @import("gtk/hotty_subsurfaces.zig"); // hottyterm
+ }
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index 1cca4bc97..b1be1b043 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -1,4 +1,5 @@
+ const std = @import("std");
++const build_options = @import("build_options");
+ 
+ const glib = @import("glib");
+ const gobject = @import("gobject");
+@@ -18,6 +19,12 @@ const hotty = @import("../../../termio/hotty.zig");
+ const hotty_layers = @import("../../../renderer/hotty_layers.zig");
+ const gl = @import("opengl");
+ const Planes = Dmabuf.Planes;
++/// hottyterm: hotty layers as Wayland subsurfaces (hotty_subsurfaces.zig).
++const LayerSubsurfaces = if (build_options.wayland) @import("../hotty_subsurfaces.zig").Host else struct {
++    fn gtkDraws(_: *const @This(), _: usize) bool {
++        return true;
++    }
++};
+ 
+ const log = std.log.scoped(.gtk_render_surface);
+ 
+@@ -95,6 +102,7 @@ pub const RenderSurface = extern struct {
+         /// GTK's; `layer_gl_failed` once it could not be had.
+         layer_gl: ?*gdk.GLContext = null,
+         layer_gl_failed: bool = false,
++        layer_subsurfaces: LayerSubsurfaces = .{}, // hottyterm
+ 
+         pub var offset: c_int = 0;
+     };
+@@ -129,12 +137,14 @@ pub const RenderSurface = extern struct {
+         self.connectScaleNotify();
+         self.as(gtk.Widget).queueDraw();
+         traceFrames(self.as(gtk.Widget)); // hottyterm: gov R-22's stamps
++        if (comptime build_options.wayland) self.private().layer_subsurfaces.realize(self.as(gtk.Widget)); // hottyterm
+     }
+ 
+     fn unrealize(self: *Self) callconv(.c) void {
+         const priv = self.private();
+ 
+         self.disconnectScaleNotify();
++        if (comptime build_options.wayland) priv.layer_subsurfaces.unrealize(); // hottyterm
+ 
+         if (priv.texture) |tex| {
+             tex.as(gobject.Object).unref();
+@@ -149,6 +159,12 @@ pub const RenderSurface = extern struct {
+         );
+     }
+ 
++    /// hottyterm: an unmapped surface shows no layers.
++    fn unmap(self: *Self) callconv(.c) void {
++        if (comptime build_options.wayland) self.private().layer_subsurfaces.unmap();
++        gtk.Widget.virtual_methods.unmap.call(Class.parent, self.as(gtk.Widget));
++    }
++
+     fn sizeAllocate(
+         self: *Self,
+         width: c_int,
+@@ -443,11 +459,14 @@ pub const RenderSurface = extern struct {
+         const core = priv.core_surface orelse return;
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
++        // hottyterm: on Wayland the compositor shows the layers it can.
++        if (comptime build_options.wayland) if (priv.texture) |t| priv.layer_subsurfaces.snapshot(ls, priv.geometry.items, @intCast(t.getWidth()), @intCast(t.getHeight()), ox, oy);
+         self.pruneLayerTextures();
+         if (priv.geometry.items.len == 0) return;
+         snap.pushClip(&.{ .f_origin = .{ .f_x = ox, .f_y = oy }, .f_size = .{ .f_width = w, .f_height = h } });
+         defer snap.pop();
+-        for (priv.geometry.items) |g| {
++        for (priv.geometry.items, 0..) |g, i| {
++            if (!priv.layer_subsurfaces.gtkDraws(i)) continue;
+             if (g.source_w == 0 or g.source_h == 0) continue;
+             const texture = self.layerTexture(ls, g.image_id) orelse continue;
+             const kx = @as(f32, @floatFromInt(g.w)) / @as(f32, @floatFromInt(g.source_w)) / scale;
+@@ -473,13 +492,13 @@ pub const RenderSurface = extern struct {
+         }
+     }
+ 
+-    /// Lets go of the textures of layers no longer in the frame.
++    /// Lets go of the textures of layers GTK no longer draws.
+     fn pruneLayerTextures(self: *Self) void {
+         const priv = self.private();
+         var it = priv.layer_textures.iterator();
+         while (it.next()) |e| {
+-            for (priv.geometry.items) |g| {
+-                if (g.image_id == e.key_ptr.*) break;
++            for (priv.geometry.items, 0..) |g, i| {
++                if (g.image_id == e.key_ptr.* and priv.layer_subsurfaces.gtkDraws(i)) break;
+             } else {
+                 // GL textures go in the layers' context (or none, without GL).
+                 if (e.value_ptr.slots.items.len > 0) _ = self.layerGl();
+@@ -688,6 +707,7 @@ pub const RenderSurface = extern struct {
+     /// Set the core surface to pull presents from. Nothing will
+     /// render when this is unset.
+     pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
++        if (comptime build_options.wayland) if (self.private().core_surface != core) self.private().layer_subsurfaces.drop(); // hottyterm
+         self.private().core_surface = core;
+         if (core) |c| c.renderer_state.hotty_layers.enabled.store(true, .release);
+     }
+@@ -837,6 +857,7 @@ pub const RenderSurface = extern struct {
+             // Virtual methods
+             gtk.Widget.virtual_methods.realize.implement(class, &realize);
+             gtk.Widget.virtual_methods.unrealize.implement(class, &unrealize);
++            gtk.Widget.virtual_methods.unmap.implement(class, &unmap); // hottyterm
+             gtk.Widget.virtual_methods.size_allocate.implement(class, &sizeAllocate);
+             gtk.Widget.virtual_methods.snapshot.implement(class, &snapshot);
+ 
+diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
+new file mode 100644
+index 000000000..37bd63360
+--- /dev/null
++++ b/src/apprt/gtk/hotty_subsurfaces.zig
+@@ -0,0 +1,929 @@
++//! hottyterm: hotty layers (renderer/hotty_layers.zig) as Wayland
++//! subsurfaces of the window's surface, which the compositor composites.
++//! The thread that painted a layer commits its pixels (`notify`), and GTK
++//! draws no frame for it (docs/compositor.md, "Stage 1 on Wayland").
++//!
++//! The main thread places the layers with each terminal frame (`place`, in
++//! the render surface's snapshot, so that where they show goes out with
++//! GTK's commit of that frame), and says which ones GTK must draw itself:
++//! those GTK draws something over (`cover`), and those a subsurface can't
++//! show. Buffers are wl_shm, made by either thread and destroyed only by
++//! the main thread, which dispatches their releases. `mutex` keeps the two
++//! threads apart; the store's lock is taken under it, never the other way.
++const Subsurfaces = @This();
++
++const std = @import("std");
++const gdk = @import("gdk");
++const gdk_wayland = @import("gdk_wayland");
++const gobject = @import("gobject");
++const graphene = @import("graphene");
++const gtk = @import("gtk");
++const wayland = @import("wayland");
++const wl = wayland.client.wl;
++const wp = wayland.client.wp;
++
++const global = @import("../../global.zig");
++const hotty_layers = @import("../../renderer/hotty_layers.zig");
++const Application = @import("class/application.zig").Application;
++const scale_util = @import("scale.zig");
++
++const Geometry = hotty_layers.Geometry;
++const Rect = hotty_layers.Rect;
++const Region = hotty_layers.Region;
++
++const alloc = std.heap.c_allocator;
++const log = std.log.scoped(.hotty_subsurfaces);
++
++/// Buffers a layer may have: one shown, one written, and one the
++/// compositor has not let go of yet.
++const MAX_BUFFERS = 3;
++
++/// A rectangle with signed edges, `x1` and `y1` excluded.
++pub const Box = struct {
++    x0: i32,
++    y0: i32,
++    x1: i32,
++    y1: i32,
++
++    pub fn empty(self: Box) bool {
++        return self.x1 <= self.x0 or self.y1 <= self.y0;
++    }
++
++    pub fn meet(a: Box, b: Box) Box {
++        return .{ .x0 = @max(a.x0, b.x0), .y0 = @max(a.y0, b.y0), .x1 = @min(a.x1, b.x1), .y1 = @min(a.y1, b.y1) };
++    }
++
++    pub fn overlaps(a: Box, b: Box) bool {
++        return !a.meet(b).empty();
++    }
++
++    /// `ofCss`, to the nearest device pixels, as GTK snaps a clip.
++    pub fn ofCssNearest(r: graphene.Rect, dx: f64, dy: f64, scale: f64) Box {
++        const x: f64 = @as(f64, r.f_origin.f_x) - dx;
++        const y: f64 = @as(f64, r.f_origin.f_y) - dy;
++        return .{
++            .x0 = @intFromFloat(@round(x * scale)),
++            .y0 = @intFromFloat(@round(y * scale)),
++            .x1 = @intFromFloat(@round((x + @as(f64, r.f_size.f_width)) * scale)),
++            .y1 = @intFromFloat(@round((y + @as(f64, r.f_size.f_height)) * scale)),
++        };
++    }
++
++    /// The device pixels CSS rectangle `r` touches, at `scale`, with
++    /// `(dx, dy)` CSS taken off first.
++    pub fn ofCss(r: graphene.Rect, dx: f64, dy: f64, scale: f64) Box {
++        const x: f64 = @as(f64, r.f_origin.f_x) - dx;
++        const y: f64 = @as(f64, r.f_origin.f_y) - dy;
++        return .{
++            .x0 = @intFromFloat(@floor(x * scale)),
++            .y0 = @intFromFloat(@floor(y * scale)),
++            .x1 = @intFromFloat(@ceil((x + @as(f64, r.f_size.f_width)) * scale)),
++            .y1 = @intFromFloat(@ceil((y + @as(f64, r.f_size.f_height)) * scale)),
++        };
++    }
++};
++
++/// Where the terminal's frame shows, for `place`.
++pub const Frame = struct {
++    /// Its size, and its top left on the window's surface, in device
++    /// pixels.
++    w: u32,
++    h: u32,
++    x: i32,
++    y: i32,
++    /// The surface's scale, in 120ths.
++    scale120: u32,
++    /// The part of it the widgets around it show, in its pixels.
++    clip: Box,
++    /// What GTK draws over it, in its pixels (`cover`).
++    cover: []const Box,
++};
++
++display: *wl.Display,
++compositor: *wl.Compositor,
++subcompositor: *wl.Subcompositor,
++viewporter: *wp.Viewporter,
++shm: *wl.Shm,
++/// The window's surface.
++parent: *wl.Surface,
++store: *hotty_layers.Layers,
++mutex: std.Io.Mutex = .init,
++/// By image id.
++subs: std.AutoArrayHashMapUnmanaged(u32, *Sub) = .empty,
++/// The shown ones, bottom first, as last stacked.
++order: std.ArrayListUnmanaged(*Sub) = .empty,
++next_order: std.ArrayListUnmanaged(*Sub) = .empty,
++/// Hidden in the frame under way, destroyed after it (`afterPaint`).
++gone: std.ArrayListUnmanaged(*Sub) = .empty,
++/// Layers GTK draws in the frame under way, in its pixels.
++drawn: std.ArrayListUnmanaged(Box) = .empty,
++changed: std.ArrayListUnmanaged(Rect) = .empty,
++
++const State = enum {
++    /// GTK draws it (or nothing does yet).
++    gtk,
++    /// Its subsurface shows it.
++    shown,
++    /// Nothing of it shows: its pixels are taken and dropped.
++    off,
++};
++
++const Sub = struct {
++    owner: *Subsurfaces,
++    image_id: u32,
++    surface: *wl.Surface,
++    subsurface: *wl.Subsurface,
++    viewport: *wp.Viewport,
++    buffers: std.ArrayListUnmanaged(*Buffer) = .empty,
++    newest: ?*Buffer = null,
++    /// The version of the store's pixels it has, 0 for none.
++    version: u64 = 0,
++    /// The image's size its buffers are for.
++    iw: u32 = 0,
++    ih: u32 = 0,
++    layout: Layout = .{},
++    /// Its position on the window's surface, in surface units.
++    x: i32 = 0,
++    y: i32 = 0,
++    state: State = .gtk,
++    /// Synchronized with the window's surface for the frame under way.
++    synced: bool = false,
++    /// A frame waits for a free buffer.
++    owed: bool = false,
++    /// In the frame `place` is placing.
++    seen: bool = false,
++};
++
++const Layout = struct {
++    /// Where the image's top left lands in the buffer, in device pixels.
++    ox: i32 = 0,
++    oy: i32 = 0,
++    /// The buffer's size, in device pixels and in surface units.
++    w: u32 = 0,
++    h: u32 = 0,
++    lw: i32 = 0,
++    lh: i32 = 0,
++    /// The part of the buffer that shows the image; the rest stays clear.
++    clip: Box = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 },
++    /// Surface units per `d` device pixels.
++    m: u32 = 1,
++    d: u32 = 1,
++};
++
++const Buffer = struct {
++    sub: *Sub,
++    wl_buffer: *wl.Buffer,
++    data: []align(std.heap.page_size_min) u8,
++    w: u32,
++    h: u32,
++    /// Attached, and not released by the compositor yet.
++    busy: bool = false,
++    /// Of a layout or image size gone: destroyed once released.
++    retired: bool = false,
++    /// What it lacks of the newest pixels, in the image's.
++    stale: Region = .{},
++};
++
++/// For `widget`'s window, on Wayland with subsurfaces and viewports, as
++/// the notifier of `store`. Main thread.
++pub fn create(widget: *gtk.Widget, store: *hotty_layers.Layers) ?*Subsurfaces {
++    const app = Application.default();
++    const w = switch (app.winproto().*) {
++        .wayland => |*v| v,
++        else => return null,
++    };
++    const native = widget.getNative() orelse return null;
++    const surface = native.getSurface() orelse return null;
++    const wls = gobject.ext.cast(gdk_wayland.WaylandSurface, surface) orelse return null;
++    const parent: *wl.Surface = @ptrCast(@alignCast(wls.getWlSurface() orelse return null));
++    const self = alloc.create(Subsurfaces) catch return null;
++    self.* = .{
++        .display = w.display,
++        .compositor = w.globals.get(.compositor) orelse return fail(self),
++        .subcompositor = w.globals.get(.subcompositor) orelse return fail(self),
++        .viewporter = w.globals.get(.viewporter) orelse return fail(self),
++        .shm = w.globals.get(.shm) orelse return fail(self),
++        .parent = parent,
++        .store = store,
++    };
++    store.setNotifier(.{ .ctx = self, .f = &notify });
++    return self;
++}
++
++fn fail(self: *Subsurfaces) ?*Subsurfaces {
++    alloc.destroy(self);
++    return null;
++}
++
++/// Whether it is still for `widget`'s window.
++pub fn isFor(self: *const Subsurfaces, widget: *gtk.Widget) bool {
++    const native = widget.getNative() orelse return false;
++    const surface = native.getSurface() orelse return false;
++    const wls = gobject.ext.cast(gdk_wayland.WaylandSurface, surface) orelse return false;
++    const parent: *wl.Surface = @ptrCast(@alignCast(wls.getWlSurface() orelse return false));
++    return parent == self.parent;
++}
++
++/// Destroys every subsurface; the store's notifier first. Main thread.
++pub fn destroy(self: *Subsurfaces) void {
++    self.store.setNotifier(null);
++    self.lock();
++    for (self.subs.values()) |s| self.destroySub(s);
++    for (self.gone.items) |s| self.destroySub(s);
++    self.unlock();
++    _ = self.display.flush();
++    self.subs.deinit(alloc);
++    self.order.deinit(alloc);
++    self.next_order.deinit(alloc);
++    self.gone.deinit(alloc);
++    self.drawn.deinit(alloc);
++    hotty_layers.Layers.freeRects(&self.changed);
++    alloc.destroy(self);
++}
++
++fn lock(self: *Subsurfaces) void {
++    self.mutex.lockUncancelable(global.io());
++}
++
++fn unlock(self: *Subsurfaces) void {
++    self.mutex.unlock(global.io());
++}
++
++/// The store's notifier: commits the new pixels of every layer its
++/// subsurface shows. True unless a layer still has pixels only GTK can
++/// show. The paint thread, after a paint.
++fn notify(ctx: *anyopaque) bool {
++    const self: *Subsurfaces = @ptrCast(@alignCast(ctx));
++    self.lock();
++    for (self.subs.values()) |s| switch (s.state) {
++        .shown => self.refresh(s),
++        .off => self.drop(s),
++        .gtk => {},
++    };
++    self.unlock();
++    _ = self.display.flush();
++    return !self.store.untaken();
++}
++
++/// Places the layers `geometry` shows in `frame`, the terminal frame GTK
++/// is drawing, and sets `gtk_draws[i]` for each one GTK must draw itself.
++/// With `allowed` false, GTK draws them all. True if a subsurface shows.
++/// Main thread, in the render surface's snapshot.
++pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allowed: bool, gtk_draws: []bool) bool {
++    self.lock();
++    defer self.unlock();
++    for (self.subs.values()) |s| s.seen = false;
++    self.drawn.clearRetainingCapacity();
++    self.next_order.clearRetainingCapacity();
++    const whole: Box = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(frame.w), .y1 = @intCast(frame.h) };
++    const shows = whole.meet(frame.clip);
++    for (geometry, 0..) |g, i| {
++        gtk_draws[i] = true;
++        const at: Box = .{ .x0 = g.x, .y0 = g.y, .x1 = g.x + @as(i32, @intCast(g.w)), .y1 = g.y + @as(i32, @intCast(g.h)) };
++        const s = self.sub(g.image_id) orelse {
++            self.drawn.append(alloc, at.meet(whole)) catch {};
++            continue;
++        };
++        if (s.seen) {
++            // The same image twice: GTK draws the second.
++            self.drawn.append(alloc, at.meet(whole)) catch {};
++            continue;
++        }
++        s.seen = true;
++        const visible = at.meet(shows);
++        if (visible.empty() or g.source_w == 0 or g.source_h == 0) {
++            self.hide(s, .off);
++            gtk_draws[i] = false;
++            continue;
++        }
++        const own_size = g.w == g.source_w and g.h == g.source_h;
++        const covered = for (frame.cover) |c| {
++            if (c.overlaps(visible)) break true;
++        } else for (self.drawn.items) |d| {
++            if (d.overlaps(visible)) break true;
++        } else false;
++        if (!allowed or !own_size or covered or frame.scale120 == 0) {
++            self.hide(s, .gtk);
++            self.drawn.append(alloc, at.meet(whole)) catch {};
++            continue;
++        }
++        self.show(s, g, visible, frame);
++        self.next_order.append(alloc, s) catch {};
++        gtk_draws[i] = false;
++    }
++    // Gone from the frame: hidden with it, destroyed after.
++    var k: usize = 0;
++    while (k < self.subs.count()) {
++        const s = self.subs.values()[k];
++        if (s.seen) {
++            k += 1;
++            continue;
++        }
++        self.hide(s, .off);
++        self.subs.swapRemoveAt(k);
++        self.gone.append(alloc, s) catch self.destroySub(s);
++    }
++    // The stacking, where it changed: the frame's order, bottom first.
++    if (!std.mem.eql(*Sub, self.order.items, self.next_order.items)) {
++        for (self.next_order.items, 0..) |s, i| {
++            s.subsurface.placeAbove(if (i == 0) self.parent else self.next_order.items[i - 1].surface);
++        }
++        std.mem.swap(std.ArrayListUnmanaged(*Sub), &self.order, &self.next_order);
++    }
++    return self.order.items.len > 0;
++}
++
++/// Hides every layer, until the next `place`. Main thread.
++pub fn hideAll(self: *Subsurfaces) void {
++    self.lock();
++    defer self.unlock();
++    for (self.subs.values()) |s| self.hide(s, .off);
++    self.order.clearRetainingCapacity();
++}
++
++/// After GTK committed the frame `place` placed: the subsurfaces go back
++/// to desync, and the ones gone are destroyed. Main thread.
++pub fn afterPaint(self: *Subsurfaces) void {
++    self.lock();
++    defer self.unlock();
++    var any = false;
++    for (self.subs.values()) |s| {
++        if (s.synced) {
++            s.subsurface.setDesync();
++            s.synced = false;
++            any = true;
++        }
++        self.reap(s);
++    }
++    for (self.gone.items) |s| self.destroySub(s);
++    if (self.gone.items.len > 0) any = true;
++    self.gone.clearRetainingCapacity();
++    if (any) _ = self.display.flush();
++}
++
++/// Image `id`'s subsurface, made if it has none.
++fn sub(self: *Subsurfaces, id: u32) ?*Sub {
++    if (self.subs.get(id)) |s| return s;
++    const s = alloc.create(Sub) catch return null;
++    const surface = self.compositor.createSurface() catch {
++        alloc.destroy(s);
++        return null;
++    };
++    const subsurface = self.subcompositor.getSubsurface(surface, self.parent) catch {
++        surface.destroy();
++        alloc.destroy(s);
++        return null;
++    };
++    const viewport = self.viewporter.getViewport(surface) catch {
++        subsurface.destroy();
++        surface.destroy();
++        alloc.destroy(s);
++        return null;
++    };
++    // The pointer goes through to the window.
++    if (self.compositor.createRegion()) |region| {
++        surface.setInputRegion(region);
++        region.destroy();
++    } else |_| {}
++    s.* = .{ .owner = self, .image_id = id, .surface = surface, .subsurface = subsurface, .viewport = viewport };
++    self.subs.put(alloc, id, s) catch {
++        self.destroySub(s);
++        return null;
++    };
++    return s;
++}
++
++/// Shows `s` where `visible` (in the frame's pixels) is: moved, and when
++/// its buffer must change, synchronized with GTK's commit.
++fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) void {
++    const n = frame.scale120;
++    const gcd = std.math.gcd(n, 120);
++    const m: u32 = 120 / gcd;
++    const d: i32 = @intCast(n / gcd);
++    // On the window's surface, in device pixels, rounded out to whole
++    // surface units.
++    const sx0 = frame.x + visible.x0;
++    const sy0 = frame.y + visible.y0;
++    const sx1 = frame.x + visible.x1;
++    const sy1 = frame.y + visible.y1;
++    const ax0 = @divFloor(sx0, d) * d;
++    const ay0 = @divFloor(sy0, d) * d;
++    const ax1 = -@divFloor(-sx1, d) * d;
++    const ay1 = -@divFloor(-sy1, d) * d;
++    const mi: i32 = @intCast(m);
++    const layout: Layout = .{
++        .ox = frame.x + g.x - @as(i32, @intCast(g.source_x)) - ax0,
++        .oy = frame.y + g.y - @as(i32, @intCast(g.source_y)) - ay0,
++        .w = @intCast(ax1 - ax0),
++        .h = @intCast(ay1 - ay0),
++        .lw = @divExact(ax1 - ax0, d) * mi,
++        .lh = @divExact(ay1 - ay0, d) * mi,
++        .clip = .{ .x0 = sx0 - ax0, .y0 = sy0 - ay0, .x1 = sx1 - ax0, .y1 = sy1 - ay0 },
++        .m = m,
++        .d = @intCast(d),
++    };
++    const x = @divExact(ax0, d) * mi;
++    const y = @divExact(ay0, d) * mi;
++    if (s.state != .shown or !std.meta.eql(layout, s.layout)) {
++        if (!s.synced) {
++            s.subsurface.setSync();
++            s.synced = true;
++        }
++        if (!std.meta.eql(layout, s.layout)) {
++            self.retire(s);
++            s.layout = layout;
++            s.viewport.setDestination(layout.lw, layout.lh);
++        }
++        // All of it, from the newest pixels.
++        for (s.buffers.items) |b| b.stale.add(.{ .x = 0, .y = 0, .w = s.iw, .h = s.ih });
++        s.version = 0;
++        s.state = .shown;
++        self.refresh(s);
++    }
++    if (x != s.x or y != s.y) {
++        s.subsurface.setPosition(x, y);
++        s.x = x;
++        s.y = y;
++    }
++}
++
++/// Stops showing `s`, in step with GTK's commit; GTK draws it from now
++/// on, or nothing does.
++fn hide(self: *Subsurfaces, s: *Sub, state: State) void {
++    _ = self;
++    if (s.state == .shown) {
++        if (!s.synced) {
++            s.subsurface.setSync();
++            s.synced = true;
++        }
++        s.surface.attach(null, 0, 0);
++        s.surface.commit();
++    }
++    if (s.state != state) s.version = 0;
++    s.state = state;
++    s.owed = false;
++}
++
++/// Writes `s`'s new pixels into a buffer the compositor isn't reading and
++/// commits it. Under the lock.
++fn refresh(self: *Subsurfaces, s: *Sub) void {
++    const t = self.store.take(s.image_id, s.version, &self.changed) orelse return;
++    defer t.buffer.release();
++    // GTK plays no loops (none come); a subsurface would show only pixels.
++    defer if (t.loops) |l| l.release();
++    const whole: Rect = .{ .x = 0, .y = 0, .w = t.w, .h = t.h };
++    var changed: []const Rect = self.changed.items;
++    if (t.w != s.iw or t.h != s.ih) {
++        // Another image size: new buffers, all of it.
++        self.retire(s);
++        s.iw = t.w;
++        s.ih = t.h;
++    }
++    if (s.version == 0) changed = &.{whole};
++    const b = self.pick(s) orelse {
++        // All held: kept for the next release (`onBuffer`).
++        for (s.buffers.items) |o| if (!o.retired) for (changed) |r| o.stale.add(r);
++        s.version = t.version;
++        s.owed = true;
++        return;
++    };
++    var bounds: ?Box = null;
++    for (b.stale.rects.items) |r| unite(&bounds, writeRect(b, s.layout, t, r));
++    for (changed) |r| unite(&bounds, writeRect(b, s.layout, t, r));
++    b.stale.rects.clearRetainingCapacity();
++    for (s.buffers.items) |o| if (o != b and !o.retired) for (changed) |r| o.stale.add(r);
++    s.version = t.version;
++    s.owed = false;
++    s.newest = b;
++    b.busy = true;
++    s.surface.attach(b.wl_buffer, 0, 0);
++    if (bounds) |r| {
++        // In surface units, rounded out.
++        const m: i32 = @intCast(s.layout.m);
++        const d: i32 = @intCast(s.layout.d);
++        const x0 = @divFloor(r.x0 * m, d);
++        const y0 = @divFloor(r.y0 * m, d);
++        const x1 = -@divFloor(-r.x1 * m, d);
++        const y1 = -@divFloor(-r.y1 * m, d);
++        s.surface.damage(x0, y0, x1 - x0, y1 - y0);
++    }
++    s.surface.commit();
++}
++
++/// Takes and lets go of `s`'s new pixels, which nothing shows.
++fn drop(self: *Subsurfaces, s: *Sub) void {
++    const t = self.store.take(s.image_id, s.version, &self.changed) orelse return;
++    t.buffer.release();
++    if (t.loops) |l| l.release();
++    s.version = t.version;
++}
++
++fn unite(acc: *?Box, r: ?Box) void {
++    const b = r orelse return;
++    acc.* = if (acc.*) |a| .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1) } else b;
++}
++
++/// A buffer of `s` to write: its newest when released, else another
++/// released one, else a new one while it has fewer than `MAX_BUFFERS`.
++fn pick(self: *Subsurfaces, s: *Sub) ?*Buffer {
++    if (s.newest) |b| if (!b.busy and !b.retired) return b;
++    var live: usize = 0;
++    for (s.buffers.items) |b| {
++        if (b.retired) continue;
++        if (!b.busy) return b;
++        live += 1;
++    }
++    if (live >= MAX_BUFFERS) return null;
++    return self.newBuffer(s) catch |err| {
++        log.warn("no buffer for a hotty layer: {}", .{err});
++        return null;
++    };
++}
++
++fn newBuffer(self: *Subsurfaces, s: *Sub) !*Buffer {
++    const w = s.layout.w;
++    const h = s.layout.h;
++    if (w == 0 or h == 0) return error.Empty;
++    const stride = w * 4;
++    const size = @as(usize, stride) * h;
++    const fd = std.c.memfd_create("hotty-layer", 0x0001); // MFD_CLOEXEC
++    if (fd < 0) return error.MemfdFailed;
++    defer _ = std.c.close(fd);
++    if (std.c.ftruncate(fd, @intCast(size)) != 0) return error.TruncateFailed;
++    const data = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, std.c.MAP{ .TYPE = .SHARED }, fd, 0);
++    errdefer std.posix.munmap(data);
++    const pool = try self.shm.createPool(fd, @intCast(size));
++    defer pool.destroy();
++    const wl_buffer = try pool.createBuffer(0, @intCast(w), @intCast(h), @intCast(stride), .argb8888);
++    errdefer wl_buffer.destroy();
++    const b = try alloc.create(Buffer);
++    errdefer alloc.destroy(b);
++    b.* = .{ .sub = s, .wl_buffer = wl_buffer, .data = data, .w = w, .h = h };
++    try s.buffers.append(alloc, b);
++    // All of it is to be written.
++    b.stale.add(.{ .x = 0, .y = 0, .w = s.iw, .h = s.ih });
++    wl_buffer.setListener(*Buffer, onBuffer, b);
++    return b;
++}
++
++/// The compositor let go of a buffer: an old one goes, and a frame that
++/// waited for it is committed. The main thread, which dispatches the
++/// default queue.
++fn onBuffer(_: *wl.Buffer, event: wl.Buffer.Event, b: *Buffer) void {
++    switch (event) {
++        .release => {
++            const s = b.sub;
++            const self = s.owner;
++            self.lock();
++            defer self.unlock();
++            b.busy = false;
++            if (b.retired) {
++                self.destroyBuffer(s, b);
++                return;
++            }
++            if (s.owed and s.state == .shown) {
++                self.refresh(s);
++                _ = self.display.flush();
++            }
++        },
++    }
++}
++
++/// Retires `s`'s buffers: a new layout or image size needs new ones. Those
++/// the compositor holds go when released; the main thread lets go of the
++/// rest (`reap`).
++fn retire(self: *Subsurfaces, s: *Sub) void {
++    _ = self;
++    for (s.buffers.items) |b| b.retired = true;
++    s.newest = null;
++}
++
++/// Destroys `s`'s retired buffers the compositor doesn't hold. Main thread.
++fn reap(self: *Subsurfaces, s: *Sub) void {
++    var i: usize = 0;
++    while (i < s.buffers.items.len) {
++        const b = s.buffers.items[i];
++        if (b.retired and !b.busy) {
++            self.destroyBuffer(s, b);
++            continue;
++        }
++        i += 1;
++    }
++}
++
++/// Main thread.
++fn destroyBuffer(self: *Subsurfaces, s: *Sub, b: *Buffer) void {
++    _ = self;
++    for (s.buffers.items, 0..) |o, i| if (o == b) {
++        _ = s.buffers.swapRemove(i);
++        break;
++    };
++    if (s.newest == b) s.newest = null;
++    b.wl_buffer.destroy();
++    std.posix.munmap(b.data);
++    b.stale.rects.deinit(alloc);
++    alloc.destroy(b);
++}
++
++/// Main thread.
++fn destroySub(self: *Subsurfaces, s: *Sub) void {
++    while (s.buffers.items.len > 0) self.destroyBuffer(s, s.buffers.items[0]);
++    s.buffers.deinit(alloc);
++    s.viewport.destroy();
++    s.subsurface.destroy();
++    s.surface.destroy();
++    alloc.destroy(s);
++}
++
++/// Rect `r` of the image `t` (premultiplied RGBA) into `b` (premultiplied
++/// ARGB8888, that is BGRA in memory), where `layout` puts it and within
++/// its clip. The part of `b` written.
++fn writeRect(b: *Buffer, layout: Layout, t: hotty_layers.Layers.Taken, r: Rect) ?Box {
++    const img: Box = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(t.w), .y1 = @intCast(t.h) };
++    const src: Box = .{ .x0 = @intCast(r.x), .y0 = @intCast(r.y), .x1 = @intCast(r.x + r.w), .y1 = @intCast(r.y + r.h) };
++    const s = src.meet(img);
++    const dst = (Box{ .x0 = s.x0 + layout.ox, .y0 = s.y0 + layout.oy, .x1 = s.x1 + layout.ox, .y1 = s.y1 + layout.oy })
++        .meet(layout.clip)
++        .meet(.{ .x0 = 0, .y0 = 0, .x1 = @intCast(b.w), .y1 = @intCast(b.h) });
++    if (dst.empty()) return null;
++    const n: usize = @intCast(dst.x1 - dst.x0);
++    var y = dst.y0;
++    while (y < dst.y1) : (y += 1) {
++        const sy: usize = @intCast(y - layout.oy);
++        const sx: usize = @intCast(dst.x0 - layout.ox);
++        const from: [*]align(1) const u32 = @ptrCast(t.buffer.data[(sy * t.w + sx) * 4 ..].ptr);
++        const to: [*]align(1) u32 = @ptrCast(b.data[(@as(usize, @intCast(y)) * b.w + @as(usize, @intCast(dst.x0))) * 4 ..].ptr);
++        bgra(to, from, n);
++    }
++    return dst;
++}
++
++/// RGBA to BGRA, `n` pixels.
++fn bgra(dst: [*]align(1) u32, src: [*]align(1) const u32, n: usize) void {
++    var x: usize = 0;
++    const V = 8;
++    while (x + V <= n) : (x += V) {
++        const v: @Vector(V, u32) = src[x..][0..V].*;
++        dst[x..][0..V].* = (v & @as(@Vector(V, u32), @splat(0xFF00FF00))) |
++            ((v & @as(@Vector(V, u32), @splat(0xFF))) << @splat(16)) |
++            ((v >> @splat(16)) & @as(@Vector(V, u32), @splat(0xFF)));
++    }
++    while (x < n) : (x += 1) {
++        const v = src[x];
++        dst[x] = (v & 0xFF00FF00) | ((v & 0xFF) << 16) | ((v >> 16) & 0xFF);
++    }
++}
++
++/// What GTK draws over render surface `rs`, in device pixels from the top
++/// left of its frame, which `rs` draws `(dx, dy)` CSS from its own:
++/// for each widget painted after `rs` (the later siblings of `rs` and of
++/// each widget around it, up to the window, less popovers, which are
++/// surfaces of their own), the bounds of its last render node; and a
++/// floating window's rounded corners. Main thread, after GTK painted.
++pub fn cover(rs: *gtk.Widget, dx: f64, dy: f64, scale: f64, out: *std.ArrayListUnmanaged(Box)) void {
++    out.clearRetainingCapacity();
++    var child = rs;
++    while (child.getParent()) |parent| : (child = parent) {
++        var next = child.getNextSibling();
++        while (next) |w| : (next = w.getNextSibling()) {
++            if (w.getMapped() == 0) continue;
++            if (gobject.ext.cast(gtk.Native, w) != null) continue;
++            if (drawnBy(rs, w)) |r| out.append(alloc, Box.ofCss(r, dx, dy, scale)) catch return;
++        }
++        if (gobject.ext.cast(gtk.Native, parent) != null) break;
++    }
++    corners(rs, dx, dy, scale, out);
++}
++
++/// The bounds, in `rs`'s coordinates, of what `w` drew last.
++fn drawnBy(rs: *gtk.Widget, w: *gtk.Widget) ?graphene.Rect {
++    var at: graphene.Rect = undefined;
++    if (w.computeBounds(rs, &at) == 0) return null;
++    var own: graphene.Rect = undefined;
++    if (w.computeBounds(w, &own) == 0) return null;
++    if (own.f_size.f_width <= 0 or own.f_size.f_height <= 0) return null;
++    const paintable = gtk.WidgetPaintable.new(w);
++    defer paintable.as(gobject.Object).unref();
++    const snap = gtk.Snapshot.new();
++    paintable.as(gdk.Paintable).snapshot(snap.as(gdk.Snapshot), own.f_size.f_width, own.f_size.f_height);
++    const node = snap.freeToNode() orelse return null;
++    defer node.unref();
++    var b: graphene.Rect = undefined;
++    node.getBounds(&b);
++    if (b.f_size.f_width <= 0 or b.f_size.f_height <= 0) return null;
++    // The paintable draws from the widget's own top left.
++    b.f_origin.f_x += at.f_origin.f_x;
++    b.f_origin.f_y += at.f_origin.f_y;
++    return b;
++}
++
++/// libadwaita's window radius (`--window-radius`), in CSS pixels.
++const window_radius = 15;
++
++fn corners(rs: *gtk.Widget, dx: f64, dy: f64, scale: f64, out: *std.ArrayListUnmanaged(Box)) void {
++    const native = rs.getNative() orelse return;
++    const surface = native.getSurface() orelse return;
++    const toplevel = gobject.ext.cast(gdk.Toplevel, surface) orelse return;
++    const state = toplevel.getState();
++    if (state.fullscreen or state.maximized or state.tiled) return;
++    const win = gobject.ext.cast(gtk.Widget, native) orelse return;
++    var b: graphene.Rect = undefined;
++    if (win.computeBounds(rs, &b) == 0) return;
++    const r: f32 = window_radius;
++    const x0 = b.f_origin.f_x;
++    const y0 = b.f_origin.f_y;
++    const x1 = x0 + b.f_size.f_width - r;
++    const y1 = y0 + b.f_size.f_height - r;
++    for ([_][2]f32{ .{ x0, y0 }, .{ x1, y0 }, .{ x0, y1 }, .{ x1, y1 } }) |c| {
++        const sq: graphene.Rect = .{ .f_origin = .{ .f_x = c[0], .f_y = c[1] }, .f_size = .{ .f_width = r, .f_height = r } };
++        out.append(alloc, Box.ofCss(sq, dx, dy, scale)) catch return;
++    }
++}
++
++/// The part of render surface `rs` the widgets around it show (those that
++/// clip their children), as `cover` gives its rectangles.
++pub fn clip(rs: *gtk.Widget, dx: f64, dy: f64, scale: f64) Box {
++    var out: Box = .{ .x0 = std.math.minInt(i32), .y0 = std.math.minInt(i32), .x1 = std.math.maxInt(i32), .y1 = std.math.maxInt(i32) };
++    var w = rs.getParent();
++    while (w) |a| : (w = a.getParent()) {
++        if (a.getOverflow() == .hidden) {
++            var b: graphene.Rect = undefined;
++            if (a.computeBounds(rs, &b) != 0) out = out.meet(Box.ofCssNearest(b, dx, dy, scale));
++        }
++        if (gobject.ext.cast(gtk.Native, a) != null) break;
++    }
++    return out;
++}
++
++/// What a render surface keeps for its layers' subsurfaces, and the hooks
++/// it calls. Main thread.
++pub const Host = struct {
++    /// The render surface, from its realize on.
++    widget: ?*gtk.Widget = null,
++    subs: ?*Subsurfaces = null,
++    failed: bool = false,
++    /// Which layers of the frame GTK draws itself (not a subsurface).
++    gtk_draws: std.ArrayListUnmanaged(bool) = .empty,
++    /// What GTK draws over the frame, as of its last paint (`cover`).
++    cover: std.ArrayListUnmanaged(Box) = .empty,
++    cover_next: std.ArrayListUnmanaged(Box) = .empty,
++    /// Where the frame was placed on the window's surface.
++    origin: [2]i32 = .{ 0, 0 },
++    /// Whether the terminal's offload is off.
++    offload_off: bool = false,
++    clock: ?*gdk.FrameClock = null,
++    clock_ids: [2]c_ulong = .{ 0, 0 },
++
++    /// Watches the frame clock: its layout (`onClockLayout`) and after its
++    /// paint (`onClockAfterPaint`).
++    pub fn realize(self: *Host, widget: *gtk.Widget) void {
++        self.widget = widget;
++        if (self.clock != null) return;
++        const clock = widget.getFrameClock() orelse return;
++        self.clock = clock;
++        _ = clock.as(gobject.Object).ref();
++        const S = gdk.FrameClock.signals;
++        self.clock_ids[0] = S.layout.connect(clock, *Host, &onClockLayout, self, .{});
++        self.clock_ids[1] = S.after_paint.connect(clock, *Host, &onClockAfterPaint, self, .{});
++    }
++
++    pub fn unrealize(self: *Host) void {
++        if (self.clock) |clock| {
++            for (self.clock_ids) |id| if (id != 0) gobject.signalHandlerDisconnect(clock.as(gobject.Object), id);
++            clock.as(gobject.Object).unref();
++        }
++        self.clock = null;
++        self.clock_ids = .{ 0, 0 };
++        self.drop();
++        self.gtk_draws.clearAndFree(alloc);
++        self.cover.clearAndFree(alloc);
++        self.cover_next.clearAndFree(alloc);
++    }
++
++    /// An unmapped surface shows no layers.
++    pub fn unmap(self: *Host) void {
++        if (self.subs) |s| s.hideAll();
++    }
++
++    /// Destroys the subsurfaces (another terminal, or none), and lets GTK
++    /// offload the terminal again.
++    pub fn drop(self: *Host) void {
++        if (self.subs) |s| s.destroy();
++        self.subs = null;
++        self.failed = false;
++        self.cover.clearRetainingCapacity();
++        if (self.offload_off) {
++            if (self.graphicsOffload()) |o| o.setEnabled(.enabled);
++            self.offload_off = false;
++        }
++    }
++
++    /// Whether GTK draws layer `i` of the frame.
++    pub fn gtkDraws(self: *const Host, i: usize) bool {
++        return i >= self.gtk_draws.items.len or self.gtk_draws.items[i];
++    }
++
++    /// In the render surface's snapshot, for GTK's commit of this frame:
++    /// places the layers of `geometry` a subsurface can show, in the
++    /// `w`×`h` frame drawn `(ox, oy)` CSS from the widget's top left; GTK
++    /// draws the rest (`gtkDraws`).
++    pub fn snapshot(self: *Host, store: *hotty_layers.Layers, geometry: []const Geometry, w: u32, h: u32, ox: f32, oy: f32) void {
++        self.gtk_draws.resize(alloc, geometry.len) catch self.gtk_draws.clearRetainingCapacity();
++        @memset(self.gtk_draws.items, true);
++        if (geometry.len == 0 and self.subs == null) return;
++        const widget = self.widget orelse return;
++        const subs = self.subsurfaces(widget, store) orelse return;
++        const layout = scale_util.widgetLayout(widget);
++        const x: i32 = @intFromFloat(@round(layout.origin.x * layout.scale));
++        const y: i32 = @intFromFloat(@round(layout.origin.y * layout.scale));
++        self.origin = .{ x, y };
++        if (self.gtk_draws.items.len != geometry.len) return;
++        _ = subs.place(geometry, .{
++            .w = w,
++            .h = h,
++            .x = x,
++            .y = y,
++            .scale120 = @intFromFloat(@round(layout.scale * 120)),
++            .clip = clip(widget, ox, oy, layout.scale),
++            .cover = self.cover.items,
++        }, self.offload_off, self.gtk_draws.items);
++    }
++
++    /// The subsurfaces for `widget`'s window, made the first time. Null
++    /// without Wayland subsurfaces: GTK draws the layers.
++    fn subsurfaces(self: *Host, widget: *gtk.Widget, store: *hotty_layers.Layers) ?*Subsurfaces {
++        if (self.subs) |s| {
++            if (s.isFor(widget)) return s;
++            self.drop();
++        }
++        if (self.failed) return null;
++        self.subs = create(widget, store) orelse {
++            self.failed = true;
++            return null;
++        };
++        return self.subs;
++    }
++
++    /// The terminal's `GtkGraphicsOffload`, which GTK may put on a
++    /// subsurface of its own.
++    fn graphicsOffload(self: *Host) ?*gtk.GraphicsOffload {
++        const widget = self.widget orelse return null;
++        const parent = widget.getParent() orelse return null;
++        return gobject.ext.cast(gtk.GraphicsOffload, parent);
++    }
++
++    /// Laid out: if the frame moved on the window's surface without a new
++    /// one (a split dragged), the layers move with it in this paint.
++    fn onClockLayout(_: *gdk.FrameClock, self: *Host) callconv(.c) void {
++        if (self.subs == null) return;
++        const widget = self.widget orelse return;
++        if (widget.getMapped() == 0) return;
++        const layout = scale_util.widgetLayout(widget);
++        const x: i32 = @intFromFloat(@round(layout.origin.x * layout.scale));
++        const y: i32 = @intFromFloat(@round(layout.origin.y * layout.scale));
++        if (x != self.origin[0] or y != self.origin[1]) widget.queueDraw();
++    }
++
++    /// GTK committed its frame: the subsurfaces go back to desync; the
++    /// terminal's offload is off while there are layers, so no subsurface
++    /// of GTK's sits above theirs; and what GTK draws over the frame is
++    /// read again, and the frame drawn again when it changed.
++    fn onClockAfterPaint(_: *gdk.FrameClock, self: *Host) callconv(.c) void {
++        const subs = self.subs orelse return;
++        const widget = self.widget orelse return;
++        subs.afterPaint();
++        const layers = self.gtk_draws.items.len > 0;
++        if (layers != self.offload_off) {
++            // GTK drew every layer in this frame (`place` without
++            // `offload_off`), so no subsurface of ours showed.
++            if (self.graphicsOffload()) |o| o.setEnabled(if (layers) .disabled else .enabled);
++            self.offload_off = layers;
++            if (layers) widget.queueDraw();
++        }
++        if (!layers or widget.getMapped() == 0) {
++            self.cover.clearRetainingCapacity();
++            return;
++        }
++        const layout = scale_util.widgetLayout(widget);
++        const d = layout.snapOrigin();
++        Subsurfaces.cover(widget, d.x, d.y, layout.scale, &self.cover_next);
++        const a = std.mem.sliceAsBytes(self.cover.items);
++        const b = std.mem.sliceAsBytes(self.cover_next.items);
++        if (std.mem.eql(u8, a, b)) return;
++        std.mem.swap(std.ArrayListUnmanaged(Box), &self.cover, &self.cover_next);
++        widget.queueDraw();
++    }
++};
++
++test "Box.ofCss rounds out" {
++    const r: graphene.Rect = .{ .f_origin = .{ .f_x = 1.5, .f_y = 0 }, .f_size = .{ .f_width = 2, .f_height = 1 } };
++    try std.testing.expectEqual(Box{ .x0 = 1, .y0 = 0, .x1 = 4, .y1 = 1 }, Box.ofCss(r, 0, 0, 1));
++    try std.testing.expectEqual(Box{ .x0 = 2, .y0 = 0, .x1 = 6, .y1 = 2 }, Box.ofCss(r, 0.5, 0, 2));
++}
++
++test "bgra swaps red and blue" {
++    var src: [11]u32 = @splat(0x80402010);
++    var dst: [11]u32 = @splat(0);
++    bgra(&dst, &src, src.len);
++    for (dst) |v| try std.testing.expectEqual(@as(u32, 0x80102040), v);
++}
+diff --git a/src/apprt/gtk/winproto/wayland/Globals.zig b/src/apprt/gtk/winproto/wayland/Globals.zig
+index f02b1307a..13158d773 100644
+--- a/src/apprt/gtk/winproto/wayland/Globals.zig
++++ b/src/apprt/gtk/winproto/wayland/Globals.zig
+@@ -9,6 +9,7 @@ const ext = wayland.client.ext;
+ const kde = wayland.client.kde;
+ const org = wayland.client.org;
+ const vicinae = wayland.client.vicinae;
++const wp = wayland.client.wp;
+ const xdg = wayland.client.xdg;
+ 
+ const log = std.log.scoped(.winproto_wayland_globals);
+@@ -35,6 +36,10 @@ pub const Tag = enum {
+     kde_output_order,
+     vicinae_hotkey_manager,
+     xdg_activation,
++    // hottyterm: hotty layers are subsurfaces (hotty_subsurfaces.zig).
++    subcompositor,
++    shm,
++    viewporter,
+ 
+     fn Type(comptime self: Tag) type {
+         return switch (self) {
+@@ -45,6 +50,9 @@ pub const Tag = enum {
+             .kde_output_order => kde.OutputOrderV1,
+             .vicinae_hotkey_manager => vicinae.HotkeyManagerV1,
+             .xdg_activation => xdg.ActivationV1,
++            .subcompositor => wl.Subcompositor,
++            .shm => wl.Shm,
++            .viewporter => wp.Viewporter,
+         };
+     }
+ };
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+index da081f077..bce8cc585 100644
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -848,6 +848,7 @@ fn addGtk(
+         );
+         scanner.addSystemProtocol("staging/xdg-activation/xdg-activation-v1.xml");
+         scanner.addSystemProtocol("staging/ext-background-effect/ext-background-effect-v1.xml");
++        scanner.addSystemProtocol("stable/viewporter/viewporter.xml"); // hottyterm: hotty layers
+         scanner.addCustomProtocol(
+             b.path("src/apprt/gtk/winproto/wayland/protocols/vicinae-hotkey-v1.xml"),
+         );
+@@ -861,6 +862,10 @@ fn addGtk(
+         scanner.generate("xdg_activation_v1", 1);
+         scanner.generate("ext_background_effect_manager_v1", 1);
+         scanner.generate("vicinae_hotkey_manager_v1", 1);
++        // hottyterm: hotty layers are subsurfaces (apprt/gtk/hotty_subsurfaces.zig).
++        scanner.generate("wl_subcompositor", 1);
++        scanner.generate("wl_shm", 1);
++        scanner.generate("wp_viewporter", 1);
+ 
+         step.root_module.addImport("wayland", b.createModule(.{
+             .root_source_file = scanner.result,
