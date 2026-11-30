@@ -1,6 +1,6 @@
 ---
 title: "macOS composites hotty layers as Core Animation layers"
-patch: 0072-macos-hotty-layers-are-Core-Animation-layers-over-th.patch
+patch: 0032-macos-hotty-layers-are-Core-Animation-layers-over-th.patch
 upstream-fit: no
 ---
 

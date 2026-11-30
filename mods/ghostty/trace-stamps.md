@@ -1,6 +1,6 @@
 ---
 title: "Stage stamps for the latency rig (HOTTY_TRACE)"
-patch: 0041-hottyterm-stage-stamps-for-the-latency-rig-HOTTY_TRA.patch
+patch: 0018-hottyterm-stage-stamps-for-the-latency-rig-HOTTY_TRA.patch
 upstream-fit: maybe
 ---
 

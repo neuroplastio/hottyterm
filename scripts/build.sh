@@ -54,7 +54,7 @@ chmod +x "$BIN/blueprint-compiler"
 (cd "$BLITZ" && make -s blitz >/dev/null && mise exec -- cargo build -q --release -p hotty-blitz)
 
 # 3. The name a person reads the version by (gov P-5 rule 6), which --version
-# and the About window show (mods/ghostty/version-label.md).
+# and the About window show (mods/ghostty/product-defaults.md).
 LABEL="$("$HERE/scripts/versions.sh" "$BLITZ" | sed -n 's/^label=//p')"
 
 cd "$HERE"

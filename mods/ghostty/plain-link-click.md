@@ -1,6 +1,6 @@
 ---
 title: "A plain click opens a link"
-patch: 0011-hottyterm-a-plain-click-opens-a-link-hotty-link-clic.patch
+patch: 0004-hottyterm-a-plain-click-opens-a-link-hotty-link-clic.patch
 upstream-fit: maybe
 ---
 

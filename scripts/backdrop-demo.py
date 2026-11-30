@@ -6,8 +6,8 @@
     hottyterm -e python3 scripts/backdrop-demo.py --gutter 1 # cards, gutters 1 column wide
     hottyterm -e python3 scripts/backdrop-demo.py --caps     # the host's features
 
-hotty 0.6's V6-06, as hottyterm draws it with patch 0047
-(mods/ghostty/backdrop-placements.md). The panes are text in the cells, on
+hotty 0.6's V6-06, as hottyterm draws it with patch 0022
+(mods/ghostty/backdrops-and-placements.md). The panes are text in the cells, on
 the default background, with a gutter between them and round the edge, a
 row tall and 2 columns wide (--gutter sets the columns). With cards, one
 surface the size of the screen is placed as a backdrop, under the cells:

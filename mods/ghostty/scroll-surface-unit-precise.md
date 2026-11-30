@@ -1,6 +1,6 @@
 ---
 title: "A vertical scroll in surface units is precise (GTK)"
-patch: 0083-gtk-a-vertical-scroll-in-surface-units-is-precise.patch
+patch: 0034-gtk-a-vertical-scroll-in-surface-units-is-precise.patch
 upstream-fit: maybe
 ---
 

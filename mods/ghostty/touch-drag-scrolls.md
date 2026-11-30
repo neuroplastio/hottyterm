@@ -1,6 +1,6 @@
 ---
 title: "A touch drag scrolls (GTK)"
-patch: 0014-gtk-a-touch-drag-scrolls.patch
+patch: 0006-gtk-a-touch-drag-scrolls.patch
 upstream-fit: yes
 ---
 

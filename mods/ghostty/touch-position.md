@@ -1,6 +1,6 @@
 ---
 title: "A touch taps and scrolls where the finger is (GTK)"
-patch: 0016-gtk-a-touch-taps-and-scrolls-where-the-finger-touche.patch
+patch: 0007-gtk-a-touch-taps-and-scrolls-where-the-finger-touche.patch
 upstream-fit: yes
 ---
 

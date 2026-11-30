@@ -1,6 +1,6 @@
 ---
 title: "A keystroke draws only what it changed"
-patch: 0043-core-a-keystroke-draws-only-what-it-changed.patch
+patch: 0020-core-a-keystroke-draws-only-what-it-changed.patch
 upstream-fit: yes
 ---
 

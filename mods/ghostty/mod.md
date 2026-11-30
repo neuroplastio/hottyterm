@@ -2,7 +2,7 @@
 upstream: Ghostty
 url: https://github.com/ghostty-org/ghostty
 license: MIT
-base: 0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec
+base: 1d15433c6fc0618f4410b4df4fcf5882a0301675
 builds: hottyterm
 public: true
 ---

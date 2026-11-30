@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 29/34] hottyterm: a hold's end, hover and deltas paint without
+ waiting
+
+This is, in order:
+
+hottyterm: a hold's end draws only a frame the hold kept back
+
+The end of a hotty hold queued a render every time, so every paint of a
+hotty surface drew a terminal frame, even when no frame came during the
+hold. The renderer now notes a frame it skipped for the hold, and only
+then does the end of the hold queue one.
+
+hottyterm: hover paints on the paint thread, and waits for no paint
+
+A mouse move over a surface painted it inline on the app's thread with
+the terminal's lock held, after waiting out any paint under way: on a
+surface that animates, two whole paints per move, the renderer and the
+frame clock waiting on both. A move now hands hover to the paint thread
+as a finger's move does (pending_hover, takePending), and hover's
+restyle is painted there (inputPaint).
+
+hottyterm: a delta goes in through the inlet while a paint has the host
+
+The stream thread waited for the paint thread on every hotty command it
+parsed while a paint ran. hotty-blitz's inlet takes a chunk or a delta
+without the host (queued for a surface rendering away, or held for the
+host's next call or render); only a command the inlet holds for the
+host still waits for it. No lines in upstream files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/renderer/State.zig   |  4 +++
+ src/renderer/generic.zig |  1 +
+ src/termio/hotty.zig     | 55 +++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 54 insertions(+), 6 deletions(-)
+
+diff --git a/src/renderer/State.zig b/src/renderer/State.zig
+index 1c72b4ed1..c2cfbf4ef 100644
+--- a/src/renderer/State.zig
++++ b/src/renderer/State.zig
+@@ -39,6 +39,10 @@ mouse: Mouse = .{},
+ /// update, until the update's surfaces are in (SPEC §6.3).
+ hotty_hold: bool = false,
+ 
++/// hottyterm: a frame the renderer skipped for `hotty_hold`, which the end
++/// of the hold draws.
++hotty_held: bool = false,
++
+ /// hottyterm: the terminal's hotty surfaces (termio/hotty.zig), told at each
+ /// frame where the view is, so that what plays out of view stops.
+ hotty: ?*@import("../termio/hotty.zig").Hotty = null,
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 72cbcfffd..962113d37 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -1450,6 +1450,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 // hottyterm: and while its end waits for hotty surfaces.
+                 if (state.terminal.modes.get(.synchronized_output) or state.hotty_hold) {
+                     log.debug("synchronized output started, skipping render", .{});
++                    if (state.hotty_hold) state.hotty_held = true;
+                     return;
+                 }
+ 
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index e20d1a4f0..ed75a327f 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -632,6 +632,7 @@ test "Hotty.trace: SIGTERM is sent again to the process, past a thread that bloc
+ // --- hotty-blitz C ABI -----------------------------------------------------
+ 
+ pub const Host = opaque {};
++pub const Inlet = opaque {};
+ 
+ pub const Config = extern struct {
+     cell_w: u32,
+@@ -684,7 +685,10 @@ const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, us
+ extern fn hotty_host_new(cfg: *const Config) ?*Host;
+ extern fn hotty_host_free(h: *Host) void;
+ extern fn hotty_host_configure(h: *Host, cfg: *const Config) void;
+-extern fn hotty_host_osc(h: *Host, body: [*]const u8, len: usize, fx: *const Effects) void;
++extern fn hotty_host_osc(h: *Host, body: ?[*]const u8, len: usize, fx: *const Effects) void;
++extern fn hotty_host_inlet(h: *const Host) ?*Inlet;
++extern fn hotty_inlet_free(i: *Inlet) void;
++extern fn hotty_inlet_osc(i: *const Inlet, body: [*]const u8, len: usize) bool;
+ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+@@ -902,6 +906,9 @@ pub const Hotty = struct {
+     alloc: Allocator,
+     settings: Settings = .{},
+     host: ?*Host = null,
++    /// The host's inlet: a command from the stream while a paint has the
++    /// host goes in through it, and waits for the host only if it must.
++    inlet: ?*Inlet = null,
+     /// Surface name (owned) → its image.
+     placed: std.StringHashMapUnmanaged(Placed) = .empty,
+     /// The view's top left at the renderer's last frame (`viewMoved`).
+@@ -976,6 +983,10 @@ pub const Hotty = struct {
+     /// surface took (`wheel_took`).
+     pending_move: ?struct { px: f64, py: f64, mods: u32 } = null,
+     pending_wheel: ?struct { px: f64, py: f64, dx: f64, dy: f64, mods: u32 } = null,
++    /// The latest mouse move with no button held, for hover: a move that
++    /// came while the paint thread had the host waits for it here, rather
++    /// than the app's thread waiting out the paint.
++    pending_hover: ?struct { px: f64, py: f64, mods: u32 } = null,
+     /// What the host said of the gesture's last move and scroll.
+     touch_last: Touch = .cells,
+     wheel_took: bool = false,
+@@ -1129,6 +1140,8 @@ pub const Hotty = struct {
+         // The host first: once it is freed, no fetching thread calls `wake`.
+         if (self.host) |h| hotty_host_free(h);
+         self.host = null;
++        if (self.inlet) |i| hotty_inlet_free(i);
++        self.inlet = null;
+         if (self.wakeup) |*w| w.deinit();
+         self.wakeup = null;
+         self.setLink(null);
+@@ -1359,6 +1372,7 @@ pub const Hotty = struct {
+         const cfg = self.config(t);
+         self.host = hotty_host_new(&cfg);
+         if (self.host) |h| {
++            self.inlet = hotty_host_inlet(h);
+             // The pointer passes through what a surface does not take
+             // (SPEC §9.3): `hit` asks the surface.
+             hotty_host_set_passthrough(h, true);
+@@ -1420,12 +1434,19 @@ pub const Hotty = struct {
+             return;
+         }
+         const t: *terminal.Terminal = handler.terminal;
++        const body = value.content[osc_prefix.len..];
++        // While a paint has the host, a chunk, or a delta for a surface
++        // rendering away, goes in without it; a command it holds waits.
++        var held = false;
++        if (self.painting) if (self.inlet) |i| {
++            if (hotty_inlet_osc(i, body.ptr, body.len)) return;
++            held = true;
++        };
+         const h = self.ensureHost(t) orelse return;
+         // `a=edit` is the screen's the program is on now.
+         self.syncScreen(t);
+-        const body = value.content[osc_prefix.len..];
+         const fx = self.effects();
+-        hotty_host_osc(h, body.ptr, body.len, &fx);
++        hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
+         self.apply(t);
+         // No render to queue: Termio queued one when this output arrived,
+         // and the renderer draws it once the parse lets go of the lock,
+@@ -1688,6 +1709,9 @@ pub const Hotty = struct {
+         const sh = self.streamHandler();
+         if (!sh.renderer_state.hotty_hold) return;
+         sh.renderer_state.hotty_hold = false;
++        // Only a frame the hold kept back needs drawing now.
++        if (!sh.renderer_state.hotty_held) return;
++        sh.renderer_state.hotty_held = false;
+         sh.queueRender() catch {};
+     }
+ 
+@@ -2923,6 +2947,16 @@ pub const Hotty = struct {
+     /// A captured surface gets moves even outside its placement. With no
+     /// capture, the topmost surface under the pointer gets hover.
+     fn pointer(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, mods: u32) bool {
++        // A paint under way: hover waits for the paint thread, which hands
++        // the latest move over before its next paint (`takePending`). The
++        // pointer counts as over the surface it was last over.
++        if (self.painting and self.paint_thread != null and !self.taking and
++            self.captured_buttons.empty() and !self.program_hold)
++        {
++            self.pending_hover = .{ .px = px, .py = py, .mods = mods };
++            self.paint_wanted = true;
++            return self.hover_len > 0;
++        }
+         self.wheel_took = false;
+         self.shape = null;
+         self.setLink(null);
+@@ -2955,8 +2989,13 @@ pub const Hotty = struct {
+                 self.setLink(if (hotty_host_hyperlink(h, name.ptr)) |u| std.mem.span(u) else null);
+             }
+         }
+-        if (self.render(t)) self.drew = true;
+-        self.schedule(t);
++        // Hover's restyle is painted by the paint thread, not here with the
++        // lock held: on a surface that animates that is a whole paint, and
++        // the renderer and the app's thread would wait it out.
++        if (captured) {
++            if (self.render(t)) self.drew = true;
++        } else self.inputPaint(t, h);
++        if (!self.taking) self.schedule(t);
+         return captured or target != null;
+     }
+ 
+@@ -3098,11 +3137,15 @@ pub const Hotty = struct {
+     /// The caller holds the lock and has the host; what it changed is
+     /// painted next, by the paint thread.
+     fn takePending(self: *Hotty) void {
+-        if (self.pending_move == null and self.pending_wheel == null) return;
++        if (self.pending_move == null and self.pending_wheel == null and self.pending_hover == null) return;
+         if (self.taking) return;
+         const t = self.streamHandler().terminal;
+         self.taking = true;
+         defer self.taking = false;
++        if (self.pending_hover) |m| {
++            self.pending_hover = null;
++            _ = self.pointer(t, m.px, m.py, m.mods);
++        }
+         if (self.pending_move) |m| {
+             self.pending_move = null;
+             _ = self.touch(t, .move, m.px, m.py, m.mods, false);

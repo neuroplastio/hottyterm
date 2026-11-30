@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 10/34] hottyterm: windows not tabs, its version, its font, and
+ a relocatable build
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This is, in order:
+
+hottyterm: a relocatable rpath for packaged Linux builds
+
+An rpath of $ORIGIN/../lib, so a packaged build finds
+libhotty_blitz.so next to bin/. (On macOS, scripts/build-macos.sh links
+hotty-blitz's static library into the app directly; no hook needed.)
+
+Upstream files: 2 lines in GhosttyExe.
+
+hottyterm: no tabs, and windows and full screen are the window manager's
+
+Tabs are plx's, and windows and full screen belong to the window
+manager (the maintainer, 2026-10-10). Default keys for tabs (new, close,
+previous/next, by number, move, the overview), for quitting, for closing
+windows and for full screen are gone. The Mac keeps Cmd+Q, Cmd+W and
+Ctrl+Cmd+F, which no window manager gives there.
+
+A new tab, from a binding, a menu or `+new-tab`, is a new window. GTK:
+the menus lose their tab items, the header bar's button is New Window
+and the tab overview button is hidden. macOS: windows never group as
+tabs, even with the system's "prefer tabs" setting, and the File menu
+loses New Tab and Close Tab.
+
+hottyterm stops keeping tab, close-window and close-all-windows keys
+from a surface (SPEC §10.4).
+
+hottyterm: the version names the release, hotty and hotty-blitz (gov P-5 rule 6)
+
+A product that speaks hotty keeps its own name for its version and shows
+the spec beside it, wherever a person reads it: `hottyterm 26.10.21-dev.
+1e81d70 · hotty 0.4 (hotty-blitz 0.4.0)`. hottyterm's build scripts pass
+the label as HOTTYTERM_LABEL; a build option carries it to
+hotty.version_label, which --version and the GTK About window show.
+Without the variable they show Ghostty's version, as before. Ghostty's
+own version stays what it was, in --version's Version section, and so
+does the release channel it decides.
+
+Upstream files: +2 lines in src/build/Config.zig (the option), one line
+changed in src/cli/version.zig and one in src/apprt/gtk/class/window.zig.
+
+hottyterm: Adwaita Mono is the default font
+
+The built-in font, used when font-family names none or none is found, is
+Adwaita Mono (GNOME adwaita-fonts 50.0, SIL OFL 1.1) instead of JetBrains
+Mono. hotty-blitz draws surfaces in the same font, from the same release,
+so a terminal left at its defaults shows its cells and its surfaces in
+one font.
+
+All four static faces are embedded, so bold and italic are the font's
+own rather than weights of a variable font. The Inspector draws in it
+too. JetBrains Mono stays embedded for the tests only, which reference
+it, so it no longer reaches the binary.
+
+Upstream files: a lazy dependency in build.zig.zon (and its URL in
+deps/packages.txt), four anonymous imports in src/build/SharedDeps.zig,
+the default faces in src/font/embedded.zig, the fallback faces in
+src/font/SharedGridSet.zig, and one name in src/inspector/Inspector.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ build.zig.zon                                 |  5 ++
+ deps/packages.txt                             |  1 +
+ macos/Sources/App/AppDelegate.swift           |  5 ++
+ .../Window Styles/TerminalWindow.swift        | 11 +--
+ src/apprt/gtk/class/application.zig           | 20 ++---
+ src/apprt/gtk/class/window.zig                |  2 +-
+ src/apprt/gtk/ui/1.0/surface.blp              | 20 -----
+ src/apprt/gtk/ui/1.4/window.blp               | 30 ++-----
+ src/build/Config.zig                          |  2 +
+ src/build/GhosttyExe.zig                      |  2 +
+ src/build/SharedDeps.zig                      | 20 +++++
+ src/cli/version.zig                           |  2 +-
+ src/config/Config.zig                         | 43 ++++++++++
+ src/font/SharedGridSet.zig                    | 78 +++++--------------
+ src/font/embedded.zig                         |  9 ++-
+ src/inspector/Inspector.zig                   |  4 +-
+ src/termio/hotty.zig                          | 22 ++++--
+ 17 files changed, 140 insertions(+), 136 deletions(-)
+
+diff --git a/build.zig.zon b/build.zig.zon
+index 049444a95..1bdc7caab 100644
+--- a/build.zig.zon
++++ b/build.zig.zon
+@@ -173,6 +173,11 @@
+             .hash = "N-V-__8AAIC5lwAVPJJzxnCAahSvZTIlG-HhtOvnM1uh-66x",
+             .lazy = true,
+         },
++        .adwaita_fonts = .{
++            .url = "https://download.gnome.org/sources/adwaita-fonts/50/adwaita-fonts-50.0.tar.xz",
++            .hash = "N-V-__8AAAvDdgDGr9b3iMwGnXuVERV6CINssH86vcTxwIGZ",
++            .lazy = true,
++        },
+         .nerd_fonts_symbols_only = .{
+             .url = "https://deps.files.ghostty.org/NerdFontsSymbolsOnly-3.4.0.tar.gz",
+             .hash = "N-V-__8AAMVLTABmYkLqhZPLXnMl-KyN38R8UVYqGrxqO26s",
+diff --git a/deps/packages.txt b/deps/packages.txt
+index 4d8a15bd1..146b60787 100644
+--- a/deps/packages.txt
++++ b/deps/packages.txt
+@@ -4,6 +4,7 @@ https://deps.files.ghostty.org/N-V-__8AAEbOfQBnvcFcCX2W5z7tDaN8vaNZGamEQtNOe0UI.
+ https://deps.files.ghostty.org/N-V-__8AAFdWDwA0ktbNUi9pFBHCRN4weXIgIfCrVjfGxqgA.tar.gz
+ https://deps.files.ghostty.org/N-V-__8AAOgqbADacob-q2_DMQlmgaG4xKHRuW-6PJ4oJzMZ.tar.xz
+ https://deps.files.ghostty.org/NerdFontsSymbolsOnly-3.4.0.tar.gz
++https://download.gnome.org/sources/adwaita-fonts/50/adwaita-fonts-50.0.tar.xz
+ https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz
+ https://deps.files.ghostty.org/breakpad-b99f444ba5f6b98cac261cbb391d8766b34a5918.tar.gz
+ https://deps.files.ghostty.org/freetype-1220b81f6ecfb3fd222f76cf9106fecfa6554ab07ec7fdc4124b9bb063ae2adf969d.tar.gz
+diff --git a/macos/Sources/App/AppDelegate.swift b/macos/Sources/App/AppDelegate.swift
+index 2ea098a51..07cc9e14b 100644
+--- a/macos/Sources/App/AppDelegate.swift
++++ b/macos/Sources/App/AppDelegate.swift
+@@ -211,6 +211,8 @@ class AppDelegate: NSObject,
+             UserDefaults.ghostty.removePersistentDomain(forName: suite)
+         }
+         #endif
++        // hottyterm: no tabs, so the Window menu has no tab items either.
++        NSWindow.allowsAutomaticWindowTabbing = false
+         UserDefaults.ghostty.register(defaults: [
+             // Disable the automatic full screen menu item because we handle
+             // it manually.
+@@ -1246,6 +1248,9 @@ extension AppDelegate {
+         syncMenuShortcut(config, action: "new_tab", menuItem: self.menuNewTab)
+         syncMenuShortcut(config, action: "close_surface", menuItem: self.menuClose)
+         syncMenuShortcut(config, action: "close_tab", menuItem: self.menuCloseTab)
++        // hottyterm: no tabs.
++        self.menuNewTab?.isHidden = true
++        self.menuCloseTab?.isHidden = true
+         syncMenuShortcut(config, action: "close_window", menuItem: self.menuCloseWindow)
+         syncMenuShortcut(config, action: "close_all_windows", menuItem: self.menuCloseAllWindows)
+         syncMenuShortcut(config, action: "new_split:right", menuItem: self.menuSplitRight)
+diff --git a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift
+index e2f0ca39d..5204fd6b4 100644
+--- a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
++++ b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
+@@ -95,13 +95,10 @@ class TerminalWindow: NSWindow {
+             self.configureTabContextMenuIfNeeded(menu)
+         }
+ 
+-        // This is required so that window restoration properly creates our tabs
+-        // again. I'm not sure why this is required. If you don't do this, then
+-        // tabs restore as separate windows.
+-        tabbingMode = .preferred
+-        DispatchQueue.main.async {
+-            self.tabbingMode = .automatic
+-        }
++        // hottyterm: no tabs (plx has them). A new tab is a new window
++        // (TerminalController.newTab), and macOS's own "prefer tabs" setting
++        // does not group windows either.
++        tabbingMode = .disallowed
+ 
+         // All new windows are based on the app config at the time of creation.
+         guard let appDelegate = NSApp.delegate as? AppDelegate else { return }
+diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
+index dfc349b3e..876b80e4e 100644
+--- a/src/apprt/gtk/class/application.zig
++++ b/src/apprt/gtk/class/application.zig
+@@ -2559,24 +2559,14 @@ const Action = struct {
+                 return false;
+             },
+ 
++            // hottyterm: no tabs (plx has them). A new tab, from a binding,
++            // a menu or `+new-tab`, is a new window, which the window
++            // manager places.
+             .surface => |core| {
+-                // Get the window ancestor of the surface. Surfaces shouldn't
+-                // be aware they might be in windows but at the app level we
+-                // can do this.
+-                const surface = core.rt_surface.surface;
+-                const window = ext.getAncestor(
+-                    Window,
+-                    surface.as(gtk.Widget),
+-                ) orelse {
+-                    log.warn("surface is not in a window, ignoring new_tab", .{});
++                newWindow(Application.default(), core, overrides) catch |err| {
++                    log.warn("unable to open a window for a new tab err={}", .{err});
+                     return false;
+                 };
+-                window.newTab(core, .{
+-                    .command = overrides.command,
+-                    .shell_integration = overrides.shell_integration,
+-                    .working_directory = overrides.working_directory,
+-                    .title = overrides.title,
+-                });
+                 return true;
+             },
+         }
+diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
+index bdd612c2e..8823f731c 100644
+--- a/src/apprt/gtk/class/window.zig
++++ b/src/apprt/gtk/class/window.zig
+@@ -2046,7 +2046,7 @@ pub const Window = extern struct {
+             "application-icon",
+             icon,
+             "version",
+-            build_config.version_string.ptr,
++            @import("../../../termio/hotty.zig").version_label.ptr,
+             "issue-url",
+             "https://github.com/ghostty-org/ghostty/issues",
+             "website",
+diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
+index abab95d3e..991c5bb6d 100644
+--- a/src/apprt/gtk/ui/1.0/surface.blp
++++ b/src/apprt/gtk/ui/1.0/surface.blp
+@@ -388,26 +388,6 @@ menu context_menu_model {
+       }
+     }
+ 
+-    submenu {
+-      label: _("Tab");
+-
+-      item {
+-        label: _("Change Tab Title…");
+-        action: "tab.prompt-tab-title";
+-      }
+-
+-      item {
+-        label: _("New Tab");
+-        action: "win.new-tab";
+-      }
+-
+-      item {
+-        label: _("Close Tab");
+-        action: "tab.close";
+-        target: "this";
+-      }
+-    }
+-
+     submenu {
+       label: _("Window");
+ 
+diff --git a/src/apprt/gtk/ui/1.4/window.blp b/src/apprt/gtk/ui/1.4/window.blp
+index aa049ebcb..413464e3b 100644
+--- a/src/apprt/gtk/ui/1.4/window.blp
++++ b/src/apprt/gtk/ui/1.4/window.blp
+@@ -24,7 +24,7 @@ template $GhosttyWindow: Adw.ApplicationWindow {
+     create-tab => $overview_create_tab();
+     notify::open => $overview_notify_open();
+     view: tab_view;
+-    enable-new-tab: true;
++    enable-new-tab: false;
+     inverted: bind template.tabs-inverted;
+     // Disable the title buttons (close, maximize, minimize, ...)
+     // *inside* the tab overview if CSDs are disabled.
+@@ -57,8 +57,8 @@ template $GhosttyWindow: Adw.ApplicationWindow {
+         [start]
+         Adw.SplitButton {
+           clicked => $new_tab();
+-          icon-name: "tab-new-symbolic";
+-          tooltip-text: _("New Tab");
++          icon-name: "window-new-symbolic";
++          tooltip-text: _("New Window");
+           dropdown-tooltip: _("New Split");
+           menu-model: split_menu;
+           can-focus: false;
+@@ -68,6 +68,7 @@ template $GhosttyWindow: Adw.ApplicationWindow {
+         [end]
+         Gtk.Box {
+           Gtk.ToggleButton {
++            visible: false; // hottyterm: no tabs
+             icon-name: "view-grid-symbolic";
+             tooltip-text: _("View Open Tabs");
+             active: bind tab_overview.open bidirectional;
+@@ -108,8 +109,8 @@ template $GhosttyWindow: Adw.ApplicationWindow {
+             ]
+ 
+             clicked => $new_tab();
+-            icon-name: "tab-new-symbolic";
+-            tooltip-text: _("New Tab");
++            icon-name: "window-new-symbolic";
++            tooltip-text: _("New Window");
+             dropdown-tooltip: _("New Split");
+             menu-model: split_menu;
+             can-focus: false;
+@@ -127,6 +128,7 @@ template $GhosttyWindow: Adw.ApplicationWindow {
+               "flat",
+             ]
+ 
++            visible: false; // hottyterm: no tabs
+             icon-name: "view-grid-symbolic";
+             tooltip-text: _("View Open Tabs");
+             active: bind tab_overview.open bidirectional;
+@@ -229,24 +231,6 @@ menu main_menu {
+     }
+   }
+ 
+-  section {
+-    item {
+-      label: _("Change Tab Title…");
+-      action: "win.prompt-tab-title";
+-    }
+-
+-    item {
+-      label: _("New Tab");
+-      action: "win.new-tab";
+-    }
+-
+-    item {
+-      label: _("Close Tab");
+-      action: "win.close-tab";
+-      target: "this";
+-    }
+-  }
+-
+   section {
+     submenu {
+       label: _("Split");
+diff --git a/src/build/Config.zig b/src/build/Config.zig
+index 8c2dbb84c..c3537c246 100644
+--- a/src/build/Config.zig
++++ b/src/build/Config.zig
+@@ -827,6 +827,8 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
+         .{self.version},
+         0,
+     ));
++    // hottyterm: the name its version is read by (src/termio/hotty.zig).
++    step.addOption([]const u8, "hottyterm_label", step.step.owner.graph.environ_map.get("HOTTYTERM_LABEL") orelse "");
+     var lib_version_buf: [1024]u8 = undefined;
+     step.addOption(std.SemanticVersion, "lib_version", self.lib_version);
+     step.addOption([:0]const u8, "lib_version_string", try std.mem.printSentinel(
+diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
+index a23226a2f..698a6c951 100644
+--- a/src/build/GhosttyExe.zig
++++ b/src/build/GhosttyExe.zig
+@@ -42,6 +42,8 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
+         exe.root_module.addLibraryPath(.{ .cwd_relative = dir });
+         exe.root_module.addRPathSpecial(dir);
+     }
++    // A packaged build keeps the library in lib/ next to bin/.
++    if (cfg.target.result.os.tag == .linux) exe.root_module.addRPathSpecial("$ORIGIN/../lib");
+     exe.root_module.linkSystemLibrary("hotty_blitz", .{});
+ 
+     // Check for possible issues
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+index f0a789b95..8ff48eb4b 100644
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -652,6 +652,26 @@ pub fn add(
+             );
+         }
+ 
++        // Adwaita Mono, the default font
++        if (b.lazyDependency("adwaita_fonts", .{})) |adwaita| {
++            step.root_module.addAnonymousImport(
++                "adwaita_mono_regular",
++                .{ .root_source_file = adwaita.path("mono/AdwaitaMono-Regular.ttf") },
++            );
++            step.root_module.addAnonymousImport(
++                "adwaita_mono_bold",
++                .{ .root_source_file = adwaita.path("mono/AdwaitaMono-Bold.ttf") },
++            );
++            step.root_module.addAnonymousImport(
++                "adwaita_mono_italic",
++                .{ .root_source_file = adwaita.path("mono/AdwaitaMono-Italic.ttf") },
++            );
++            step.root_module.addAnonymousImport(
++                "adwaita_mono_bold_italic",
++                .{ .root_source_file = adwaita.path("mono/AdwaitaMono-BoldItalic.ttf") },
++            );
++        }
++
+         // Symbols-only nerd font
+         if (b.lazyDependency("nerd_fonts_symbols_only", .{})) |nf_symbols| {
+             step.root_module.addAnonymousImport(
+diff --git a/src/cli/version.zig b/src/cli/version.zig
+index 29076b944..16dac65ad 100644
+--- a/src/cli/version.zig
++++ b/src/cli/version.zig
+@@ -32,7 +32,7 @@ pub fn run(alloc: Allocator) !u8 {
+             .{commit_hash},
+         );
+     };
+-    try stdout.print("Ghostty {s}\n\n", .{build_config.version_string});
++    try stdout.print("Ghostty {s}\n\n", .{@import("../termio/hotty.zig").version_label});
+     if (tty) try stdout.print("\x1b]8;;\x1b\\", .{});
+ 
+     try stdout.print("Version\n", .{});
+diff --git a/src/config/Config.zig b/src/config/Config.zig
+index 851ee4775..ff837bfc7 100644
+--- a/src/config/Config.zig
++++ b/src/config/Config.zig
+@@ -7478,6 +7478,49 @@ pub const Keybinds = struct {
+                 .{ .esc = "f" },
+             );
+         }
++
++        try hottytermDefaults(&self.set, alloc);
++    }
++
++    /// hottyterm: no tabs, since plx has them, and windows and full screen
++    /// are the window manager's: no default keys for tabs, for quitting,
++    /// for closing windows or for full screen. The Mac keeps Cmd+Q, Cmd+W
++    /// and Ctrl+Cmd+F, which no window manager gives there.
++    fn hottytermDefaults(set: *inputpkg.Binding.Set, alloc: Allocator) !void {
++        const mac = comptime builtin.target.os.tag.isDarwin();
++        var drop: std.ArrayList(inputpkg.Binding.Trigger) = .empty;
++        defer drop.deinit(alloc);
++        var it = set.bindings.iterator();
++        while (it.next()) |entry| {
++            const t = entry.key_ptr.*;
++            const action = switch (entry.value_ptr.*) {
++                .leaf => |leaf| leaf.action,
++                else => continue,
++            };
++            const ctrl_cmd_f = t.mods.ctrl and t.mods.super and !t.mods.shift and !t.mods.alt and
++                switch (t.key) {
++                    .unicode => |cp| cp == 'f',
++                    else => false,
++                };
++            const gone = switch (action) {
++                .new_tab,
++                .close_tab,
++                .previous_tab,
++                .next_tab,
++                .last_tab,
++                .goto_tab,
++                .move_tab,
++                .toggle_tab_overview,
++                .close_window,
++                .close_all_windows,
++                => true,
++                .quit => !mac,
++                .toggle_fullscreen => !(mac and ctrl_cmd_f),
++                else => false,
++            };
++            if (gone) try drop.append(alloc, t);
++        }
++        for (drop.items) |t| set.remove(alloc, t);
+     }
+ 
+     pub fn parseCLI(self: *Keybinds, alloc: Allocator, input: ?[]const u8) !void {
+diff --git a/src/font/SharedGridSet.zig b/src/font/SharedGridSet.zig
+index 93451a01e..af5da0a26 100644
+--- a/src/font/SharedGridSet.zig
++++ b/src/font/SharedGridSet.zig
+@@ -258,64 +258,26 @@ fn collection(
+     try c.completeStyles(self.alloc, config.@"font-synthetic-style");
+ 
+     // Our built-in font will be used as a backup
+-    _ = try c.add(
+-        self.alloc,
+-        try .init(
+-            self.font_lib,
+-            font.embedded.variable,
+-            load_options.faceOptions(),
+-        ),
+-        .{
+-            .style = .regular,
+-            .fallback = true,
+-            .size_adjustment = font.default_fallback_adjustment,
+-        },
+-    );
+-    try (try c.getFace(try c.add(
+-        self.alloc,
+-        try .init(
+-            self.font_lib,
+-            font.embedded.variable,
+-            load_options.faceOptions(),
+-        ),
+-        .{
+-            .style = .bold,
+-            .fallback = true,
+-            .size_adjustment = font.default_fallback_adjustment,
+-        },
+-    ))).setVariations(
+-        &.{.{ .id = .init("wght"), .value = 700 }},
+-        load_options.faceOptions(),
+-    );
+-    _ = try c.add(
+-        self.alloc,
+-        try .init(
+-            self.font_lib,
+-            font.embedded.variable_italic,
+-            load_options.faceOptions(),
+-        ),
+-        .{
+-            .style = .italic,
+-            .fallback = true,
+-            .size_adjustment = font.default_fallback_adjustment,
+-        },
+-    );
+-    try (try c.getFace(try c.add(
+-        self.alloc,
+-        try .init(
+-            self.font_lib,
+-            font.embedded.variable_italic,
+-            load_options.faceOptions(),
+-        ),
+-        .{
+-            .style = .bold_italic,
+-            .fallback = true,
+-            .size_adjustment = font.default_fallback_adjustment,
+-        },
+-    ))).setVariations(
+-        &.{.{ .id = .init("wght"), .value = 700 }},
+-        load_options.faceOptions(),
+-    );
++    inline for (.{
++        .{ .regular, font.embedded.default_regular },
++        .{ .bold, font.embedded.default_bold },
++        .{ .italic, font.embedded.default_italic },
++        .{ .bold_italic, font.embedded.default_bold_italic },
++    }) |entry| {
++        _ = try c.add(
++            self.alloc,
++            try .init(
++                self.font_lib,
++                entry[1],
++                load_options.faceOptions(),
++            ),
++            .{
++                .style = entry[0],
++                .fallback = true,
++                .size_adjustment = font.default_fallback_adjustment,
++            },
++        );
++    }
+ 
+     // Nerd-font symbols fallback.
+     _ = try c.add(
+diff --git a/src/font/embedded.zig b/src/font/embedded.zig
+index 8e0ae33b8..bd8e51be9 100644
+--- a/src/font/embedded.zig
++++ b/src/font/embedded.zig
+@@ -5,7 +5,14 @@
+ //! Be careful to ensure that any fonts you embed are licensed for
+ //! redistribution and include their license as necessary.
+ 
+-/// Default fonts that we prefer for Ghostty.
++/// The default font: Adwaita Mono, the monospace font hotty-blitz ships
++/// for surfaces, so the cells and the surfaces draw in one font.
++pub const default_regular = @embedFile("adwaita_mono_regular");
++pub const default_bold = @embedFile("adwaita_mono_bold");
++pub const default_italic = @embedFile("adwaita_mono_italic");
++pub const default_bold_italic = @embedFile("adwaita_mono_bold_italic");
++
++/// Upstream's default fonts, now used only by tests.
+ pub const variable = @embedFile("jetbrains_mono_variable");
+ pub const variable_italic = @embedFile("jetbrains_mono_variable_italic");
+ 
+diff --git a/src/inspector/Inspector.zig b/src/inspector/Inspector.zig
+index d1dc04f17..e1d55796e 100644
+--- a/src/inspector/Inspector.zig
++++ b/src/inspector/Inspector.zig
+@@ -46,8 +46,8 @@ pub fn setup() void {
+         font_config.FontDataOwnedByAtlas = false;
+         _ = cimgui.c.ImFontAtlas_AddFontFromMemoryTTF(
+             io.Fonts,
+-            @ptrCast(@constCast(font.embedded.regular.ptr)),
+-            @intCast(font.embedded.regular.len),
++            @ptrCast(@constCast(font.embedded.default_regular.ptr)),
++            @intCast(font.embedded.default_regular.len),
+             font_size,
+             &font_config,
+             null,
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index deb153e04..6e1d0d84e 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -30,6 +30,8 @@
+ 
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
++const build_options = @import("build_options");
++const build_config = @import("../build_config.zig");
+ const global = @import("../global.zig");
+ const terminal = @import("../terminal/main.zig");
+ const configpkg = @import("../config.zig");
+@@ -46,6 +48,16 @@ const xev = global.xev;
+ 
+ const log = std.log.scoped(.hotty);
+ 
++/// The name a person reads hottyterm's version by (gov P-5 rule 6): the
++/// release's, then the hotty version it speaks and hotty-blitz's, as in
++/// `26.10.21-dev.1e81d70 · hotty 0.4 (hotty-blitz 0.4.0)`. The build takes
++/// it from HOTTYTERM_LABEL, which hottyterm's scripts/build.sh sets; without
++/// it, the version is Ghostty's. `--version` and the About window show it.
++pub const version_label: [:0]const u8 = if (build_options.hottyterm_label.len > 0)
++    std.fmt.comptimePrint("{s}", .{build_options.hottyterm_label})
++else
++    build_config.version_string;
++
+ // --- hotty-blitz C ABI -----------------------------------------------------
+ 
+ pub const Host = opaque {};
+@@ -1809,8 +1821,8 @@ fn namedKey(key: input.Key) ?[]const u8 {
+ /// The keys hottyterm keeps from a surface (SPEC §10.4 lets a host keep
+ /// some): every key while a key sequence or a key table is under way, a key
+ /// that starts a sequence, and a key bound to what a browser keeps too:
+-/// opening, closing and picking windows, tabs and splits by number,
+-/// quitting, the config, key tables.
++/// opening windows and splits, closing them, quitting, full screen, the
++/// config, key tables. hottyterm has no tabs.
+ fn reserved(s: *Surface, event: input.KeyEvent) bool {
+     if (s.keyboard.sequence_set != null or s.keyboard.table_stack.items.len > 0) return true;
+     const entry = s.config.keybind.set.getEvent(event) orelse return false;
+@@ -1821,14 +1833,8 @@ fn reserved(s: *Surface, event: input.KeyEvent) bool {
+     for (leaf.actionsSlice()) |a| switch (a) {
+         .quit,
+         .new_window,
+-        .new_tab,
+         .new_split,
+         .close_surface,
+-        .close_tab,
+-        .close_window,
+-        .close_all_windows,
+-        .goto_tab,
+-        .last_tab,
+         .toggle_fullscreen,
+         .toggle_maximize,
+         .toggle_quick_terminal,

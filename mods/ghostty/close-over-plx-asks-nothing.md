@@ -1,6 +1,6 @@
 ---
 title: "Closing a window over plx asks nothing"
-patch: 0040-hottyterm-closing-a-window-over-plx-asks-nothing.patch
+patch: 0017-hottyterm-closing-a-window-over-plx-asks-nothing.patch
 upstream-fit: maybe
 ---
 

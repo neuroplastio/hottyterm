@@ -1,6 +1,6 @@
 ---
 title: "A frame's image quads come from one buffer"
-patch: 0067-renderer-draw-a-frame-s-image-quads-from-one-buffer.patch
+patch: 0027-renderer-draw-a-frame-s-image-quads-from-one-buffer.patch
 upstream-fit: yes
 ---
 

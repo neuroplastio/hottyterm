@@ -3,7 +3,7 @@
 # scripts/probe/emoji.stream, a row of emoji in the cells and the same row in
 # a hotty surface, and the window is captured to <out dir>/emoji/emoji.png.
 # The cells' emoji should be Noto Color Emoji's, drawn by CoreText from the
-# sbix copy (mods/ghostty/emoji-noto.md), not Apple's; the surface's are
+# sbix copy (mods/ghostty/palette-key-emoji.md), not Apple's; the surface's are
 # hotty-blitz's. Judged by eye: Apple's emoji are on the runner too, so a
 # missing sbix would still draw in colour.
 #

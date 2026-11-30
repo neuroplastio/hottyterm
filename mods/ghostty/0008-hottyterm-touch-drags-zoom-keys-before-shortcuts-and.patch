@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 08/34] hottyterm: touch drags, zoom, keys before shortcuts and
+ click counts
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This is, in order:
+
+hottyterm: a touch drags what opts out of panning (SPEC §9.1)
+
+A touch that begins over a surface that takes the pointer there is the
+surface's to decide (hotty_host_touch): every phase of it goes to
+hotty-blitz, taps included, and none to the pointer. While it may still
+drag, its moves wait; once it pans, the terminal scrolls with them from
+where it began, the moves held included, and the lift ends the wheel
+gesture; once it drags, its moves are the surface's. A second finger, or
+the platform, cancels it, and GTK's drag begun again when that finger
+lifts is the same touch. A touch over the cells, or one that only
+focuses the split (hotty-focus-click = focus), is the terminal's as
+before. hottyterm takes no long press, so it never sends one.
+
+Upstream lines: 46 added, 5 of them changed signatures (gesture and
+offset parameters), all in src/apprt/gtk/class/surface.zig; the logic is
+in src/termio/hotty.zig.
+
+hottyterm: a zoom is a browser's zoom (SPEC §5.3)
+
+This is the change to SPEC §5.3 (hotty b52ffe3) that the maintainer
+approved on 2026-10-10. ctrl+= changed the font's points and kept the
+scale. hotty-blitz then laid out a box z times larger in CSS px, with
+only the font and the cells grown. On top of that, every placement kept
+the kitty source rectangle it was placed with, so after a zoom-in it
+showed only the top left of the new, bigger frame, stretched over its
+cells.
+
+- cssPx takes the configured font-size (Surface.config.original_font_size,
+  which surfaceFont now records). Points over it multiply the scale, and
+  the root font comes from the configured size, bit for bit the same
+  across a zoom. A new font-size in the settings changes the font in CSS
+  px, so hotty-blitz lays the document out again and sends resize.
+- resized() resets each placement's source rectangle to its window at
+  the new cell size (rewindow), in place: displaying it again would move
+  it to the cursor. What a placement shows changed, so this is
+  markMutated, not a geometry-only dirty.
+- resized() wakes the IO mailbox after its replies, as tick() does. A
+  resize runs from the coalescing timer, so a resize or fit waited for
+  the next key or output.
+
+On a headless display, with quad.py (a 24×6 surface with four
+quadrants, placed once):
+- two ctrl+= steps keep the quadrants at 50% (before: 57%), and the
+  50px square grows 80 → 86 → 93 device px (×13/12, ×14/12);
+- the program hears nothing on a zoom or a reset, and one resize when a
+  config reload changes font-size from 12 to 16.
+The cssPx test covers a zoom in, a zoom out, and a zoom over
+HOTTY_SCALE.
+
+Upstream lines: none; all in src/termio/hotty.zig.
+
+hottyterm: a surface is offered a key as pressed first (SPEC §10.4)
+
+Ghostty's shortcuts ran before a surface had a key: Shift+Home and
+Shift+End scrolled the terminal, Control+Shift+arrows switched tabs and
+jumped between prompts, and on macOS Command+ArrowLeft became the 0x01 a
+binding writes, which a field read as Control+a. Now the surface holding
+the keyboard is offered a key that types no text first, named from the
+key event with Super as Meta (hotty_host_key_pressed); a key it does not
+use goes on to the shortcuts and is then offered as bytes, as before.
+
+hottyterm keeps for itself every key during a key sequence or a key
+table, a key that starts a sequence, and keys bound to windows, tabs and
+splits opening, closing or picked by number, quitting and the config.
+On macOS such a key's binding is not `consumed` for keyEventIsBinding,
+so the menu does not perform it before the surface had the key.
+
+hottyterm: a HOTTY click carries the platform's count (SPEC §9)
+
+GTK's click gesture counts presses by the user's double-click time and
+distance (n_press), which Ghostty ignored. gcMouseDown hands it to
+hotty.surfaceClickCount, and the next press on a surface passes it to
+hotty_host_pointer, which keeps the run to one element (hotty-blitz
+13300e2). Where no count comes from the platform, as on macOS today,
+hotty.zig counts presses as Ghostty's own selection does:
+click-repeat-interval (the OS value on macOS) and a cell's width.
+ensureHost turns counts on, so the caps report `count`.
+
+Lines added outside tests: apprt/gtk/class/surface.zig 1 (1 changed).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Surface.zig                 |   8 +-
+ src/apprt/gtk/class/surface.zig |  54 +++-
+ src/termio/hotty.zig            | 448 +++++++++++++++++++++++++++++---
+ 3 files changed, 467 insertions(+), 43 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index bf6f57b27..43931f322 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -2793,7 +2793,7 @@ pub fn keyEventIsBinding(
+     // Return flags based on the
+     return switch (entry.value_ptr.*) {
+         .leader => .{},
+-        inline .leaf, .leaf_chained => |v| v.flags,
++        inline .leaf, .leaf_chained => |v| hotty.bindingFlags(self, event, v.flags), // hottyterm
+     };
+ }
+ 
+@@ -2841,6 +2841,10 @@ pub fn keyCallback(
+         }
+     };
+ 
++    // hottyterm: a surface holding the keyboard is offered the key as
++    // pressed, before the shortcuts (SPEC §10.4).
++    if (hotty.surfaceKeyPressed(self, event)) return .consumed;
++
+     // Handle keybindings first. We need to handle this on all events
+     // (press, repeat, release) because a press may perform a binding but
+     // a release should not encode if we consumed the press.
+@@ -2855,7 +2859,7 @@ pub fn keyCallback(
+         if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
+     }
+ 
+-    // hottyterm: a surface holding the keyboard gets the key first.
++    // hottyterm: then as the bytes the program would read.
+     if (hotty.surfaceKey(self, event)) return .consumed;
+ 
+     // If this input event has text, then we hide the mouse if configured.
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index d4eea3d29..628ef5656 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -44,6 +44,7 @@ const gtk_version = @import("../gtk_version.zig");
+ const Overrides = @import("Overrides.zig");
+ const scale_util = @import("../scale.zig");
+ const DesktopNotifications = @import("../desktop_notifications.zig");
++const hotty = @import("../../../termio/hotty.zig");
+ 
+ const log = std.log.scoped(.gtk_ghostty_surface);
+ 
+@@ -696,6 +697,10 @@ pub const Surface = extern struct {
+         /// scroll happen there, not where the mouse pointer was.
+         touch_start: apprt.CursorPos = .{ .x = 0, .y = 0 },
+ 
++        /// hottyterm: the live touch began over a HOTTY surface, which has
++        /// its taps (hotty.surfaceTouch).
++        touch_hotty: bool = false,
++
+         /// True when the child has exited.
+         child_exited: bool = false,
+ 
+@@ -2971,7 +2976,7 @@ pub const Surface = extern struct {
+ 
+     fn gcMouseDown(
+         gesture: *gtk.GestureClick,
+-        _: c_int,
++        n_press: c_int,
+         x: f64,
+         y: f64,
+         self: *Self,
+@@ -2992,6 +2997,10 @@ pub const Surface = extern struct {
+             _ = widget.grabFocus();
+         }
+ 
++        // hottyterm: a touch a HOTTY surface has is not a click.
++        if (priv.touch_hotty and gesture.as(gtk.GestureSingle).getCurrentSequence() != null) return;
++        hotty.surfaceClickCount(core_surface, n_press); // hottyterm: the platform's count (SPEC §9)
++
+         // Report the event
+         const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
+ 
+@@ -3060,6 +3069,9 @@ pub const Surface = extern struct {
+         const gtk_mods = event.getModifierState();
+         const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
+ 
++        // hottyterm: a touch a HOTTY surface has is not a click.
++        if (priv.touch_hotty and gesture.as(gtk.GestureSingle).getCurrentSequence() != null) return;
++
+         if (button == .left and priv.suppress_left_mouse_release) {
+             priv.suppress_left_mouse_release = false;
+             return;
+@@ -3187,7 +3199,7 @@ pub const Surface = extern struct {
+     // alternate screen, then the scrollback — exactly as a touchpad does.
+     // The gesture is touch-only, so a mouse drag still selects text.
+     fn touchScrollBegin(
+-        _: *gtk.GestureDrag,
++        gesture: *gtk.GestureDrag,
+         start_x: f64,
+         start_y: f64,
+         self: *Self,
+@@ -3201,15 +3213,26 @@ pub const Surface = extern struct {
+         const start = self.scaledCoordinates(start_x, start_y);
+         priv.touch_start = .{ .x = @floatCast(start.x), .y = @floatCast(start.y) };
+         priv.cursor_pos = priv.touch_start;
++        // hottyterm: over a HOTTY surface, the touch is its to decide. GTK
++        // begins the drag again when a second finger lifts: that is the
++        // same touch, the terminal's since the second finger.
++        const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return;
++        if (event.getEventType() != .touch_begin) return;
++        const core_surface = priv.core_surface orelse return;
++        priv.touch_hotty = hotty.surfaceTouch(core_surface, .down, priv.touch_start, touchMods(gesture)) != .cells;
+     }
+ 
+     fn touchScrollUpdate(
+-        _: *gtk.GestureDrag,
++        gesture: *gtk.GestureDrag,
+         offset_x: f64,
+         offset_y: f64,
+         self: *Self,
+     ) callconv(.c) void {
+         const priv = self.private();
++        // hottyterm: the moves wait while a HOTTY surface may drag with
++        // them, and are its own once it does (SPEC §9.1).
++        if (priv.touch_hotty and priv.core_surface != null and
++            !hotty.surfaceTouch(priv.core_surface.?, .move, self.touchFinger(offset_x, offset_y), touchMods(gesture)).scrolls()) return;
+         const dx = offset_x - priv.touch_scroll_x;
+         const dy = offset_y - priv.touch_scroll_y;
+         priv.touch_scroll_x = offset_x;
+@@ -3230,14 +3253,33 @@ pub const Surface = extern struct {
+     }
+ 
+     fn touchScrollEnd(
+-        _: *gtk.GestureDrag,
+-        _: f64,
+-        _: f64,
++        gesture: *gtk.GestureDrag,
++        offset_x: f64,
++        offset_y: f64,
+         self: *Self,
+     ) callconv(.c) void {
+         const priv = self.private();
+         priv.touch_scroll_x = 0;
+         priv.touch_scroll_y = 0;
++        // hottyterm: the finger lifted, or a second one (or the platform)
++        // cancelled the touch.
++        const event = gesture.as(gtk.EventController).getCurrentEvent();
++        const lifted = event != null and event.?.getEventType() == .touch_end;
++        const core_surface = priv.core_surface orelse return;
++        _ = hotty.surfaceTouch(core_surface, if (lifted) .up else .cancel, self.touchFinger(offset_x, offset_y), touchMods(gesture));
++    }
++
++    /// hottyterm: where the live touch's finger is, `offset` from where it
++    /// began, in surface pixels.
++    fn touchFinger(self: *Self, offset_x: f64, offset_y: f64) apprt.CursorPos {
++        const start = self.private().touch_start;
++        const offset = self.scaledCoordinates(offset_x, offset_y);
++        return .{ .x = start.x + @as(f32, @floatCast(offset.x)), .y = start.y + @as(f32, @floatCast(offset.y)) };
++    }
++
++    fn touchMods(gesture: *gtk.GestureDrag) input.Mods {
++        const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return .{};
++        return gtk_key.translateMods(event.getModifierState());
+     }
+ 
+     fn ecMouseScrollVertical(
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 7f4908ef0..deb153e04 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -88,15 +88,19 @@ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+-extern fn hotty_host_pointer(h: *Host, surface: [*:0]const u8, kind: u32, x: f32, y: f32, mods: u32, fx: *const Effects) void;
++extern fn hotty_host_pointer(h: *Host, surface: [*:0]const u8, kind: u32, x: f32, y: f32, mods: u32, count: u32, fx: *const Effects) void;
+ extern fn hotty_host_key_bytes(h: *Host, data: [*]const u8, len: usize, fx: *const Effects) bool;
++extern fn hotty_host_key_pressed(h: *Host, name: [*]const u8, len: usize, fx: *const Effects) bool;
+ extern fn hotty_host_wheel(h: *Host, surface: ?[*:0]const u8, x: f32, y: f32, dx: f32, dy: f32, mods: u32, fx: *const Effects) bool;
++extern fn hotty_host_end_gesture(h: *Host) void;
++extern fn hotty_host_touch(h: *Host, surface: [*:0]const u8, phase: u32, x: f32, y: f32, mods: u32, fx: *const Effects) u32;
+ extern fn hotty_host_blur(h: *Host, surface: [*:0]const u8, fx: *const Effects) void;
+ extern fn hotty_host_focused(h: *Host) ?[*:0]const u8;
+ extern fn hotty_host_cursor(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+ extern fn hotty_host_hyperlink(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+ extern fn hotty_host_takes_pointer(h: *Host, surface: [*:0]const u8, x: f32, y: f32) bool;
+ extern fn hotty_host_set_passthrough(h: *Host, on: bool) void;
++extern fn hotty_host_set_counts(h: *Host, on: bool) void;
+ extern fn hotty_host_set_network(h: *Host, policy: ?[*:0]const u8) void;
+ extern fn hotty_host_set_waker(h: *Host, wake: ?*const fn (?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void;
+ 
+@@ -140,12 +144,24 @@ pub const Settings = struct {
+ /// `font_size` is the terminal's font in CSS px, the root font size of the
+ /// host stylesheet (SPEC §8). `override` (HOTTY_SCALE) replaces the scale;
+ /// the font stays the size it is on screen.
++///
++/// A zoom (ctrl+=) is a browser's (SPEC §5.3): `points` over the
++/// configured size, `original`, multiplies the scale, and the font and a
++/// cell keep their size in CSS px, so a surface keeps its layout and is
++/// drawn again sharper. The font comes from the configured size, so a
++/// zoom leaves it exactly as it was. A new font size in the settings is
++/// a font change: the font in CSS px follows it.
+ const CssPx = struct { scale: f32, font_size: f32 };
+ 
+-fn cssPx(size: font.face.DesiredSize, base_dpi: f32, override: ?f32) CssPx {
++fn cssPx(size: font.face.DesiredSize, original: f32, base_dpi: f32, override: ?f32) CssPx {
+     const dpi: f32 = @floatFromInt(@max(size.ydpi, 1));
+-    const scale = @max(override orelse dpi / base_dpi, 0.5);
+-    return .{ .scale = scale, .font_size = size.pixels() / scale };
++    const display = @max(override orelse dpi / base_dpi, 0.5);
++    var unzoomed = size;
++    if (original > 0) unzoomed.points = original;
++    return .{
++        .scale = display * size.points / unzoomed.points,
++        .font_size = unzoomed.pixels() / display,
++    };
+ }
+ 
+ test cssPx {
+@@ -153,28 +169,63 @@ test cssPx {
+     // A Retina Mac, font-size = 14: 144 dpi on macOS's 72, so 2 device px
+     // per CSS px, and the root font is 14px. (The old guess from the cell
+     // height, 34 / (14 * 4/3 * 1.25), made it 1.46.)
+-    const mac = cssPx(.{ .points = 14, .xdpi = 144, .ydpi = 144 }, 72, null);
++    const mac = cssPx(.{ .points = 14, .xdpi = 144, .ydpi = 144 }, 14, 72, null);
+     try t.expectEqual(@as(f32, 2), mac.scale);
+     try t.expectApproxEqAbs(@as(f32, 14), mac.font_size, 0.001);
+     // A 1x Linux display: 96 dpi, a CSS px is a device px, and 14pt is
+     // 18.67px, as before.
+-    const linux = cssPx(.{ .points = 14, .xdpi = 96, .ydpi = 96 }, 96, null);
++    const linux = cssPx(.{ .points = 14, .xdpi = 96, .ydpi = 96 }, 14, 96, null);
+     try t.expectEqual(@as(f32, 1), linux.scale);
+     try t.expectApproxEqAbs(@as(f32, 18.667), linux.font_size, 0.001);
+     // Scaled to 125%: 120 dpi, the font as large in CSS px as at 1x.
+-    const scaled = cssPx(.{ .points = 14, .xdpi = 120, .ydpi = 120 }, 96, null);
++    const scaled = cssPx(.{ .points = 14, .xdpi = 120, .ydpi = 120 }, 14, 96, null);
+     try t.expectEqual(@as(f32, 1.25), scaled.scale);
+     try t.expectApproxEqAbs(@as(f32, 18.667), scaled.font_size, 0.001);
+     // HOTTY_SCALE wins, and the font keeps its device size.
+-    const forced = cssPx(.{ .points = 14, .xdpi = 144, .ydpi = 144 }, 72, 1);
++    const forced = cssPx(.{ .points = 14, .xdpi = 144, .ydpi = 144 }, 14, 72, 1);
+     try t.expectEqual(@as(f32, 1), forced.scale);
+     try t.expectApproxEqAbs(@as(f32, 28), forced.font_size, 0.001);
+     // Nothing below half a device px per CSS px.
+-    try t.expectEqual(@as(f32, 0.5), cssPx(.{ .points = 14 }, 96, 0.1).scale);
++    try t.expectEqual(@as(f32, 0.5), cssPx(.{ .points = 14 }, 14, 96, 0.1).scale);
++    // Zoomed from 14 to 21 points on a 1x display: 1.5 device px per CSS
++    // px, and the font exactly the size it was.
++    const zoomed = cssPx(.{ .points = 21, .xdpi = 96, .ydpi = 96 }, 14, 96, null);
++    try t.expectApproxEqAbs(@as(f32, 1.5), zoomed.scale, 0.0001);
++    try t.expectEqual(linux.font_size, zoomed.font_size);
++    // Out, on the Retina Mac: from 14 to 7 points, 1 device px per CSS px.
++    const out = cssPx(.{ .points = 7, .xdpi = 144, .ydpi = 144 }, 14, 72, null);
++    try t.expectApproxEqAbs(@as(f32, 1), out.scale, 0.0001);
++    try t.expectEqual(mac.font_size, out.font_size);
++    // A zoom over HOTTY_SCALE multiplies it.
++    try t.expectApproxEqAbs(@as(f32, 2), cssPx(.{ .points = 28, .xdpi = 144, .ydpi = 144 }, 14, 72, 1).scale, 0.0001);
+ }
+ 
+ pub const PointerKind = enum(u32) { move = 0, down = 1, up = 2, leave = 3 };
+ 
++/// A finger's phase, as hotty_host_touch takes it: down when the first
++/// finger touches; cancel when a second one does or the platform cancelled
++/// it. hottyterm takes no long press, so it never sends hotty-blitz's 4.
++pub const TouchPhase = enum(u32) { down = 0, move = 1, up = 2, cancel = 3 };
++
++/// Whose a touch is after one of its phases (SPEC §9.1), for the apprt.
++pub const Touch = enum {
++    /// It began over the cells: the terminal's, clicks and scrolls.
++    cells,
++    /// It began over a surface, which has its taps, and the terminal
++    /// scrolls with its moves: it pans.
++    scroll,
++    /// It began over a surface that may drag with it: hold its moves, and
++    /// scroll with them once it pans (the moves held included).
++    hold,
++    /// The surface's: a drag, or on up a tap it took as a click.
++    taken,
++
++    /// The terminal scrolls with the touch's moves.
++    pub fn scrolls(self: Touch) bool {
++        return self == .cells or self == .scroll;
++    }
++};
++
+ /// A kitty display command (`a=p`): the graphics module does not export it.
+ const KittyDisplay = @FieldType(kitty.graphics.Command.Control, "display");
+ 
+@@ -209,6 +260,9 @@ pub const Hotty = struct {
+     /// that holds the display's content scale (Surface.font_size). The
+     /// Surface sets it (`surfaceFont`); a resize follows every change.
+     font_size: font.face.DesiredSize = .{ .points = 12 },
++    /// The font size in the settings (`font-size`): `font_size` over it
++    /// is the zoom.
++    original_points: f32 = 12,
+ 
+     // Collected while one call into the host runs.
+     replies: std.ArrayListUnmanaged(u8) = .empty,
+@@ -229,6 +283,10 @@ pub const Hotty = struct {
+     /// reaches it.
+     capture: [72]u8 = undefined,
+     capture_len: usize = 0,
++    /// The surface the live touch began on, which has every phase of it
++    /// (`touch`); empty for one that began over the cells.
++    touch_surface: [72]u8 = undefined,
++    touch_len: usize = 0,
+     /// A press on the cells holds the pointer for the program until its
+     /// last button is released (`programHolds`): every event of the
+     /// gesture is the program's, even over a surface, so a drag that starts
+@@ -261,6 +319,14 @@ pub const Hotty = struct {
+     /// A press on a hyperlink with the OSC 8 gesture: it and its release
+     /// are the terminal's, never the surface's.
+     link_press: bool = false,
++    /// The platform's count of the left press under way in a run of
++    /// clicks, as the apprt hands it over (GTK's n_press,
++    /// `surfaceClickCount`); 0 where it hands none over, and the press is
++    /// counted here as Ghostty counts one (`clickCount`).
++    platform_count: u32 = 0,
++    /// The last left press: when and where it was, and its count, which
++    /// its release carries too (SPEC §9).
++    last_press: ?struct { time: std.Io.Timestamp, x: f32, y: f32, count: u32 } = null,
+     /// The keys whose press a surface took: their releases are the
+     /// surface's too, wherever the keyboard is by then (`surfaceKey`).
+     held_keys: std.EnumSet(input.Key) = .empty,
+@@ -374,7 +440,7 @@ pub const Hotty = struct {
+             std.fmt.parseFloat(f32, std.mem.span(s)) catch null
+         else
+             null;
+-        const css = cssPx(self.font_size, font.face.default_dpi, override);
++        const css = cssPx(self.font_size, self.original_points, font.face.default_dpi, override);
+         return .{
+             .cell_w = cell_w,
+             .cell_h = cell_h,
+@@ -396,6 +462,8 @@ pub const Hotty = struct {
+             // The pointer passes through what a surface does not take
+             // (SPEC §9.3): `hit` asks the surface.
+             hotty_host_set_passthrough(h, true);
++            // Clicks carry the platform's count (SPEC §9): `clickCount`.
++            hotty_host_set_counts(h, true);
+             hotty_host_set_network(h, self.settings.net.ptr);
+             if (self.wakeup != null) hotty_host_set_waker(h, wake, self);
+         } else log.warn("hotty-blitz failed to start", .{});
+@@ -452,6 +520,7 @@ pub const Hotty = struct {
+         self.placed.clearRetainingCapacity();
+         self.hover_len = 0;
+         self.capture_len = 0;
++        self.touch_len = 0;
+         self.setLink(null);
+     }
+ 
+@@ -517,17 +586,47 @@ pub const Hotty = struct {
+         return true;
+     }
+ 
++    /// Sets every placement's source rectangle to its window at the cell
++    /// size now. A placement keeps the one `display` gave it, in device
++    /// pixels, so after a zoom-in it showed only the top left of the new,
++    /// bigger frame, stretched over its cells; the program need not place
++    /// the surface again (SPEC §5.3). It stays where it is: a display
++    /// would move it to the cursor.
++    fn rewindow(self: *Hotty, t: *terminal.Terminal) void {
++        var it = self.placed.valueIterator();
++        while (it.next()) |p| {
++            if (p.hidden) continue;
++            const screen = t.screens.get(p.screen) orelse continue;
++            const storage = &screen.kitty_images;
++            const placement = storage.placements.getPtr(.{
++                .image_id = p.image_id,
++                .placement_id = .{ .tag = .external, .id = 1 },
++            }) orelse continue;
++            const r = self.source(p.win);
++            if (placement.source_x == r.x and placement.source_y == r.y and
++                placement.source_width == r.w and placement.source_height == r.h) continue;
++            placement.source_x = r.x;
++            placement.source_y = r.y;
++            placement.source_width = r.w;
++            placement.source_height = r.h;
++            // What the placement shows changed, as when it is placed
++            // again: not a geometry-only event.
++            storage.markMutated(global.io());
++        }
++    }
++
+     /// The kitty display of `p`'s window of image `id`, at the cursor: the
+     /// window is the image's source rectangle, over the window's cells,
+     /// stacked by the placement's z and the surface's creation.
+     fn display(self: *Hotty, id: u32, p: Place) KittyDisplay {
++        const r = self.source(p.win);
+         return .{
+             .image_id = id,
+             .placement_id = 1,
+-            .x = @as(u32, p.win.x) * self.cell_w,
+-            .y = @as(u32, p.win.y) * self.cell_h,
+-            .width = @as(u32, p.win.w) * self.cell_w,
+-            .height = @as(u32, p.win.h) * self.cell_h,
++            .x = r.x,
++            .y = r.y,
++            .width = r.w,
++            .height = r.h,
+             .columns = p.win.w,
+             .rows = p.win.h,
+             .z = stackZ(p.z, p.created),
+@@ -535,6 +634,16 @@ pub const Hotty = struct {
+         };
+     }
+ 
++    /// The pixels of the image a window shows, at the cell size now.
++    fn source(self: *const Hotty, win: Window) struct { x: u32, y: u32, w: u32, h: u32 } {
++        return .{
++            .x = @as(u32, win.x) * self.cell_w,
++            .y = @as(u32, win.y) * self.cell_h,
++            .w = @as(u32, win.w) * self.cell_w,
++            .h = @as(u32, win.h) * self.cell_h,
++        };
++    }
++
+     /// The kitty z of a placement (SPEC §5.2): its z, from -1000 to 1000,
+     /// then the order its surface was created in, all above the text (a
+     /// kitty z of 0 or more). Creation wraps after a million surfaces.
+@@ -720,8 +829,17 @@ pub const Hotty = struct {
+         const h = self.host orelse return;
+         const cfg = self.config(t);
+         hotty_host_configure(h, &cfg);
++        self.rewindow(t);
+         _ = self.render(t);
+-        self.sendReplies();
++        // `resize` and `fit` (SPEC §9, §5.2) go out now: a resize runs
++        // from the IO thread's coalescing timer, not from output, which
++        // wakes the mailbox after it.
++        if (self.replies.items.len > 0) {
++            const handler: *StreamHandler = @fieldParentPtr("hotty", self);
++            self.sendReplies();
++            handler.termio_messaged = false;
++            handler.termio_mailbox.notify();
++        }
+         self.schedule(t);
+     }
+ 
+@@ -1012,9 +1130,37 @@ pub const Hotty = struct {
+         return .{ .name = e.key_ptr.*, .x = @floatCast(px - b.x0 + b.dx), .y = @floatCast(py - b.y0 + b.dy) };
+     }
+ 
+-    /// A pointer event at viewport pixel (`px`, `py`). True if a surface took
+-    /// it; replies for the program stay in `replies`.
+-    fn pointer(self: *Hotty, t: *terminal.Terminal, kind: PointerKind, px: f64, py: f64, mods: u32) bool {
++    /// A left press's or release's count in its run of clicks (SPEC §9),
++    /// for hotty_host_pointer: the apprt's (`platform_count`), or else
++    /// counted as Ghostty counts a press: within the platform's repeat
++    /// interval (`click-repeat-interval`, macOS's own by default) and a
++    /// cell's width of the last. A release carries its press's; anything
++    /// else none.
++    fn clickCount(self: *Hotty, kind: PointerKind, pos: apprt.CursorPos, interval: u64, distance: f32) u32 {
++        switch (kind) {
++            .up => return if (self.last_press) |p| p.count else 1,
++            .down => {},
++            else => return 0,
++        }
++        const now = std.Io.Timestamp.now(global.io(), .awake);
++        const n: u32 = if (self.platform_count > 0) self.platform_count else n: {
++            const p = self.last_press orelse break :n 1;
++            const since = p.time.durationTo(now).toNanoseconds();
++            if (since < 0 or since > interval) break :n 1;
++            const dx = pos.x - p.x;
++            const dy = pos.y - p.y;
++            if (@sqrt(dx * dx + dy * dy) > distance) break :n 1;
++            break :n p.count + 1;
++        };
++        self.platform_count = 0;
++        self.last_press = .{ .time = now, .x = pos.x, .y = pos.y, .count = n };
++        return n;
++    }
++
++    /// A pointer event at viewport pixel (`px`, `py`), a press or a release
++    /// the `count`th of its run of clicks (0 for another). True if a
++    /// surface took it; replies for the program stay in `replies`.
++    fn pointer(self: *Hotty, t: *terminal.Terminal, kind: PointerKind, px: f64, py: f64, mods: u32, count: u32) bool {
+         self.shape = null;
+         self.setLink(null);
+         const h = self.host orelse return false;
+@@ -1030,7 +1176,7 @@ pub const Hotty = struct {
+             if (self.hover_len > 0) {
+                 var buf: [73]u8 = undefined;
+                 const old = std.mem.printSentinel(&buf, "{s}", .{self.hover[0..self.hover_len]}, 0) catch "";
+-                hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, &fx);
++                hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, 0, &fx);
+                 self.hover_len = 0;
+             }
+             if (kind == .down) {
+@@ -1050,7 +1196,7 @@ pub const Hotty = struct {
+         if (self.hover_len > 0 and !std.mem.eql(u8, self.hover[0..self.hover_len], over)) {
+             var buf: [73]u8 = undefined;
+             const old = std.mem.printSentinel(&buf, "{s}", .{self.hover[0..self.hover_len]}, 0) catch "";
+-            hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, &fx);
++            hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, 0, &fx);
+             self.hover_len = 0;
+         }
+         if (target) |tg| {
+@@ -1060,7 +1206,7 @@ pub const Hotty = struct {
+             }
+             var name_buf: [73]u8 = undefined;
+             const name = std.mem.printSentinel(&name_buf, "{s}", .{tg.name}, 0) catch return false;
+-            hotty_host_pointer(h, name.ptr, @intFromEnum(kind), tg.x, tg.y, mods, &fx);
++            hotty_host_pointer(h, name.ptr, @intFromEnum(kind), tg.x, tg.y, mods, count, &fx);
+             const css = hotty_host_cursor(h, name.ptr);
+             self.shape = if (css) |c| terminal.MouseShape.fromString(std.mem.span(c)) orelse .default else .default;
+             self.setLink(if (hotty_host_hyperlink(h, name.ptr)) |u| std.mem.span(u) else null);
+@@ -1074,7 +1220,7 @@ pub const Hotty = struct {
+                     // Released outside it: the pointer has left it.
+                     const now = self.hit(t, px, py);
+                     if (now == null or !std.mem.eql(u8, now.?.name, tg.name)) {
+-                        hotty_host_pointer(h, name.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, &fx);
++                        hotty_host_pointer(h, name.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, 0, &fx);
+                         self.hover_len = 0;
+                         self.shape = null;
+                     }
+@@ -1101,14 +1247,25 @@ pub const Hotty = struct {
+         const fx = self.effects();
+         var buf: [73]u8 = undefined;
+         const old = std.mem.printSentinel(&buf, "{s}", .{self.hover[0..self.hover_len]}, 0) catch "";
+-        hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, &fx);
++        hotty_host_pointer(h, old.ptr, @intFromEnum(PointerKind.leave), 0, 0, mods, 0, &fx);
+         self.hover_len = 0;
+         self.shape = null;
+         self.setLink(null);
+         if (self.render(t)) self.drew = true;
+     }
+ 
+-    /// A key for the surface holding the keyboard. True if it used it.
++    /// A key for the surface holding the keyboard as the user pressed it,
++    /// by its name (SPEC §10.4). True if it used it.
++    fn keyPressed(self: *Hotty, t: *terminal.Terminal, name: []const u8) bool {
++        const h = self.host orelse return false;
++        const fx = self.effects();
++        const consumed = hotty_host_key_pressed(h, name.ptr, name.len, &fx);
++        if (self.render(t)) self.drew = true;
++        // A key that scrolled shows scrollbars, which fade.
++        self.schedule(t);
++        return consumed;
++    }
++
+     /// Keys for the surface holding the keyboard, as the bytes the program
+     /// would read for them (SPEC §10.4). True if it used any; the others
+     /// then reach the program as replies, in order.
+@@ -1147,6 +1304,46 @@ pub const Hotty = struct {
+         return took;
+     }
+ 
++    /// A finger at viewport pixel (`px`, `py`) (SPEC §9.1). A touch that
++    /// begins over a surface that takes the pointer there is that surface's
++    /// to decide, every phase of it, taps included, and hotty-blitz says
++    /// whose it is; one over the cells, or while the program holds the
++    /// pointer, is the terminal's. A touch hovers nothing.
++    fn touch(self: *Hotty, t: *terminal.Terminal, phase: TouchPhase, px: f64, py: f64, mods: u32) Touch {
++        const h = self.host orelse return .cells;
++        if (phase == .down) {
++            self.touch_len = 0;
++            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse return .cells;
++            if (tg.name.len > self.touch_surface.len) return .cells;
++            @memcpy(self.touch_surface[0..tg.name.len], tg.name);
++            self.touch_len = tg.name.len;
++        }
++        if (self.touch_len == 0) {
++            // The lift ends the wheel gesture the touch scrolled with.
++            if (phase == .up) hotty_host_end_gesture(h);
++            return .cells;
++        }
++        const own = self.touch_surface[0..self.touch_len];
++        var name_buf: [73]u8 = undefined;
++        const name = std.mem.printSentinel(&name_buf, "{s}", .{own}, 0) catch return .cells;
++        // Its surface gone from the screen: the touch is cancelled, and the
++        // rest of it is the terminal's.
++        const p = self.at(t, own, px, py);
++        const fx = self.effects();
++        const ph: TouchPhase = if (p == null) .cancel else phase;
++        const r = hotty_host_touch(h, name.ptr, @intFromEnum(ph), if (p) |q| q.x else 0, if (p) |q| q.y else 0, mods, &fx);
++        if (phase == .up or p == null) self.touch_len = 0;
++        if (phase == .up and r != 2) hotty_host_end_gesture(h);
++        if (self.render(t)) self.drew = true;
++        // A drag that scrolls shows scrollbars, which fade.
++        self.schedule(t);
++        return switch (r) {
++            1 => .hold,
++            2 => .taken,
++            else => .scroll,
++        };
++    }
++
+     fn setLink(self: *Hotty, url: ?[]const u8) void {
+         if (self.link) |old| {
+             if (url != null and std.mem.eql(u8, old, url.?)) return;
+@@ -1247,7 +1444,9 @@ fn pointerAt(s: *Surface, kind: PointerKind, pos: apprt.CursorPos, mods: input.M
+             },
+             else => {},
+         }
+-        const took = hs.pointer(&s.io.terminal, kind, tp.x, tp.y, hostMods(mods));
++        // A press's count in its run of clicks, and its release's (SPEC §9).
++        const count = hs.clickCount(kind, pos, s.config.mouse_interval, @floatFromInt(s.size.cell.width));
++        const took = hs.pointer(&s.io.terminal, kind, tp.x, tp.y, hostMods(mods), count);
+         shape = hs.shapeChange(s.io.terminal.mouse_shape, osc8, false);
+         if (hs.previewChange(osc8 and s.config.link_previews != .false, false)) |p| preview = s.alloc.dupeSentinel(u8, p, 0) catch null;
+         drew = hs.drew;
+@@ -1301,12 +1500,13 @@ fn openLink(s: *Surface, url: []const u8) void {
+ }
+ 
+ /// Surface.init and Surface.setFontSize: the size the terminal's font is
+-/// loaded at, for the CSS px (`cssPx`). The resize that follows a change
+-/// re-renders the surfaces with it.
++/// loaded at, and the size in the settings, for the CSS px (`cssPx`). The
++/// resize that follows a change re-renders the surfaces with it.
+ pub fn surfaceFont(s: *Surface) void {
+     s.renderer_state.mutex.lockUncancelable(global.io());
+     defer s.renderer_state.mutex.unlock(global.io());
+     s.io.terminal_stream.handler.hotty.font_size = s.font_size;
++    s.io.terminal_stream.handler.hotty.original_points = s.config.original_font_size;
+ }
+ 
+ /// Surface.keyCallback, after a change of modifiers: Ghostty resets the
+@@ -1409,6 +1609,16 @@ pub fn surfaceButton(s: *Surface, action: input.MouseButtonState, button: input.
+     return took;
+ }
+ 
++/// The apprt's count of the press it is about to hand over in a run of
++/// clicks (GTK's n_press): the platform's, by the user's own settings,
++/// which a click on a surface carries (SPEC §9). An apprt that hands none
++/// over leaves the press to be counted as Ghostty counts one.
++pub fn surfaceClickCount(s: *Surface, n: c_int) void {
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    s.io.terminal_stream.handler.hotty.platform_count = @intCast(@max(n, 0));
++}
++
+ /// Surface.cursorPosCallback: hovering a surface restyles it, and a
+ /// placement that asked hears it as hover (SPEC §9.4). A negative position
+ /// is the pointer leaving the window (the apprts send -1, -1): the surface
+@@ -1465,14 +1675,182 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+     return took;
+ }
+ 
+-/// Surface.keyCallback: the surface holding the keyboard gets the key first,
+-/// named from the bytes the program would read for it (SPEC §10.4): Ghostty's
+-/// own encoding, in the modes the program set, so a key is what a TUI would
+-/// see, whatever the keyboard layout or remapping made of it. Keys its
+-/// focused element has no use for go to the program as usual. The press
+-/// decides, and its release goes where the press went, so a program that
+-/// asked for event types never hears a release without its press, nor a
+-/// press without its release.
++/// A touch on the apprt's surface, at its pixel `pos`: the apprt passes
++/// every phase of every touch here, and does with it what the result says
++/// (`Touch`). Over a surface, hotty-blitz decides whether the touch drags
++/// (SPEC §9.1), so its taps never reach Surface.mouseButtonCallback, and its
++/// moves reach Surface.scrollCallback only once it pans.
++pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods: input.Mods) Touch {
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    var drew = false;
++    const r: Touch = r: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        // A touch that only focuses the split, as a click then does
++        // (hotty-focus-click = focus), is the terminal's.
++        if (phase == .down and !s.focused and s.config.hotty_focus_click == .focus) {
++            hs.touch_len = 0;
++            break :r .cells;
++        }
++        const r = hs.touch(&s.io.terminal, phase, tp.x, tp.y, hostMods(mods));
++        drew = hs.drew;
++        hs.drew = false;
++        break :r r;
++    };
++    deliver(s, r == .taken or drew);
++    return r;
++}
++
++/// Surface.keyCallback, before the terminal's shortcuts: the surface holding
++/// the keyboard is offered a key that types no text as the user pressed it,
++/// named from the key event (SPEC §10.4), so Shift+Home selects in a field
++/// rather than scrolling the terminal, and Command+ArrowLeft goes to the
++/// line's start rather than becoming the 0x01 a binding writes. A key it
++/// does not use goes on to the shortcuts, and then to surfaceKey. A release
++/// goes where its press went.
++pub fn surfaceKeyPressed(s: *Surface, event: input.KeyEvent) bool {
++    if (s.readonly) return false;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (event.action == .release) {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        if (!hs.held_keys.contains(event.key)) return false;
++        hs.held_keys.remove(event.key);
++        return true;
++    }
++    var buf: [64]u8 = undefined;
++    const name = pressedName(event, &buf) orelse return false;
++    if (reserved(s, event) or !holdsKeyboard(s)) return false;
++    var drew = false;
++    const used = used: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const used = hs.keyPressed(&s.io.terminal, name);
++        hs.held_keys.setPresent(event.key, used);
++        drew = hs.drew;
++        hs.drew = false;
++        break :used used;
++    };
++    deliver(s, used or drew);
++    return used;
++}
++
++/// Surface.keyEventIsBinding, which macOS asks before a key reaches
++/// keyCallback: a binding on a key the surface holding the keyboard is
++/// offered first is not `consumed`, so the menu does not perform it
++/// (Command+a's Select All) before the surface had the key. keyCallback
++/// still does, if the surface does not use it.
++pub fn bindingFlags(s: *Surface, event: input.KeyEvent, flags: input.Binding.Flags) input.Binding.Flags {
++    var f = flags;
++    var buf: [64]u8 = undefined;
++    if (!s.readonly and pressedName(event, &buf) != null and !reserved(s, event) and holdsKeyboard(s)) f.consumed = false;
++    return f;
++}
++
++/// The key `event` is, named as SPEC §10.4 writes it, from the key itself,
++/// with the command key (Super) as Meta, if it types no text: a key that is
++/// not a character, or a character with Control or Meta. Null for the
++/// others, which a surface is offered only as bytes, and for a character
++/// with Shift that is not a letter, which the event does not name.
++fn pressedName(event: input.KeyEvent, buf: []u8) ?[]const u8 {
++    if (event.composing or event.key.modifier()) return null;
++    const m = event.mods;
++    var w: std.Io.Writer = .fixed(buf);
++    if (namedKey(event.key)) |key| {
++        writeMods(&w, m.ctrl, m.alt, m.super, m.shift) catch return null;
++        w.writeAll(key) catch return null;
++        return w.buffered();
++    }
++    if (!m.ctrl and !m.super) return null;
++    var cp: u21 = event.unshifted_codepoint;
++    if (cp == 0) cp = event.key.codepoint() orelse return null;
++    if (cp < 0x20 or cp == 0x7f) return null;
++    // Shift shows in the character: Control+A.
++    if (m.shift) {
++        if (cp < 'a' or cp > 'z') return null;
++        cp -= 'a' - 'A';
++    }
++    writeMods(&w, m.ctrl, m.alt, m.super, false) catch return null;
++    if (cp == ' ') w.writeAll("Space") catch return null else w.print("{u}", .{cp}) catch return null;
++    return w.buffered();
++}
++
++fn writeMods(w: *std.Io.Writer, ctrl: bool, alt: bool, meta: bool, shift: bool) !void {
++    if (ctrl) try w.writeAll("Control+");
++    if (alt) try w.writeAll("Alt+");
++    if (meta) try w.writeAll("Meta+");
++    if (shift) try w.writeAll("Shift+");
++}
++
++/// The W3C key value of a key that is not a character.
++fn namedKey(key: input.Key) ?[]const u8 {
++    return switch (key) {
++        .arrow_left, .numpad_left => "ArrowLeft",
++        .arrow_right, .numpad_right => "ArrowRight",
++        .arrow_up, .numpad_up => "ArrowUp",
++        .arrow_down, .numpad_down => "ArrowDown",
++        .home, .numpad_home => "Home",
++        .end, .numpad_end => "End",
++        .page_up, .numpad_page_up => "PageUp",
++        .page_down, .numpad_page_down => "PageDown",
++        .insert, .numpad_insert => "Insert",
++        .delete, .numpad_delete => "Delete",
++        .backspace, .numpad_backspace => "Backspace",
++        .enter, .numpad_enter => "Enter",
++        .tab => "Tab",
++        .escape => "Escape",
++        inline .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20, .f21, .f22, .f23, .f24 => |k| comptime k.w3c(),
++        else => null,
++    };
++}
++
++/// The keys hottyterm keeps from a surface (SPEC §10.4 lets a host keep
++/// some): every key while a key sequence or a key table is under way, a key
++/// that starts a sequence, and a key bound to what a browser keeps too:
++/// opening, closing and picking windows, tabs and splits by number,
++/// quitting, the config, key tables.
++fn reserved(s: *Surface, event: input.KeyEvent) bool {
++    if (s.keyboard.sequence_set != null or s.keyboard.table_stack.items.len > 0) return true;
++    const entry = s.config.keybind.set.getEvent(event) orelse return false;
++    const leaf: input.Binding.Set.GenericLeaf = switch (entry.value_ptr.*) {
++        .leader => return true,
++        inline .leaf, .leaf_chained => |v| v.generic(),
++    };
++    for (leaf.actionsSlice()) |a| switch (a) {
++        .quit,
++        .new_window,
++        .new_tab,
++        .new_split,
++        .close_surface,
++        .close_tab,
++        .close_window,
++        .close_all_windows,
++        .goto_tab,
++        .last_tab,
++        .toggle_fullscreen,
++        .toggle_maximize,
++        .toggle_quick_terminal,
++        .toggle_command_palette,
++        .open_config,
++        .reload_config,
++        .activate_key_table,
++        .activate_key_table_once,
++        => return true,
++        else => {},
++    };
++    return false;
++}
++
++/// Surface.keyCallback, after the terminal's shortcuts: the surface holding
++/// the keyboard is offered the key a second time, named from the bytes the
++/// program would read for it (SPEC §10.4): Ghostty's own encoding, in the
++/// modes the program set, so a key is what a TUI would see, whatever the
++/// keyboard layout or remapping made of it. Keys its focused element has no
++/// use for go to the program as usual. The press decides, and its release
++/// goes where the press went, so a program that asked for event types never
++/// hears a release without its press, nor a press without its release.
+ pub fn surfaceKey(s: *Surface, event: input.KeyEvent) bool {
+     if (s.readonly) return false;
+     const hs = &s.io.terminal_stream.handler.hotty;

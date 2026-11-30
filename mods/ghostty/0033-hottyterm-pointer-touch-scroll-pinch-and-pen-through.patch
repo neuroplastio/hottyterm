@@ -1,0 +1,1644 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 33/34] hottyterm: pointer, touch, scroll, pinch and pen
+ through hotty-blitz 0.10
+
+This is, in order:
+
+hottyterm: pointer input goes through hotty-blitz's 0.10 input ABI
+
+hotty-blitz 0.10 has one call for each kind of input: hotty_host_input
+for a mouse's, a pen's, a touchpad's pointer and buttons and each finger,
+hotty_host_scroll for a wheel, a touchpad's scroll and a finger's pan,
+with its unit, whether it is precise and its phase. The old calls are
+gone: hover, presses by their DOM number, the platform's context gesture
+as a flag, the live touch as a finger with an id, a pan's lift as a
+scroll's end. A notch goes as lines, a precise scroll as CSS pixels.
+
+No upstream lines: src/termio/hotty.zig only.
+
+gtk: each finger on the touchscreen reaches a surface by its own id
+
+Every GDK touch event, each sequence's, goes to hotty-blitz from the
+capture-phase legacy controller, before GTK's gestures: a finger by its
+sequence, with its phases, cancel included (SPEC 9.1, 9.8). hotty-blitz
+decides each finger on its own and recognises two fingers' gesture, so
+the terminal no longer ends a touch at a second finger. The touch drag
+asks what the host left to the terminal for its own finger and scrolls
+with it as a finger's pan, with a begin and an end; the long press holds
+its own finger. A finger on the cells in no area of the program's is
+heard at its touch and lift only.
+
+Upstream lines: in src/apprt/gtk/class/surface.zig, 31 hottyterm lines
+out (the old touch hooks and their helpers), 11 in.
+
+gtk: a press and a move carry the kind of pointer they come from
+
+The legacy controller reads each press's, release's and move's GDK
+device before the other controllers see it: a pen by its tool or its
+device's source, a touchpad where GDK tells it from a mouse, a mouse
+otherwise. hotty-blitz tells a 0.10 program when the kind changes and
+puts it on presses, clicks and drags (SPEC 9: pointer). A pen's barrel,
+its secondary button, is the platform's context gesture.
+
+No upstream lines: src/termio/hotty.zig only.
+
+gtk: a scroll reaches a surface whole, with its unit and phases
+
+The legacy controller reads each GDK scroll event before GTK's scroll
+controllers see it: a touchpad's deltas are pixels (the controllers
+report a tenth, which Ghostty multiplies by 10), both axes at once,
+precise, with a begin, updates, and an end at GDK's stop with the
+fingers' velocity as they lift; a wheel's are notches, lines to
+hotty-blitz. A surface that takes it keeps it from the controllers;
+otherwise they hand it to the terminal as before, and the scroll callback
+offers hotty-blitz only a finger's pan.
+
+No upstream lines: src/termio/hotty.zig only.
+
+gtk: a touchpad's pinch reaches a surface that takes gestures
+
+GDK's touchpad pinch events, begin to end or cancel, go to hotty-blitz
+from the legacy controller: the scale since the begin, the angle summed
+from GDK's deltas in degrees, and how far the fingers' centre moved, so
+a pinch pans as it zooms. Over an element with gesture in its data-on
+it is the program's (SPEC 9.8), and the surface the pointer was over at
+the begin has it to its end; anywhere else it is the terminal's, which
+does nothing with it, as before.
+
+No upstream lines: src/termio/hotty.zig only.
+
+gtk: the surfaces' pointer media features follow the seat's devices
+
+hotty-blitz draws pointer, any-pointer, hover and any-hover from the
+device's pointers (SPEC 8, HOST.md 4.2). The seat's pointing devices
+are read when the core surface is made, and again whenever one is
+plugged or unplugged: a mouse, a touchpad or a trackpoint is fine with
+hover, so is a pen, a touchscreen is coarse with none. The primary is a
+mouse or a touchpad where the seat has one, else a pen, else the
+touchscreen. A change draws every surface again; the program hears
+nothing.
+
+Upstream lines: two added in src/apprt/gtk/class/surface.zig.
+
+macos: a trackpad's scroll carries its phases to hotty-blitz
+
+scrollWheel tells hotty.zig the scroll's NSEventPhase and momentum phase
+before it hands the scroll on, through hottyterm_surface_scroll_phase. A
+trackpad's scroll reaches hotty-blitz with a begin, updates and an end,
+with the fingers' velocity at the end from its last 100 ms, then the
+platform's momentum as such; a wheel's notches have none.
+
+Upstream lines: one added in include/ghostty.h, two in
+macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift, four in
+src/apprt/embedded.zig.
+
+macos: a trackpad's magnify and rotate reach a surface as one pinch
+
+SurfaceView's magnify and rotate go to hotty.zig first, through
+hottyterm_surface_gesture, and to AppKit's own handling only when no
+surface takes them. AppKit sends magnify and rotate as gestures of their
+own that may overlap; hotty-blitz hears one pinch from the first's begin
+to the last's end, its scale one plus the magnification summed and its
+angle the rotation summed, clockwise in degrees.
+
+Upstream lines: two added in include/ghostty.h, seventeen in
+macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift, five in
+src/apprt/embedded.zig.
+
+macos: a tablet's pen near the tablet makes the pointer a pen
+
+SurfaceView's tabletProximity tells hotty.zig a pen came near or left,
+through hottyterm_surface_pen. Presses and moves until it leaves reach
+hotty-blitz as a pen's, and the first pen seen joins the pointers the
+surfaces' media features describe. The mouse or trackpad stays the
+primary pointer, with hover.
+
+Upstream lines: one added in include/ghostty.h, eight in
+macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift, four in
+src/apprt/embedded.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/ghostty.h                             |    4 +
+ .../Surface View/SurfaceView_AppKit.swift     |   27 +
+ src/apprt/embedded.zig                        |   13 +
+ src/apprt/gtk/class/surface.zig               |   44 +-
+ src/termio/hotty.zig                          | 1009 ++++++++++++++---
+ 5 files changed, 920 insertions(+), 177 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 46fe2cf68..d5cd609ba 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1239,6 +1239,10 @@ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
+                                                  ghostty_input_mouse_state_e,
+                                                  ghostty_input_mouse_button_e,
+                                                  ghostty_input_mods_e);
++GHOSTTY_API void hottyterm_surface_scroll_phase(ghostty_surface_t, uint32_t, uint32_t);
++GHOSTTY_API bool hottyterm_surface_gesture(ghostty_surface_t, bool, uint32_t, double,
++                                          double, double, ghostty_input_mods_e);
++GHOSTTY_API void hottyterm_surface_pen(ghostty_surface_t, bool);
+ GHOSTTY_API bool hottyterm_surface_control_click(ghostty_surface_t,
+                                                 ghostty_input_mouse_state_e,
+                                                 double, double, ghostty_input_mods_e);
+diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
+index ed64cab3f..eb8591a51 100644
+--- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
++++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
+@@ -1142,6 +1142,8 @@ extension Ghostty {
+                 y: y,
+                 mods: .init(precision: precision, momentum: .init(event.momentumPhase))
+             )
++            // hottyterm: the scroll's phases go with it to HOTTY.
++            if let surface { hottyterm_surface_scroll_phase(surface, UInt32(event.phase.rawValue), UInt32(event.momentumPhase.rawValue)) }
+             surfaceModel.sendMouseScroll(scrollEvent)
+         }
+ 
+@@ -1660,6 +1662,31 @@ extension Ghostty {
+             self.showDefinition(for: str, at: pt)
+         }
+ 
++        // hottyterm: a trackpad's pinch and rotation go to HOTTY first.
++        override func magnify(with event: NSEvent) {
++            if !sendHottyGesture(event, rotate: false, amount: Double(event.magnification)) { super.magnify(with: event) }
++        }
++
++        override func rotate(with event: NSEvent) {
++            if !sendHottyGesture(event, rotate: true, amount: Double(event.rotation)) { super.rotate(with: event) }
++        }
++
++        // hottyterm: a tablet's pen near the tablet makes the pointer a pen.
++        override func tabletProximity(with event: NSEvent) {
++            if let surface {
++                hottyterm_surface_pen(surface, event.isEnteringProximity && event.pointingDeviceType != .cursor)
++            }
++            super.tabletProximity(with: event)
++        }
++
++        private func sendHottyGesture(_ event: NSEvent, rotate: Bool, amount: Double) -> Bool {
++            guard let surface else { return false }
++            let pos = convert(event.locationInWindow, from: nil)
++            return hottyterm_surface_gesture(
++                surface, rotate, UInt32(event.phase.rawValue), amount, pos.x, frame.height - pos.y,
++                Ghostty.ghosttyMods(event.modifierFlags))
++        }
++
+         private func sendHottyControlClick(_ event: NSEvent, _ action: ghostty_input_mouse_state_e) -> Bool {
+             guard let surface else { return false }
+             let pos = convert(event.locationInWindow, from: nil)
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 0b326d1cf..fdbf44ec6 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2185,6 +2185,19 @@ pub const CAPI = struct {
+         );
+     }
+ 
++    export fn hottyterm_surface_scroll_phase(surface: *Surface, phase: u32, momentum: u32) void {
++        @import("../termio/hotty.zig").appKitScrollPhase(&surface.core_surface, phase, momentum);
++    }
++
++    export fn hottyterm_surface_gesture(surface: *Surface, rotate: bool, phase: u32, amount: f64, x: f64, y: f64, mods: c_int) bool {
++        const pos = surface.cursorPosToPixels(.{ .x = @floatCast(x), .y = @floatCast(y) }) catch return false;
++        return @import("../termio/hotty.zig").appKitGesture(&surface.core_surface, rotate, phase, amount, pos, @bitCast(@as(input.Mods.Backing, @truncate(@as(c_uint, @bitCast(mods))))));
++    }
++
++    export fn hottyterm_surface_pen(surface: *Surface, near: bool) void {
++        @import("../termio/hotty.zig").appKitPen(&surface.core_surface, near);
++    }
++
+     export fn hottyterm_surface_control_click(surface: *Surface, action: input.MouseButtonState, x: f64, y: f64, mods: c_int) bool {
+         const pos = surface.cursorPosToPixels(.{ .x = @floatCast(x), .y = @floatCast(y) }) catch return false;
+         surface.cursor_pos = pos;
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 01b9a8960..522e0716c 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -2007,6 +2007,7 @@ pub const Surface = extern struct {
+         if (priv.core_surface) |v| {
+             hotty.gtkUnwatchMotion(v);
+             hotty.gtkUnwatchRate(v);
++            hotty.gtkUnwatchSeat(v);
+             // Remove ourselves from the list of known surfaces in the app.
+             // We do this before deinit in case a callback triggers
+             // searching for this surface.
+@@ -3106,7 +3107,7 @@ pub const Surface = extern struct {
+         self: *Self,
+     ) callconv(.c) c_int {
+         const priv = self.private();
+-        return hotty.gtkMouseButton(event, &priv.mouse_buttons, self, priv.render_surface.as(gtk.Widget), translateMouseButton, mouseDown, mouseUp);
++        return hotty.gtkMouseButton(event, &priv.mouse_buttons, self, priv.render_surface.as(gtk.Widget), priv.core_surface, translateMouseButton, mouseDown, mouseUp);
+     }
+ 
+     fn ecMouseMotion(
+@@ -3216,13 +3217,9 @@ pub const Surface = extern struct {
+         const start = self.scaledCoordinates(start_x, start_y);
+         priv.touch_start = .{ .x = @floatCast(start.x), .y = @floatCast(start.y) };
+         priv.cursor_pos = priv.touch_start;
+-        // hottyterm: over a HOTTY surface, the touch is its to decide. GTK
+-        // begins the drag again when a second finger lifts: that is the
+-        // same touch, the terminal's since the second finger.
+-        const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return;
+-        if (event.getEventType() != .touch_begin) return;
++        // hottyterm: over a HOTTY surface, the finger is its to decide.
+         const core_surface = priv.core_surface orelse return;
+-        priv.touch_hotty = hotty.surfaceTouch(core_surface, .down, priv.touch_start, touchMods(gesture)) != .cells;
++        priv.touch_hotty = hotty.touchOwned(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence());
+     }
+ 
+     fn touchScrollUpdate(
+@@ -3234,8 +3231,8 @@ pub const Surface = extern struct {
+         const priv = self.private();
+         // hottyterm: the moves wait while a HOTTY surface may drag with
+         // them, and are its own once it does (SPEC §9.1).
+-        if (priv.touch_hotty and priv.core_surface != null and
+-            !hotty.surfaceTouch(priv.core_surface.?, .move, self.touchFinger(offset_x, offset_y), touchMods(gesture)).scrolls()) return;
++        if (priv.core_surface != null and
++            !hotty.touchPans(priv.core_surface.?, gesture.as(gtk.GestureSingle).getCurrentSequence())) return;
+         const dx = offset_x - priv.touch_scroll_x;
+         const dy = offset_y - priv.touch_scroll_y;
+         priv.touch_scroll_x = offset_x;
+@@ -3257,40 +3254,24 @@ pub const Surface = extern struct {
+ 
+     fn touchScrollEnd(
+         gesture: *gtk.GestureDrag,
+-        offset_x: f64,
+-        offset_y: f64,
++        _: f64,
++        _: f64,
+         self: *Self,
+     ) callconv(.c) void {
+         const priv = self.private();
+         priv.touch_scroll_x = 0;
+         priv.touch_scroll_y = 0;
+-        // hottyterm: the finger lifted, or a second one (or the platform)
+-        // cancelled the touch.
+-        const event = gesture.as(gtk.EventController).getCurrentEvent();
+-        const lifted = event != null and event.?.getEventType() == .touch_end;
++        // hottyterm: the finger's pan ends.
+         const core_surface = priv.core_surface orelse return;
+-        _ = hotty.surfaceTouch(core_surface, if (lifted) .up else .cancel, self.touchFinger(offset_x, offset_y), touchMods(gesture));
++        hotty.touchPanEnd(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence());
+     }
+ 
+     // hottyterm: GTK took the live touch for a long press (SPEC §9.1).
+-    fn touchLongPress(_: *gtk.GestureLongPress, x: f64, y: f64, self: *Self) callconv(.c) void {
++    fn touchLongPress(gesture: *gtk.GestureLongPress, x: f64, y: f64, self: *Self) callconv(.c) void {
+         const priv = self.private();
+         const core_surface = priv.core_surface orelse return;
+         const at = self.scaledCoordinates(x, y);
+-        if (priv.touch_hotty) _ = hotty.surfaceLongPress(core_surface, .{ .x = @floatCast(at.x), .y = @floatCast(at.y) });
+-    }
+-
+-    /// hottyterm: where the live touch's finger is, `offset` from where it
+-    /// began, in surface pixels.
+-    fn touchFinger(self: *Self, offset_x: f64, offset_y: f64) apprt.CursorPos {
+-        const start = self.private().touch_start;
+-        const offset = self.scaledCoordinates(offset_x, offset_y);
+-        return .{ .x = start.x + @as(f32, @floatCast(offset.x)), .y = start.y + @as(f32, @floatCast(offset.y)) };
+-    }
+-
+-    fn touchMods(gesture: *gtk.GestureDrag) input.Mods {
+-        const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return .{};
+-        return gtk_key.translateMods(event.getModifierState());
++        if (priv.touch_hotty) _ = hotty.surfaceLongPress(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence(), .{ .x = @floatCast(at.x), .y = @floatCast(at.y) });
+     }
+ 
+     fn ecMouseScrollVertical(
+@@ -3756,6 +3737,7 @@ pub const Surface = extern struct {
+         priv.core_surface = surface;
+         hotty.gtkWatchMotion(surface);
+         hotty.gtkWatchRate(surface, self.as(gtk.Widget));
++        hotty.gtkWatchSeat(surface);
+         priv.desktop_notifications = .init(surface.id);
+ 
+         // Give the render surface a pointer to the core surface so it
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 3bb362370..c1400da2b 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -676,9 +676,108 @@ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
+ /// `hostMods` writes them.
+ pub const Mouse = extern struct { kind: u32, x: f32, y: f32, c: i32, r: i32, mods: u32 };
+ 
+-/// The most reports one hotty_host_cells_touch makes (HOTTY_MOUSE_MAX).
++/// The most reports one hotty_host_input makes (HOTTY_MOUSE_MAX).
+ const mouse_max = 4;
+ 
++/// The kind of pointer an input comes from (HOTTY_POINTER_*).
++pub const Device = enum(u32) { mouse = 0, pen = 1, touch = 2, touchpad = 3 };
++
++/// A pointer's phase (HOTTY_PHASE_*).
++pub const Phase = enum(u32) { down = 0, move = 1, up = 2, cancel = 3, hold = 4, leave = 5 };
++
++/// hotty_input.flags.
++const input_context: u32 = 1;
++const input_reports: u32 = 2;
++const input_at_screen: u32 = 4;
++
++/// One pointer input, a mouse's, a pen's, a touchpad's or a finger's
++/// (hotty_input): positions in device pixels of the surface, `button` by
++/// the DOM's number, `id` a finger's.
++pub const Input = extern struct {
++    kind: Device = .mouse,
++    id: u64 = 0,
++    phase: Phase,
++    x: f32 = 0,
++    y: f32 = 0,
++    button: u32 = 0,
++    mods: u32 = 0,
++    count: u32 = 0,
++    flags: u32 = 0,
++};
++
++/// hotty_scroll.unit and .phase.
++pub const ScrollUnit = enum(u32) { pixels = 0, lines = 1, pages = 2 };
++pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4 };
++
++/// The pointers of the device the terminal draws on (SPEC §8, HOST.md
++/// §4.2), for the media features `pointer`, `any-pointer`, `hover` and
++/// `any-hover`: the primary one's kind (`no_pointer` for none), and which
++/// it has. A mouse's until the apprt says.
++pub const Pointers = struct {
++    primary: u32 = @backingInt(Device.mouse),
++    mouse: bool = true,
++    pen: bool = false,
++    touch: bool = false,
++
++    /// The primary from what the device has: a mouse or a touchpad where
++    /// it has one, else a tablet's pen, else the touchscreen.
++    pub fn of(mouse: bool, pen: bool, touch: bool) Pointers {
++        const primary: u32 = if (mouse)
++            @backingInt(Device.mouse)
++        else if (pen)
++            @backingInt(Device.pen)
++        else if (touch)
++            @backingInt(Device.touch)
++        else
++            no_pointer;
++        return .{ .primary = primary, .mouse = mouse, .pen = pen, .touch = touch };
++    }
++};
++
++/// HOTTY_POINTER_NONE.
++pub const no_pointer: u32 = 255;
++
++test "Pointers.of" {
++    const t = std.testing;
++    // A laptop with a touchscreen: its touchpad is the primary.
++    try t.expectEqual(@backingInt(Device.mouse), Pointers.of(true, false, true).primary);
++    // A tablet with its pen and no keyboard cover.
++    try t.expectEqual(@backingInt(Device.pen), Pointers.of(false, true, true).primary);
++    try t.expectEqual(@backingInt(Device.touch), Pointers.of(false, false, true).primary);
++    try t.expectEqual(no_pointer, Pointers.of(false, false, false).primary);
++}
++
++/// A touchpad's pinch and rotation (hotty_pinch): phase 0 begin, 1
++/// update, 2 end, 3 cancel; scale and angle (degrees, clockwise) since its
++/// begin; how far the fingers' centre moved since the last, where the
++/// platform says.
++pub const Pinch = extern struct {
++    phase: u32,
++    x: f32 = 0,
++    y: f32 = 0,
++    scale: f64 = 1,
++    angle: f64 = 0,
++    dx: f32 = 0,
++    dy: f32 = 0,
++    mods: u32 = 0,
++};
++
++/// A wheel's turn, a touchpad's scroll or a finger's pan (hotty_scroll):
++/// deltas positive towards the content's end, in CSS pixels or lines.
++pub const Scroll = extern struct {
++    kind: Device = .mouse,
++    x: f32 = 0,
++    y: f32 = 0,
++    dx: f64 = 0,
++    dy: f64 = 0,
++    unit: ScrollUnit = .pixels,
++    precise: bool = false,
++    phase: ScrollPhase = .none,
++    vx: f32 = 0,
++    vy: f32 = 0,
++    mods: u32 = 0,
++};
++
+ /// (ctx, surface, w, h, premultiplied rgba of the whole frame, stride, damaged
+ /// rects, count, full): only the rects changed; copy just those.
+ const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, usize, [*]const Rect, usize, bool) callconv(.c) void;
+@@ -697,16 +796,14 @@ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+-extern fn hotty_host_pointer(h: *Host, surface: ?[*:0]const u8, kind: u32, x: f32, y: f32, mods: u32, count: u32, fx: *const Effects) bool;
++extern fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
++extern fn hotty_host_scroll(h: *Host, surface: ?[*:0]const u8, scroll: *const Scroll, fx: *const Effects) bool;
++extern fn hotty_host_pinch(h: *Host, surface: [*:0]const u8, pinch: *const Pinch, fx: *const Effects) bool;
++extern fn hotty_host_set_pointers(h: *Host, primary: u32, mouse: bool, pen: bool, touch: bool) void;
+ extern fn hotty_host_key_bytes(h: *Host, data: [*]const u8, len: usize, fx: *const Effects) bool;
+ extern fn hotty_host_key_pressed(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize, fx: *const Effects) bool;
+-extern fn hotty_host_wheel(h: *Host, surface: ?[*:0]const u8, x: f32, y: f32, dx: f32, dy: f32, mods: u32, fx: *const Effects) bool;
+-extern fn hotty_host_end_gesture(h: *Host) void;
+-extern fn hotty_host_button(h: *Host, surface: ?[*:0]const u8, button: u32, kind: u32, x: f32, y: f32, mods: u32, fx: *const Effects) bool;
+ extern fn hotty_host_set_middle_paste(h: *Host, enabled: bool) void;
+ extern fn hotty_host_menu_key(h: *Host, surface: [*:0]const u8, shift_f10: bool, fx: *const Effects) bool;
+-extern fn hotty_host_touch(h: *Host, surface: [*:0]const u8, phase: u32, x: f32, y: f32, mods: u32, fx: *const Effects) u32;
+-extern fn hotty_host_cells_touch(h: *Host, phase: u32, x: f32, y: f32, mods: u32, reports: bool, at_screen: bool, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
+ extern fn hotty_host_blur(h: *Host, surface: [*:0]const u8, fx: *const Effects) void;
+ extern fn hotty_host_focused(h: *Host) ?[*:0]const u8;
+ extern fn hotty_host_cursor(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+@@ -847,12 +944,9 @@ test cssPx {
+     try t.expectApproxEqAbs(@as(f32, 2), cssPx(.{ .points = 28, .xdpi = 144, .ydpi = 144 }, 14, 72, 1).scale, 0.0001);
+ }
+ 
+-pub const PointerKind = enum(u32) { move = 0, down = 1, up = 2, leave = 3 };
+-
+-/// A finger's phase, as hotty_host_touch takes it: down when the first
+-/// finger touches; cancel when a second one does or the platform cancelled
+-/// it; long_press when the apprt took the touch for one, at the finger.
+-pub const TouchPhase = enum(u32) { down = 0, move = 1, up = 2, cancel = 3, long_press = 4 };
++/// A finger's phase: down when it touches, cancel when the platform
++/// cancelled it, hold when the apprt took the touch for a long press.
++pub const TouchPhase = Phase;
+ 
+ /// Whose a touch is after one of its phases (SPEC §9.1, §9.6), for the
+ /// apprt.
+@@ -877,6 +971,35 @@ pub const Touch = enum {
+     }
+ };
+ 
++/// The most fingers the terminal follows at once.
++const max_fingers = 10;
++
++/// A finger on the touchscreen, from its touch to its lift (SPEC §9.1).
++const Finger = struct {
++    /// The platform's handle for it (GDK's event sequence), as a number.
++    seq: usize,
++    /// The id the host knows it by, the terminal's own.
++    id: u64,
++    /// The surface it touched; empty on the cells, or once that surface
++    /// went, when the rest of it is the terminal's.
++    name: [72]u8 = undefined,
++    name_len: usize = 0,
++    /// It touched the cells, and the host has every phase of it.
++    cells: bool = false,
++    /// On the cells, in an area of the program's (`a=touch`, SPEC §9.6).
++    area: bool = false,
++    /// It began over a surface or in an area, which has its taps.
++    owned: bool = false,
++    /// Whose it is after its last phase.
++    last: Touch = .cells,
++    /// The terminal scrolls with it.
++    panned: bool = false,
++    /// It lifted, or the platform cancelled it.
++    gone: bool = false,
++    /// Its latest move while a paint had the host.
++    pending: ?struct { px: f64, py: f64, mods: u32 } = null,
++};
++
+ /// A kitty display command (`a=p`): the graphics module does not export it.
+ const KittyDisplay = @FieldType(kitty.graphics.Command.Control, "display");
+ 
+@@ -968,28 +1091,58 @@ pub const Hotty = struct {
+     /// Buttons swallowed locally because Blitz already saw their DOM number
+     /// or because only such a button was left holding the surface.
+     local_buttons: MouseButtons = .{},
+-    /// The surface the live touch began on, which has every phase of it
+-    /// (`touch`); empty for one that began over the cells.
+-    touch_surface: [72]u8 = undefined,
+-    touch_len: usize = 0,
+-    /// The live touch began on the cells in an area of the program's
+-    /// (`a=touch`, SPEC §9.6): hotty-blitz has every phase of it
+-    /// (`cellsTouch`), until it lifts.
+-    touch_cells: bool = false,
++    /// The fingers on the touchscreen, each from its touch (`finger`):
++    /// those down, and those lifted since the last first finger, which the
++    /// apprt's gestures may still ask about.
++    fingers: [max_fingers]Finger = undefined,
++    nfingers: usize = 0,
++    /// The id the host knows the last finger by.
++    finger_ids: u64 = 0,
+     /// Input that came while the paint thread had the host (`painting`),
+     /// for it to hand over before its next paint (`takePending`), rather
+-    /// than the app's thread waiting out the paint: the latest move of a
+-    /// finger that pans, and the scrolls since, added up. Only once the
+-    /// host has said whose the gesture is: a pan (`.scroll`), a scroll a
+-    /// surface took (`wheel_took`).
+-    pending_move: ?struct { px: f64, py: f64, mods: u32 } = null,
+-    pending_wheel: ?struct { px: f64, py: f64, dx: f64, dy: f64, mods: u32 } = null,
++    /// than the app's thread waiting out the paint: the latest move of
++    /// each finger that pans (`Finger.pending`), and the scrolls since,
++    /// added up. Only once the host has said whose the gesture is: a pan
++    /// (`.scroll`), a scroll a surface took (`wheel_took`).
++    pending_wheel: ?struct { px: f64, py: f64, scroll: Scroll } = null,
+     /// The latest mouse move with no button held, for hover: a move that
+     /// came while the paint thread had the host waits for it here, rather
+     /// than the app's thread waiting out the paint.
+     pending_hover: ?struct { px: f64, py: f64, mods: u32 } = null,
+-    /// What the host said of the gesture's last move and scroll.
+-    touch_last: Touch = .cells,
++    /// The kind of pointer the mouse's input comes from, as the apprt last
++    /// said: a mouse's, a pen's or a touchpad's (SPEC §9: pointer).
++    pointer_kind: Device = .mouse,
++    /// The device pixels to a CSS pixel the host was configured with: a
++    /// scroll's pixels are CSS pixels.
++    css_scale: f32 = 1,
++    /// The scroll the apprt hands Surface.scrollCallback next is a
++    /// finger's pan, the terminal's (`touchPans`): its phase.
++    pan: ?ScrollPhase = null,
++    /// The phase the platform gave the scroll it hands
++    /// Surface.scrollCallback next (AppKit's, `appKitScrollPhase`).
++    next_phase: ?ScrollPhase = null,
++    /// The surface a touchpad's pinch began over, which has it to its end
++    /// (`pinch`); empty for none, or one the terminal has. The angle it
++    /// has turned since, in degrees.
++    pinch_name: [72]u8 = undefined,
++    pinch_len: usize = 0,
++    pinch_angle: f64 = 0,
++    /// AppKit's magnify and rotate gestures under way, which hotty-blitz
++    /// hears as one pinch (`appKitGesture`), and the magnification summed.
++    mac_magnify: bool = false,
++    mac_rotate: bool = false,
++    mac_scale: f64 = 0,
++    /// The device's pointers, kept before the lazy host exists so that it
++    /// starts with them (`surfacePointers`).
++    pointers: Pointers = .{},
++    gtk_seat: ?*anyopaque = null,
++    gtk_seat_added: c_ulong = 0,
++    gtk_seat_removed: c_ulong = 0,
++    /// A touchpad's scroll under way, as the platform reports it, from the
++    /// first event after its fingers touched to its stop: when its last
++    /// event came, in the platform's milliseconds, and its latest deltas,
++    /// for the fingers' velocity as they lift (`liftVelocity`).
++    swipe: ?struct { at: u32, n: usize = 0, recent: [8]struct { at: u32, dx: f64, dy: f64 } = undefined } = null,
+     wheel_took: bool = false,
+     wheel_at: i96 = 0,
+     /// The paint thread is handing pending input over: it paints next.
+@@ -1417,6 +1570,7 @@ pub const Hotty = struct {
+         else
+             null;
+         const css = cssPx(self.font_size, self.original_points, font.face.default_dpi, override);
++        self.css_scale = if (css.scale > 0) css.scale else 1;
+         return .{
+             .cell_w = cell_w,
+             .cell_h = cell_h,
+@@ -1445,6 +1599,7 @@ pub const Hotty = struct {
+             // kitty z below the backgrounds' line (`stackZ`).
+             hotty_host_set_backdrops(h, true);
+             hotty_host_set_reduced_motion(h, self.reduced_motion);
++            hotty_host_set_pointers(h, self.pointers.primary, self.pointers.mouse, self.pointers.pen, self.pointers.touch);
+             hotty_host_set_refresh_rate(h, self.refresh_mhz);
+             log.info("host refresh rate {d} mHz", .{self.refresh_mhz});
+             hotty_host_set_network(h, self.settings.net.ptr);
+@@ -1545,7 +1700,8 @@ pub const Hotty = struct {
+         self.placed.clearRetainingCapacity();
+         self.hover_len = 0;
+         self.capture_len = 0;
+-        self.touch_len = 0;
++        // Every finger's surface went: the rest of each is the terminal's.
++        for (self.fingers[0..self.nfingers]) |*f| f.name_len = 0;
+         self.setLink(null);
+         // RIS drops the commands taken on both screens (SPEC §10.6), and
+         // the menu with its image.
+@@ -2982,12 +3138,12 @@ pub const Hotty = struct {
+     }
+ 
+     /// A left press's or release's count in its run of clicks (SPEC §9),
+-    /// for hotty_host_pointer: the apprt's (`platform_count`), or else
++    /// for hotty_host_input: the apprt's (`platform_count`), or else
+     /// counted as Ghostty counts a press: within the platform's repeat
+     /// interval (`click-repeat-interval`, macOS's own by default) and a
+     /// cell's width of the last. A release carries its press's; anything
+     /// else none.
+-    fn clickCount(self: *Hotty, kind: PointerKind, pos: apprt.CursorPos, interval: u64, distance: f32) u32 {
++    fn clickCount(self: *Hotty, kind: Phase, pos: apprt.CursorPos, interval: u64, distance: f32) u32 {
+         switch (kind) {
+             .up => return if (self.last_press) |p| p.count else 1,
+             .down => {},
+@@ -3055,13 +3211,12 @@ pub const Hotty = struct {
+         if (self.captureIsLocal()) return true;
+         if (self.placed.count() == 0) return captured;
+         const target = if (captured) self.capturedTarget(t, px, py) else self.hit(t, px, py);
+-        const fx = self.effects();
+ 
+         const over: []const u8 = if (target) |tg| tg.name else "";
+         if (!captured and self.hover_len > 0 and !std.mem.eql(u8, self.hover[0..self.hover_len], over)) {
+             var buf: [73]u8 = undefined;
+             const old = std.mem.printSentinel(&buf, "{s}", .{self.hover[0..self.hover_len]}, 0) catch "";
+-            _ = hotty_host_pointer(h, old.ptr, @backingInt(PointerKind.leave), 0, 0, mods, 0, &fx);
++            _ = self.send(h, old.ptr, .{ .kind = self.pointer_kind, .phase = .leave, .mods = mods });
+             self.hover_len = 0;
+         }
+         if (target) |tg| {
+@@ -3071,7 +3226,7 @@ pub const Hotty = struct {
+                 @memcpy(self.hover[0..tg.name.len], tg.name);
+                 self.hover_len = tg.name.len;
+             }
+-            const took = hotty_host_pointer(h, name.ptr, @backingInt(PointerKind.move), tg.x, tg.y, mods, 0, &fx);
++            const took = self.send(h, name.ptr, .{ .kind = self.pointer_kind, .phase = .move, .x = tg.x, .y = tg.y, .mods = mods }) == 2;
+             if (!captured or took or self.link_press) {
+                 const css = hotty_host_cursor(h, name.ptr);
+                 self.shape = if (css) |c| terminal.MouseShape.fromString(std.mem.span(c)) orelse .default else .default;
+@@ -3088,19 +3243,35 @@ pub const Hotty = struct {
+         return captured or target != null;
+     }
+ 
+-    fn buttonInput(self: *Hotty, h: *Host, target: ?Target, dom: u32, kind: u32, mods: u32, count: u32) bool {
++    /// One pointer input for the host (hotty_host_input), with no reports
++    /// of the mouse: whose it is, 0 the terminal's, 1 undecided, 2 the
++    /// surface's.
++    fn send(self: *Hotty, h: *Host, name: ?[*:0]const u8, in: Input) u32 {
++        const fx = self.effects();
++        return hotty_host_input(h, name, &in, null, null, &fx);
++    }
++
++    /// A button's press or release by its DOM number (SPEC §9), the
++    /// primary's included; `context` for the platform's context gesture.
++    /// True if the surface owns or swallows it.
++    fn buttonInput(self: *Hotty, h: *Host, target: ?Target, dom: u32, phase: Phase, context: bool, mods: u32, count: u32) bool {
+         var name_buf: [73]u8 = undefined;
+         const name: ?[*:0]const u8 = if (target) |tg|
+             (std.mem.printSentinel(&name_buf, "{s}", .{tg.name}, 0) catch return false).ptr
+         else
+             null;
+-        const x = if (target) |tg| tg.x else 0;
+-        const y = if (target) |tg| tg.y else 0;
+-        const fx = self.effects();
+-        return if (dom == 0)
+-            hotty_host_pointer(h, name, kind, x, y, mods, count, &fx)
+-        else
+-            hotty_host_button(h, name, dom, kind, x, y, mods, &fx);
++        return self.send(h, name, .{
++            .kind = self.pointer_kind,
++            .phase = phase,
++            .x = if (target) |tg| tg.x else 0,
++            .y = if (target) |tg| tg.y else 0,
++            .button = dom,
++            .mods = mods,
++            .count = count,
++            // A pen's secondary button is its barrel's: the platform's
++            // context gesture.
++            .flags = if (context or (self.pointer_kind == .pen and dom == 2)) input_context else 0,
++        }) == 2;
+     }
+ 
+     /// The pointer left the terminal's window: the surface it was over is
+@@ -3110,10 +3281,9 @@ pub const Hotty = struct {
+     fn leaveWindow(self: *Hotty, t: *terminal.Terminal, mods: u32) void {
+         if (!self.captured_buttons.empty() or self.program_hold or self.hover_len == 0) return;
+         const h = self.hostReady() orelse return;
+-        const fx = self.effects();
+         var buf: [73]u8 = undefined;
+         const old = std.mem.printSentinel(&buf, "{s}", .{self.hover[0..self.hover_len]}, 0) catch "";
+-        _ = hotty_host_pointer(h, old.ptr, @backingInt(PointerKind.leave), 0, 0, mods, 0, &fx);
++        _ = self.send(h, old.ptr, .{ .kind = self.pointer_kind, .phase = .leave, .mods = mods });
+         self.hover_len = 0;
+         self.shape = null;
+         self.setLink(null);
+@@ -3146,28 +3316,39 @@ pub const Hotty = struct {
+         return consumed;
+     }
+ 
+-    /// A wheel's turn, a touchpad's scroll or a touch drag at viewport
+-    /// pixel (`px`, `py`), by (`dx`, `dy`) pixels, positive right and
+-    /// down. True if a surface took it: its document scrolled, or
+-    /// `overscroll-behavior` stopped it there (SPEC §5.3). Over the cells,
+-    /// or while the program holds the pointer, the gesture is the
+-    /// terminal's, even where it goes on over a surface.
+-    fn wheel(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, dx: f64, dy: f64, mods: u32) bool {
++    /// A wheel's turn, a touchpad's scroll or a finger's pan at viewport
++    /// pixel (`px`, `py`): `sc` without its position. True if a surface
++    /// took it: its document scrolled, `overscroll-behavior` stopped it
++    /// there (SPEC §5.3), or an element took the wheel (SPEC §9.9). Over
++    /// the cells, or while the program holds the pointer, the gesture is
++    /// the terminal's, even where it goes on over a surface.
++    fn wheel(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, sc: Scroll) bool {
+         // A paint under way, and a surface took this gesture's last
+         // scroll: it takes this one too, which the paint thread hands over.
++        // A gesture's begin is never held: it may go elsewhere.
+         const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+         const same = now - self.wheel_at < wheel_gesture_ms * std.time.ns_per_ms;
+         self.wheel_at = now;
+-        if (self.painting and self.paint_thread != null and self.wheel_took and same and !self.program_hold) {
+-            if (self.pending_wheel) |*w| {
+-                w.dx += dx;
+-                w.dy += dy;
++        if (self.painting and self.paint_thread != null and self.wheel_took and same and
++            !self.program_hold and sc.phase != .begin)
++        {
++            if (self.pending_wheel) |*w| if (w.scroll.unit == sc.unit and w.scroll.kind == sc.kind) {
++                w.scroll.dx += sc.dx;
++                w.scroll.dy += sc.dy;
++                w.scroll.mods = sc.mods;
++                w.scroll.vx = sc.vx;
++                w.scroll.vy = sc.vy;
++                if (sc.phase == .end or w.scroll.phase == .none) w.scroll.phase = sc.phase;
+                 w.px = px;
+                 w.py = py;
+-                w.mods = mods;
+-            } else self.pending_wheel = .{ .px = px, .py = py, .dx = dx, .dy = dy, .mods = mods };
+-            self.paint_wanted = true;
+-            return true;
++                self.paint_wanted = true;
++                return true;
++            };
++            if (self.pending_wheel == null) {
++                self.pending_wheel = .{ .px = px, .py = py, .scroll = sc };
++                self.paint_wanted = true;
++                return true;
++            }
+         }
+         const h = self.hostReady() orelse return false;
+         const fx = self.effects();
+@@ -3177,9 +3358,10 @@ pub const Hotty = struct {
+             (std.mem.printSentinel(&name_buf, "{s}", .{tg.name}, 0) catch return false).ptr
+         else
+             null;
+-        const x: f32 = if (target) |tg| tg.x else 0;
+-        const y: f32 = if (target) |tg| tg.y else 0;
+-        const took = hotty_host_wheel(h, name, x, y, @floatCast(dx), @floatCast(dy), mods, &fx);
++        var here = sc;
++        here.x = if (target) |tg| tg.x else 0;
++        here.y = if (target) |tg| tg.y else 0;
++        const took = hotty_host_scroll(h, name, &here, &fx);
+         self.wheel_took = took;
+         self.inputPaint(t, h);
+         // Scrollbars show as it scrolls, and fade.
+@@ -3187,6 +3369,91 @@ pub const Hotty = struct {
+         return took;
+     }
+ 
++    /// A touchpad's pinch at viewport pixel (`px`, `py`), the pointer
++    /// (SPEC §9.8): `p` without its position, and `turn` the degrees it
++    /// turned since the last. True if an element of the surface under the
++    /// pointer at its begin takes gestures: the rest of it is that
++    /// surface's. Otherwise it is the terminal's, which zooms with none.
++    fn pinch(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, p: Pinch, turn: f64) bool {
++        const h = self.hostReady() orelse return false;
++        if (p.phase == 0) {
++            self.pinch_len = 0;
++            self.pinch_angle = 0;
++            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse return false;
++            if (tg.name.len > self.pinch_name.len) return false;
++            @memcpy(self.pinch_name[0..tg.name.len], tg.name);
++            self.pinch_len = tg.name.len;
++        }
++        if (self.pinch_len == 0) return false;
++        self.pinch_angle += turn;
++        const own = self.pinch_name[0..self.pinch_len];
++        var name_buf: [73]u8 = undefined;
++        const name = std.mem.printSentinel(&name_buf, "{s}", .{own}, 0) catch return false;
++        var here = p;
++        here.angle = self.pinch_angle;
++        // Its surface gone from the screen: the gesture is cancelled.
++        if (self.at(t, own, px, py)) |q| {
++            here.x = q.x;
++            here.y = q.y;
++        } else here.phase = 3;
++        const fx = self.effects();
++        const took = hotty_host_pinch(h, name.ptr, &here, &fx);
++        if (!took or here.phase >= 2) self.pinch_len = 0;
++        self.inputPaint(t, h);
++        if (!self.taking) self.schedule(t);
++        return took;
++    }
++
++    /// A touchpad's scroll by (`dx`, `dy`) device pixels at the platform's
++    /// `time` (milliseconds), or its `stop`: its phase, a begin after a
++    /// stop or a pause, and at the stop the fingers' velocity.
++    fn swipeScroll(self: *Hotty, time: u32, dx: f64, dy: f64, stop: bool, mods: u32) Scroll {
++        const k: f64 = self.css_scale;
++        var sc: Scroll = .{ .kind = .touchpad, .dx = dx / k, .dy = dy / k, .precise = true, .mods = mods };
++        if (stop) {
++            sc.phase = .end;
++            const v = self.liftVelocity(time);
++            sc.vx = v[0];
++            sc.vy = v[1];
++            self.swipe = null;
++            return sc;
++        }
++        const fresh = if (self.swipe) |w| time -% w.at > swipe_pause_ms else true;
++        if (fresh) self.swipe = .{ .at = time };
++        sc.phase = if (fresh) .begin else .update;
++        const w = &self.swipe.?;
++        w.at = time;
++        w.recent[w.n % w.recent.len] = .{ .at = time, .dx = sc.dx, .dy = sc.dy };
++        w.n += 1;
++        return sc;
++    }
++
++    /// A pause longer than this between a touchpad's scroll events begins
++    /// another scroll, for a device that sends no stop.
++    const swipe_pause_ms = 150;
++
++    /// The touchpad's scroll's velocity as its fingers lifted at `time`, in
++    /// CSS px a second: its deltas over the last 100 ms, none if the
++    /// fingers rested longer than that.
++    fn liftVelocity(self: *Hotty, time: u32) [2]f32 {
++        const w = self.swipe orelse return .{ 0, 0 };
++        var sx: f64 = 0;
++        var sy: f64 = 0;
++        var first: ?u32 = null;
++        const n = @min(w.n, w.recent.len);
++        for (0..n) |i| {
++            const e = w.recent[(w.n - 1 - i) % w.recent.len];
++            if (time -% e.at > 100) break;
++            sx += e.dx;
++            sy += e.dy;
++            first = e.at;
++        }
++        const from = first orelse return .{ 0, 0 };
++        // At least a frame: the deltas came over it.
++        const secs = @as(f64, @floatFromInt(@max(time -% from, 8))) / 1000;
++        return .{ @floatCast(sx / secs), @floatCast(sy / secs) };
++    }
++
+     /// How soon a scroll comes after the last for it to be the same
+     /// gesture's, whose surface takes it while a paint is under way.
+     const wheel_gesture_ms = 100;
+@@ -3219,14 +3486,17 @@ pub const Hotty = struct {
+         self.host_cond.broadcast(global.io());
+     }
+ 
+-    /// Hands the host the input that waited for a paint (`pending_move`,
++    /// Hands the host the input that waited for a paint (`Finger.pending`,
+     /// `pending_wheel`), in the order it came: the paint thread before its
+     /// next paint, and anyone else who waited for the host before they
+     /// call it, so that a lift never goes ahead of the moves before it.
+     /// The caller holds the lock and has the host; what it changed is
+     /// painted next, by the paint thread.
+     fn takePending(self: *Hotty) void {
+-        if (self.pending_move == null and self.pending_wheel == null and self.pending_hover == null) return;
++        const moves = for (self.fingers[0..self.nfingers]) |f| {
++            if (f.pending != null) break true;
++        } else false;
++        if (!moves and self.pending_wheel == null and self.pending_hover == null) return;
+         if (self.taking) return;
+         const t = self.streamHandler().terminal;
+         self.taking = true;
+@@ -3235,71 +3505,114 @@ pub const Hotty = struct {
+             self.pending_hover = null;
+             _ = self.pointer(t, m.px, m.py, m.mods);
+         }
+-        if (self.pending_move) |m| {
+-            self.pending_move = null;
+-            _ = self.touch(t, .move, m.px, m.py, m.mods, false);
+-        }
++        for (self.fingers[0..self.nfingers]) |*f| if (f.pending) |m| {
++            f.pending = null;
++            _ = self.finger(t, f.seq, .move, m.px, m.py, m.mods, false);
++        };
+         if (self.pending_wheel) |w| {
+             self.pending_wheel = null;
+-            _ = self.wheel(t, w.px, w.py, w.dx, w.dy, w.mods);
++            _ = self.wheel(t, w.px, w.py, w.scroll);
+         }
+         self.paint_wanted = true;
+     }
+ 
+-    /// A finger at viewport pixel (`px`, `py`) (SPEC §9.1, §9.6). A touch
+-    /// that begins over a surface that takes the pointer there is that
+-    /// surface's to decide, every phase of it, taps included, and
+-    /// hotty-blitz says whose it is. So is one that begins on the cells in
+-    /// an area of the program's while it `reports` the mouse
+-    /// (`cellsTouch`); any other on the cells, or while the program holds
+-    /// the pointer, is the terminal's. A touch hovers nothing.
+-    fn touch(self: *Hotty, t: *terminal.Terminal, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++    /// A finger at viewport pixel (`px`, `py`) (SPEC §9.1, §9.6), by the
++    /// platform's handle for it, `seq`. A finger that touches a surface
++    /// that takes the pointer there is that surface's to decide, every
++    /// phase of it, taps included, and hotty-blitz says whose it is, each
++    /// finger on its own. So is one on the cells, which may be in an area of
++    /// the program's while it `reports` the mouse (`cellsFinger`); while the
++    /// program holds the pointer every finger is the terminal's. A touch
++    /// hovers nothing.
++    fn finger(self: *Hotty, t: *terminal.Terminal, seq: usize, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
+         self.mouse_len = 0;
++        if (phase == .down) self.addFinger(seq) orelse return .cells;
++        const f = self.fingerOf(seq) orelse return .cells;
++        if (f.gone) return .cells;
+         // A paint under way, and the finger pans a surface: the paint
+         // thread hands its latest move over.
+         if (phase == .move and self.painting and self.paint_thread != null and
+-            self.touch_len != 0 and !self.touch_cells and self.touch_last == .scroll)
++            f.name_len != 0 and f.last == .scroll)
+         {
+-            self.pending_move = .{ .px = px, .py = py, .mods = mods };
++            f.pending = .{ .px = px, .py = py, .mods = mods };
+             self.paint_wanted = true;
+             return .scroll;
+         }
+-        const r = self.touchHost(t, phase, px, py, mods, reports);
+-        self.touch_last = if (phase == .move or phase == .down) r else .cells;
+-        if (phase == .up or phase == .cancel) self.wheel_took = false;
++        const r = self.fingerHost(t, f, phase, px, py, mods, reports);
++        if (phase == .down) f.owned = r != .cells;
++        f.last = if (phase == .move or phase == .down) r else .cells;
++        if (phase == .up or phase == .cancel) {
++            f.gone = true;
++            f.pending = null;
++            self.wheel_took = false;
++        }
+         return r;
+     }
+ 
+-    fn touchHost(self: *Hotty, t: *terminal.Terminal, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++    /// A new finger, `seq`: the first of a touch forgets the fingers that
++    /// lifted. Null when the terminal follows as many as it can.
++    fn addFinger(self: *Hotty, seq: usize) ?void {
++        const all_gone = for (self.fingers[0..self.nfingers]) |f| {
++            if (!f.gone) break false;
++        } else true;
++        if (all_gone) self.nfingers = 0;
++        // The same handle again: the platform lost its lift, or the
++        // record is a lifted finger's.
++        var i: usize = 0;
++        while (i < self.nfingers) {
++            if (self.fingers[i].seq == seq) {
++                self.fingers[i] = self.fingers[self.nfingers - 1];
++                self.nfingers -= 1;
++            } else i += 1;
++        }
++        if (self.nfingers == max_fingers) return null;
++        self.finger_ids += 1;
++        self.fingers[self.nfingers] = .{ .seq = seq, .id = self.finger_ids };
++        self.nfingers += 1;
++    }
++
++    fn fingerOf(self: *Hotty, seq: usize) ?*Finger {
++        for (self.fingers[0..self.nfingers]) |*f| if (f.seq == seq) return f;
++        return null;
++    }
++
++    fn fingerHost(self: *Hotty, t: *terminal.Terminal, f: *Finger, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
+         const h = self.hostReady() orelse return .cells;
+         if (phase == .down) {
+-            self.touch_len = 0;
+-            self.touch_cells = false;
+-            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse
+-                return self.cellsTouch(t, h, phase, px, py, mods, reports);
+-            if (tg.name.len > self.touch_surface.len) return .cells;
+-            @memcpy(self.touch_surface[0..tg.name.len], tg.name);
+-            self.touch_len = tg.name.len;
++            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse {
++                f.cells = true;
++                return self.cellsFinger(t, h, f, phase, px, py, mods, reports);
++            };
++            if (tg.name.len > f.name.len) return .cells;
++            @memcpy(f.name[0..tg.name.len], tg.name);
++            f.name_len = tg.name.len;
+         }
+-        // A long press is the terminal's anywhere but over a surface.
+-        if (phase == .long_press and (self.touch_cells or self.touch_len == 0)) return .cells;
+-        if (self.touch_cells) return self.cellsTouch(t, h, phase, px, py, mods, reports);
+-        if (self.touch_len == 0) {
+-            // The lift ends the wheel gesture the touch scrolled with.
+-            if (phase == .up) hotty_host_end_gesture(h);
++        if (f.cells) return self.cellsFinger(t, h, f, phase, px, py, mods, reports);
++        if (f.name_len == 0) {
++            // The lift ends the pan the finger scrolled with.
++            if (phase == .up or phase == .cancel) self.endPan(h, f);
+             return .cells;
+         }
+-        const own = self.touch_surface[0..self.touch_len];
++        const own = f.name[0..f.name_len];
+         var name_buf: [73]u8 = undefined;
+         const name = std.mem.printSentinel(&name_buf, "{s}", .{own}, 0) catch return .cells;
+-        // Its surface gone from the screen: the touch is cancelled, and the
+-        // rest of it is the terminal's.
++        // Its surface gone from the screen: the finger is cancelled, and
++        // the rest of it is the terminal's.
+         const p = self.at(t, own, px, py);
+         const fx = self.effects();
+         const ph: TouchPhase = if (p == null) .cancel else phase;
+-        const r = hotty_host_touch(h, name.ptr, @backingInt(ph), if (p) |q| q.x else 0, if (p) |q| q.y else 0, mods, &fx);
+-        if (phase == .up or p == null) self.touch_len = 0;
+-        if (phase == .up and r != 2) hotty_host_end_gesture(h);
++        const r = hotty_host_input(h, name.ptr, &.{
++            .kind = .touch,
++            .id = f.id,
++            .phase = ph,
++            .x = if (p) |q| q.x else 0,
++            .y = if (p) |q| q.y else 0,
++            .mods = mods,
++        }, null, null, &fx);
++        if (p == null) f.name_len = 0;
++        // A gesture took over a finger the terminal scrolled with: its
++        // scroll stops there.
++        if (r == 2 or phase == .up or phase == .cancel) self.endPan(h, f);
+         if (phase == .move) self.inputPaint(t, h) else if (self.render(t)) self.drew = true;
+         // A drag that scrolls shows scrollbars, which fade.
+         if (!self.taking) self.schedule(t);
+@@ -3314,18 +3627,31 @@ pub const Hotty = struct {
+     /// hotty-blitz decides whether it is the program's mouse, where it
+     /// began in an area the program named (`a=touch`) while the program
+     /// `reports` the mouse's buttons and the viewport shows the screen,
+-    /// and leaves the reports to make in `mouse` (`touchMouse`). A touch
+-    /// that begins in no such area is the terminal's, as before.
+-    fn cellsTouch(self: *Hotty, t: *terminal.Terminal, h: *Host, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++    /// and leaves the reports to make in `mouse` (`touchMouse`). A finger
++    /// that begins in no such area is the terminal's, as before: the host
++    /// hears its touch and its lift, which end an area's drag, and none of
++    /// its moves, which it would do nothing with.
++    fn cellsFinger(self: *Hotty, t: *terminal.Terminal, h: *Host, f: *Finger, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++        if (!f.area and (phase == .move or phase == .hold)) return .cells;
+         const fx = self.effects();
+-        const r = hotty_host_cells_touch(h, @backingInt(phase), @floatCast(px), @floatCast(py), mods, reports, t.screens.active.viewportIsBottom(), &self.mouse, &self.mouse_len, &fx);
+-        if (phase == .down) self.touch_cells = r != 0;
+-        if (phase == .up) self.touch_cells = false;
+-        // The lift ends the wheel gesture a pan scrolled with.
+-        if (phase == .up and r != 2) hotty_host_end_gesture(h);
++        var flags: u32 = 0;
++        if (reports) flags |= input_reports;
++        if (t.screens.active.viewportIsBottom()) flags |= input_at_screen;
++        const r = hotty_host_input(h, null, &.{
++            .kind = .touch,
++            .id = f.id,
++            .phase = phase,
++            .x = @floatCast(px),
++            .y = @floatCast(py),
++            .mods = mods,
++            .flags = if (phase == .down) flags else 0,
++        }, &self.mouse, &self.mouse_len, &fx);
++        if (phase == .down) f.area = r != 0;
++        // The lift ends the pan it scrolled with.
++        if (phase == .up or phase == .cancel) self.endPan(h, f);
+         // A press on the cells gives the keyboard back (SPEC §10.1).
+         if (self.render(t)) self.drew = true;
+-        if (phase == .down and r == 0) return .cells;
++        if (!f.area) return .cells;
+         return switch (r) {
+             1 => .hold,
+             2 => .taken,
+@@ -3333,6 +3659,25 @@ pub const Hotty = struct {
+         };
+     }
+ 
++    /// Whether the terminal scrolls with finger `seq`'s move, which the
++    /// apprt hands Surface.scrollCallback next as the finger's pan.
++    fn pans(self: *Hotty, seq: usize) bool {
++        const f = self.fingerOf(seq) orelse return true;
++        if (f.gone or !f.last.scrolls()) return false;
++        self.pan = if (f.panned) .update else .begin;
++        f.panned = true;
++        return true;
++    }
++
++    /// Finger `seq`'s pan the terminal scrolled with ended: it lifted, a
++    /// gesture took it over, or the apprt stopped scrolling with it.
++    fn endPan(self: *Hotty, h: *Host, f: *Finger) void {
++        if (!f.panned) return;
++        f.panned = false;
++        const fx = self.effects();
++        _ = hotty_host_scroll(h, null, &.{ .kind = .touch, .precise = true, .phase = .end }, &fx);
++    }
++
+     fn setLink(self: *Hotty, url: ?[]const u8) void {
+         if (self.link) |old| {
+             if (url != null and std.mem.eql(u8, old, url.?)) return;
+@@ -3709,6 +4054,70 @@ pub fn surfaceReducedMotion(s: *Surface, reduce: bool) void {
+     }
+ }
+ 
++/// The device's pointers changed (SPEC §8): the media features follow them
++/// in every surface, drawn again, and the program hears nothing.
++pub fn surfacePointers(s: *Surface, p: Pointers) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (std.meta.eql(hs.pointers, p)) return;
++    hs.pointers = p;
++    log.info("pointers: primary {d}, mouse {}, pen {}, touch {}", .{ p.primary, p.mouse, p.pen, p.touch });
++    if (hs.hostReady()) |h| {
++        hotty_host_set_pointers(h, p.primary, p.mouse, p.pen, p.touch);
++        hs.flush(&s.io.terminal);
++    }
++}
++
++/// The seat's pointing devices (HOST.md §4.2), read now and again whenever
++/// one is plugged or unplugged, for as long as the core surface lasts.
++pub fn gtkWatchSeat(s: *Surface) void {
++    const gdk = @import("gdk");
++    const display = gdk.Display.getDefault() orelse return;
++    const seat = display.getDefaultSeat() orelse return;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    hs.gtk_seat = seat;
++    hs.gtk_seat_added = gdk.Seat.signals.device_added.connect(seat, *Surface, gtkSeatChanged, s, .{});
++    hs.gtk_seat_removed = gdk.Seat.signals.device_removed.connect(seat, *Surface, gtkSeatChanged, s, .{});
++    gtkSeatRead(s, seat);
++}
++
++pub fn gtkUnwatchSeat(s: *Surface) void {
++    const gobject = @import("gobject");
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const seat: *@import("gdk").Seat = @ptrCast(@alignCast(hs.gtk_seat orelse return));
++    gobject.signalHandlerDisconnect(seat.as(gobject.Object), hs.gtk_seat_added);
++    gobject.signalHandlerDisconnect(seat.as(gobject.Object), hs.gtk_seat_removed);
++    hs.gtk_seat = null;
++}
++
++fn gtkSeatChanged(seat: *@import("gdk").Seat, _: *@import("gdk").Device, s: *Surface) callconv(.c) void {
++    gtkSeatRead(s, seat);
++}
++
++/// Each pointing device by its source: a mouse, a touchpad and a
++/// trackpoint are fine and hover, a pen too, a touchscreen is coarse.
++fn gtkSeatRead(s: *Surface, seat: *@import("gdk").Seat) void {
++    var mouse = false;
++    var pen = false;
++    var touch = false;
++    // The bindings' list is never null, but an empty GList is.
++    const getDevices = @extern(*const fn (*@import("gdk").Seat, @import("gdk").SeatCapabilities) callconv(.c) ?*@import("glib").List, .{ .name = "gdk_seat_get_devices" });
++    const list = getDevices(seat, .{ .pointer = true, .touch = true, .tablet_stylus = true });
++    defer if (list) |l| l.free();
++    var it = list;
++    while (it) |node| : (it = node.f_next) {
++        const device: *@import("gdk").Device = @ptrCast(@alignCast(node.f_data orelse continue));
++        switch (device.getSource()) {
++            .mouse, .touchpad, .trackpoint => mouse = true,
++            .pen => pen = true,
++            .touchscreen => touch = true,
++            else => {},
++        }
++    }
++    surfacePointers(s, .of(mouse, pen, touch));
++}
++
+ /// GTK owns its settings; the connection lasts exactly as long as the core
+ /// surface, and is disconnected before its terminal and host are freed.
+ pub fn gtkWatchMotion(s: *Surface) void {
+@@ -3978,16 +4387,29 @@ pub const MouseButtons = struct {
+ /// GestureClick counts the first press. A capture-phase controller
+ /// intercepts a chord press before GTK cancels that gesture, and delivers
+ /// physical releases even if GTK has already stopped tracking the click.
++/// The controller comes before GTK's gestures, so it hands each finger to
++/// the host before they ask what it does (`gtkTouch`).
+ pub fn gtkMouseButton(
+     event: *@import("gdk").Event,
+     buttons: *MouseButtons,
+     widget: anytype,
+     render_widget: *@import("gtk").Widget,
++    core: ?*Surface,
+     comptime translate: anytype,
+     comptime down: anytype,
+     comptime up: anytype,
+ ) c_int {
+     const kind = event.getEventType();
++    switch (kind) {
++        .touch_begin, .touch_update, .touch_end, .touch_cancel => {
++            if (core) |s| gtkTouch(s, event, render_widget);
++            return 0;
++        },
++        .button_press, .button_release, .motion_notify => if (core) |s| gtkPointerKind(s, event),
++        .scroll => return if (core) |s| @intFromBool(gtkScroll(s, @ptrCast(event), render_widget)) else 0,
++        .touchpad_pinch => return if (core) |s| @intFromBool(gtkPinch(s, @ptrCast(event), render_widget)) else 0,
++        else => {},
++    }
+     if (kind != .button_press and kind != .button_release) return 0;
+     const button_event: *@import("gdk").ButtonEvent = @ptrCast(event);
+     const button = translate(button_event.getButton());
+@@ -4165,7 +4587,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+             break :took captured;
+         }
+ 
+-        const kind: PointerKind = if (action == .press) .down else .up;
++        const kind: Phase = if (action == .press) .down else .up;
+         const count = if (button == .left)
+             hs.clickCount(kind, pos, s.config.mouse_interval, @floatFromInt(s.size.cell.width))
+         else
+@@ -4174,12 +4596,11 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+         var owned = if (action == .press) captured else was_taken;
+         if (!options.local_button) if (dom) |number| {
+             if (button == .middle and action == .press) hotty_host_set_middle_paste(h, paste != null);
+-            const ffi_kind: u32 = @backingInt(kind) + @as(u32, if (options.context) 3 else 0);
+-            owned = hs.buttonInput(h, target, number, ffi_kind, hostMods(mods), count) or owned;
++            owned = hs.buttonInput(h, target, number, kind, options.context, hostMods(mods), count) or owned;
+             // GTK drops a disabled middle press on the cells. Finish its
+             // Blitz gesture immediately since Ghostty never records it.
+             if (options.filtered and action == .press and !owned)
+-                _ = hs.buttonInput(h, null, number, @backingInt(PointerKind.up), hostMods(mods), count);
++                _ = hs.buttonInput(h, null, number, .up, false, hostMods(mods), count);
+         };
+ 
+         if (action == .press and !owned and !hs.program_hold and !captured and hs.hover_len > 0) {
+@@ -4187,8 +4608,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+             // Blitz cannot represent. Clear the preceding document hover.
+             var name_buf: [73]u8 = undefined;
+             const name = std.mem.printSentinel(&name_buf, "{s}", .{hs.hover[0..hs.hover_len]}, 0) catch "";
+-            const fx = hs.effects();
+-            _ = hotty_host_pointer(h, name.ptr, @backingInt(PointerKind.leave), 0, 0, hostMods(mods), 0, &fx);
++            _ = hs.send(h, name.ptr, .{ .kind = hs.pointer_kind, .phase = .leave, .mods = hostMods(mods) });
+             hs.hover_len = 0;
+         }
+         if (action == .press and owned) {
+@@ -4376,7 +4796,7 @@ pub fn menuPress(s: *Surface, button: input.MouseButton, action: input.MouseButt
+     if (!locked) lockState(s, @src());
+     defer if (!locked) s.renderer_state.mutex.unlock(global.io());
+     const hs = &s.io.terminal_stream.handler.hotty;
+-    if (hs.hostReady()) |h| _ = hs.buttonInput(h, null, 2, @backingInt(PointerKind.up), hostMods(s.mouse.mods), 0);
++    if (hs.hostReady()) |h| _ = hs.buttonInput(h, null, 2, .up, false, hostMods(s.mouse.mods), 0);
+     hs.program_hold = menuTakesRelease(&s.mouse.click_state, hs.program_hold);
+ }
+ 
+@@ -4412,11 +4832,11 @@ test "menuTakesRelease" {
+     try t.expect(!menuTakesRelease(&states, false));
+ }
+ 
+-/// The GTK apprt took a touch that began over a surface for a long press,
+-/// with the finger at `pos` (SPEC §9.1). The apprt has no modifiers for it:
+-/// those are the keyboard's last. True if the surface took it.
+-pub fn surfaceLongPress(s: *Surface, pos: apprt.CursorPos) bool {
+-    return surfaceTouch(s, .long_press, pos, s.mouse.mods) == .taken;
++/// The GTK apprt took finger `seq`, which touched a surface, for a long
++/// press, with the finger at `pos` (SPEC §9.1). The apprt has no modifiers
++/// for it: those are the keyboard's last. True if the surface took it.
++pub fn surfaceLongPress(s: *Surface, seq: ?*anyopaque, pos: apprt.CursorPos) bool {
++    return surfaceTouch(s, @intFromPtr(seq), .hold, pos, s.mouse.mods) == .taken;
+ }
+ 
+ /// The apprt's count of the press it is about to hand over in a run of
+@@ -4458,25 +4878,22 @@ fn windowLeft(s: *Surface, mods: input.Mods) void {
+ /// a surface whose document scrolls (SPEC §5.3) is the surface's while it
+ /// can move that way, and otherwise does what it does over the cells. True
+ /// if a surface took it. Ghostty's offsets are positive towards the top and
+-/// left, in wheel notches or (precision) pixels; a notch scrolls a surface
+-/// as many pixels as it scrolls the cells.
++/// left, in wheel notches or (precision) device pixels: a notch is a line,
++/// as many as it scrolls the cells, and pixels go to the host as CSS ones.
+ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.ScrollMods) bool {
+     const pos = s.rt_surface.getCursorPos() catch return false;
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+     const tp = coord.convert(.terminal, s.size).terminal;
+-    const cell_w: f64 = @floatFromInt(s.size.cell.width);
+-    const cell_h: f64 = @floatFromInt(s.size.cell.height);
+-    const m = s.config.mouse_scroll_multiplier;
+-    const dx: f64, const dy: f64 = if (scroll_mods.precision)
+-        .{ -xoff, -yoff * m.precision }
+-    else
+-        .{ -xoff * cell_w, -yoff * cell_h * m.discrete };
+     var drew = false;
+     const took = took: {
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
+-        const took = hs.wheel(&s.io.terminal, tp.x, tp.y, dx, dy, hostMods(s.mouse.mods));
++        // GTK's scrolls reached the host whole, before its controllers
++        // (`gtkScroll`): only a finger's pan comes this way.
++        if (comptime apprt.runtime == apprt.gtk) if (hs.pan == null) break :took false;
++        const sc = scrollOf(hs, s.config.mouse_scroll_multiplier, xoff, yoff, scroll_mods, hostMods(s.mouse.mods));
++        const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
+         drew = hs.drew;
+         hs.drew = false;
+         break :took took;
+@@ -4485,14 +4902,138 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+     return took;
+ }
+ 
+-/// A touch on the apprt's surface, at its pixel `pos`: the apprt passes
+-/// every phase of every touch here, and does with it what the result says
+-/// (`Touch`). Over a surface, hotty-blitz decides whether the touch drags
+-/// (SPEC §9.1), so its taps never reach Surface.mouseButtonCallback, and its
+-/// moves reach Surface.scrollCallback only once it pans. So it does in an
+-/// area of the program's on the cells (§9.6), where a drag or a tap is the
+-/// mouse's primary button, reported here (`touchMouse`).
+-pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods: input.Mods) Touch {
++/// What Surface.scrollCallback's offsets are to the host: a finger's pan
++/// the apprt said comes (`pan`), else a touchpad's precise scroll, with the
++/// phase the platform gave it (`next_phase`) and the fingers' velocity at
++/// its end, or a wheel's notches.
++fn scrollOf(hs: *Hotty, m: anytype, xoff: f64, yoff: f64, scroll_mods: input.ScrollMods, mods: u32) Scroll {
++    const pan = hs.pan;
++    hs.pan = null;
++    const said = hs.next_phase;
++    hs.next_phase = null;
++    if (!scroll_mods.precision) return .{
++        .kind = .mouse,
++        .dx = -xoff,
++        .dy = -yoff * m.discrete,
++        .unit = .lines,
++        .mods = mods,
++    };
++    const k: f64 = hs.css_scale;
++    const dx = -xoff;
++    const dy = -yoff * m.precision;
++    if (pan) |p| return .{ .kind = .touch, .dx = dx / k, .dy = dy / k, .precise = true, .phase = p, .mods = mods };
++    if (said) |p| {
++        if (p == .begin) hs.swipe = null;
++        const ms: u32 = @truncate(@as(u96, @bitCast(@divFloor(std.Io.Timestamp.now(global.io(), .awake).nanoseconds, std.time.ns_per_ms))));
++        var sc = hs.swipeScroll(ms, dx, dy, p == .end, mods);
++        if (p != .end) sc.phase = p;
++        return sc;
++    }
++    return .{
++        .kind = .touchpad,
++        .dx = dx / k,
++        .dy = dy / k,
++        .precise = true,
++        .phase = switch (scroll_mods.momentum) {
++            .began, .changed, .stationary => .momentum,
++            else => .none,
++        },
++        .mods = mods,
++    };
++}
++
++/// A trackpad's magnify (`rotate` false: by `amount`, AppKit's
++/// magnification) or rotate (by `amount` degrees, counter-clockwise)
++/// gesture at `pos`, with its NSEventPhase bits (SPEC §9.8). AppKit sends
++/// the two as gestures of their own, which may overlap: hotty-blitz hears
++/// one pinch from the first's begin to the last's end, its scale 1 plus
++/// the magnification summed, its angle the rotation summed, clockwise.
++/// True if a surface takes it.
++pub fn appKitGesture(s: *Surface, rotate: bool, phase: u32, amount: f64, pos: apprt.CursorPos, mods: input.Mods) bool {
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    var drew = false;
++    const took = took: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const was = hs.mac_magnify or hs.mac_rotate;
++        const active = if (rotate) &hs.mac_rotate else &hs.mac_magnify;
++        if (phase & 1 != 0) active.* = true;
++        if (!was) hs.mac_scale = 0;
++        if (!rotate) hs.mac_scale += amount;
++        if (phase & (8 | 16) != 0) active.* = false;
++        const now = hs.mac_magnify or hs.mac_rotate;
++        // A gesture's event outside its begin and end: nothing to tell.
++        if (!was and !now) break :took false;
++        const p: Pinch = .{
++            .phase = if (!was) 0 else if (now) 1 else if (phase & 16 != 0) 3 else 2,
++            .scale = 1 + hs.mac_scale,
++            .mods = hostMods(mods),
++        };
++        const took = hs.pinch(&s.io.terminal, tp.x, tp.y, p, if (rotate) -amount else 0);
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    deliver(s, took or drew);
++    return took;
++}
++
++/// A tablet's pen came near the tablet (`near`) or left it (AppKit's
++/// tabletProximity): the presses and moves until it leaves are a pen's,
++/// then a mouse's again. The first pen seen joins the device's pointers
++/// (SPEC §8); AppKit tells no tablet before its pen comes near.
++pub fn appKitPen(s: *Surface, near: bool) void {
++    const p = p: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        hs.pointer_kind = if (near) .pen else .mouse;
++        break :p Pointers.of(hs.pointers.mouse, hs.pointers.pen or near, hs.pointers.touch);
++    };
++    surfacePointers(s, p);
++}
++
++/// AppKit's phases of the scroll it hands Surface.scrollCallback next, as
++/// NSEventPhase bits (began 1, stationary 2, changed 4, ended 8, cancelled
++/// 16, may begin 32): a trackpad's fingers' `phase`, then the momentum's
++/// `momentumPhase` after a fling. None for a wheel.
++pub fn appKitScrollPhase(s: *Surface, phase: u32, momentum: u32) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    s.io.terminal_stream.handler.hotty.next_phase = appKitPhase(phase, momentum);
++}
++
++fn appKitPhase(phase: u32, momentum: u32) ?ScrollPhase {
++    if (phase & 1 != 0) return .begin;
++    if (phase & (2 | 4) != 0) return .update;
++    if (phase & (8 | 16) != 0) return .end;
++    if (momentum & (1 | 2 | 4 | 8 | 16) != 0) return .momentum;
++    return null;
++}
++
++test appKitPhase {
++    const t = std.testing;
++    try t.expectEqual(ScrollPhase.begin, appKitPhase(1, 0).?);
++    try t.expectEqual(ScrollPhase.update, appKitPhase(4, 0).?);
++    try t.expectEqual(ScrollPhase.end, appKitPhase(8, 0).?);
++    try t.expectEqual(ScrollPhase.momentum, appKitPhase(0, 4).?);
++    // A wheel's notch, and fingers resting before they move.
++    try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(0, 0));
++    try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(32, 0));
++}
++
++/// A finger on the apprt's surface, by the platform's handle for it
++/// (`seq`), at its pixel `pos`: the apprt passes every phase of every
++/// finger here, and does with it what the result says (`Touch`). Over a
++/// surface, hotty-blitz decides whether the finger drags or makes a
++/// gesture (SPEC §9.1, §9.8), so its taps never reach
++/// Surface.mouseButtonCallback, and its moves reach Surface.scrollCallback
++/// only once it pans (`touchPans`). So it does in an area of the program's
++/// on the cells (§9.6), where a drag or a tap is the mouse's primary
++/// button, reported here (`touchMouse`).
++pub fn surfaceTouch(s: *Surface, seq: usize, phase: TouchPhase, pos: apprt.CursorPos, mods: input.Mods) Touch {
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+     const tp = coord.convert(.terminal, s.size).terminal;
+     var drew = false;
+@@ -4501,14 +5042,14 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
+         // A touch that only focuses the split, as a click then does
+-        // (hotty-focus-click = focus), is the terminal's.
++        // (hotty-focus-click = focus), is the terminal's: a finger the host
++        // never hears of.
+         if (phase == .down and !s.focused and s.config.hotty_focus_click == .focus) {
+-            hs.touch_len = 0;
+-            hs.touch_cells = false;
++            _ = hs.addFinger(seq);
+             break :r .cells;
+         }
+         const reports = s.config.mouse_reporting and s.io.terminal.flags.mouse_event != .none;
+-        const r = hs.touch(&s.io.terminal, phase, tp.x, tp.y, hostMods(mods), reports);
++        const r = hs.finger(&s.io.terminal, seq, phase, tp.x, tp.y, hostMods(mods), reports);
+         touchMouse(s, hs);
+         drew = hs.drew;
+         hs.drew = false;
+@@ -4518,6 +5059,182 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+     return r;
+ }
+ 
++/// Whether finger `seq` (GDK's event sequence) began over a surface or in
++/// an area of the program's, which has its taps: the apprt's gestures ask,
++/// after the finger's touch reached `surfaceTouch`.
++pub fn touchOwned(s: *Surface, seq: ?*anyopaque) bool {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const f = s.io.terminal_stream.handler.hotty.fingerOf(@intFromPtr(seq)) orelse return false;
++    return f.owned;
++}
++
++/// Whether the terminal scrolls with finger `seq`'s move, which the apprt
++/// then hands Surface.scrollCallback as the finger's pan: the host left
++/// the finger to the terminal. Its moves wait while it may still drag or
++/// make a gesture, and stop once one takes it (SPEC §9.1).
++pub fn touchPans(s: *Surface, seq: ?*anyopaque) bool {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    return s.io.terminal_stream.handler.hotty.pans(@intFromPtr(seq));
++}
++
++/// The apprt stopped scrolling with finger `seq`: its pan ends, though the
++/// finger may still be down.
++pub fn touchPanEnd(s: *Surface, seq: ?*anyopaque) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const f = hs.fingerOf(@intFromPtr(seq)) orelse return;
++    const h = hs.hostReady() orelse return;
++    hs.endPan(h, f);
++}
++
++/// A GDK touch event, any finger's, before GTK's gestures see it: each
++/// finger reaches the host by its sequence (`surfaceTouch`). The gestures
++/// go on to scroll with what the host leaves to the terminal
++/// (`touchPans`), and take a long press (`surfaceLongPress`).
++fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("gtk").Widget) void {
++    const phase: TouchPhase = switch (event.getEventType()) {
++        .touch_begin => .down,
++        .touch_update => .move,
++        .touch_end => .up,
++        .touch_cancel => .cancel,
++        else => return,
++    };
++    const pos = gtkEventPos(event, render_widget) orelse return;
++    const mods = @import("../apprt/gtk/key.zig").translateMods(event.getModifierState());
++    _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
++}
++
++/// A touchpad's pinch from GDK (SPEC §9.8), at the pointer, with how far
++/// the fingers' centre moved and turned since the last event. True if a
++/// surface takes it as a gesture.
++fn gtkPinch(s: *Surface, event: *@import("gdk").TouchpadEvent, render_widget: *@import("gtk").Widget) bool {
++    const ev: *@import("gdk").Event = @ptrCast(event);
++    const phase: u32 = switch (event.getGesturePhase()) {
++        .begin => 0,
++        .update => 1,
++        .end => 2,
++        .cancel => 3,
++        else => return false,
++    };
++    // A pinch's event has no position of its own: the pointer's.
++    const pos = s.rt_surface.getCursorPos() catch return false;
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    const k = @import("../apprt/gtk/scale.zig").widgetSurfaceScale(render_widget);
++    var dx: f64 = 0;
++    var dy: f64 = 0;
++    event.getDeltas(&dx, &dy);
++    const p: Pinch = .{
++        .phase = phase,
++        .scale = event.getPinchScale(),
++        .dx = @floatCast(dx * k),
++        .dy = @floatCast(dy * k),
++        .mods = hostMods(@import("../apprt/gtk/key.zig").translateMods(ev.getModifierState())),
++    };
++    var drew = false;
++    const took = took: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const took = hs.pinch(&s.io.terminal, tp.x, tp.y, p, event.getPinchAngleDelta() * 180 / std.math.pi);
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    deliver(s, took or drew);
++    return took;
++}
++
++/// Where a GDK event happened, in the terminal's device pixels: GDK's
++/// position is the window's GdkSurface's, the terminal's pixels the render
++/// widget's.
++fn gtkEventPos(event: *@import("gdk").Event, render_widget: *@import("gtk").Widget) ?apprt.CursorPos {
++    const scale = @import("../apprt/gtk/scale.zig");
++    var x: f64 = 0;
++    var y: f64 = 0;
++    if (event.getPosition(&x, &y) == 0) return null;
++    const origin = scale.widgetSurfaceOrigin(render_widget);
++    const k = scale.widgetSurfaceScale(render_widget);
++    return .{ .x = @floatCast((x - origin.x) * k), .y = @floatCast((y - origin.y) * k) };
++}
++
++/// A GDK scroll event, read whole before GTK's scroll controllers split
++/// it into an axis each and scale a touchpad's to a tenth: a touchpad's
++/// deltas are pixels, both axes at once (libinput holds one at 0 for a
++/// swipe's first events), with its phase from its first event to its stop
++/// (`is_stop`, its fingers lifting) and their velocity then; a wheel's are
++/// notches, lines to the host. True if a surface took it: the controllers
++/// never see it. Otherwise they hand it to Surface.scrollCallback, which
++/// does not offer it again (`surfaceScroll`).
++fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@import("gtk").Widget) bool {
++    const ev: *@import("gdk").Event = @ptrCast(event);
++    var dx: f64 = 0;
++    var dy: f64 = 0;
++    switch (event.getDirection()) {
++        .smooth => event.getDeltas(&dx, &dy),
++        .up => dy = -1,
++        .down => dy = 1,
++        .left => dx = -1,
++        .right => dx = 1,
++        else => {},
++    }
++    const precise = event.getUnit() == .surface;
++    const stop = event.isStop() != 0;
++    if (dx == 0 and dy == 0 and !stop) return false;
++    // A scroll event has no position of its own: the pointer's.
++    const pos = s.rt_surface.getCursorPos() catch return false;
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    const k = @import("../apprt/gtk/scale.zig").widgetSurfaceScale(render_widget);
++    const m = s.config.mouse_scroll_multiplier;
++    const mods = hostMods(@import("../apprt/gtk/key.zig").translateMods(ev.getModifierState()));
++    var drew = false;
++    const took = took: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
++            .kind = .mouse,
++            .dx = dx,
++            .dy = dy * m.discrete,
++            .unit = .lines,
++            .mods = mods,
++        };
++        const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    deliver(s, took or drew);
++    // The stop goes on to the controllers, which end their own gesture.
++    return took and !stop;
++}
++
++/// What a GDK press or move comes from (SPEC §9: pointer), set before the
++/// controllers that hand it on see it: a pen by its tool or its device, a
++/// touchpad where the platform tells it from a mouse (X11 does, Wayland
++/// does not), a mouse otherwise.
++fn gtkPointerKind(s: *Surface, event: *@import("gdk").Event) void {
++    const device = event.getDevice();
++    const kind: Device = if (event.getDeviceTool()) |tool| switch (tool.getToolType()) {
++        .pen, .eraser, .brush, .pencil, .airbrush => .pen,
++        else => .mouse,
++    } else if (device) |d| switch (d.getSource()) {
++        .pen => .pen,
++        .touchpad => .touchpad,
++        else => .mouse,
++    } else .mouse;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    // Only the app's thread sets it: no lock to read it here.
++    if (hs.pointer_kind == kind) return;
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    hs.pointer_kind = kind;
++}
++
+ /// The reports of the mouse that a finger in the program's area made
+ /// (SPEC §9.6), as Ghostty reports the mouse's (Surface.mouseReport): in
+ /// the program's mode and encoding, the primary button held from the press

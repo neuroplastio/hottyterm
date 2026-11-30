@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 25/34] hottyterm: motion follows reduced motion and the
+ refresh rate, and plays only in view
+
+This is, in order:
+
+hottyterm: surfaces follow the system's reduced-motion setting
+
+Watch GtkSettings gtk-enable-animations and NSWorkspace accessibility display changes. Keep the preference before the lazy hotty-blitz host exists, pass it through hotty_host_set_reduced_motion, and repaint idle surfaces on a change. Disconnect the platform observers before their surface is freed.
+
+Adds 17 lines to upstream files: two GTK lifecycle hooks, the namespaced embedded bridge and header, and AppKit preference hooks. Host logic stays in src/termio/hotty.zig.
+
+hottyterm: motion paces to the display's refresh rate
+
+Pass hotty-blitz the refresh rate of the display the window is on, through
+hotty_host_set_refresh_rate, so that CSS animations and fading scrollbars
+ask for frames at it rather than at 60 Hz. GTK watches the widget's
+GdkSurface (realize, unrealize), the monitors it enters and leaves, and the
+monitor's refresh-rate. AppKit sends the screen's rate (1 over its
+minimumRefreshInterval, or its maximumFramesPerSecond) as the window
+changes screens, as its backing properties change, and as the screen
+parameters change. The rate is kept before the lazy host exists, and 0 for
+a rate not known is hotty-blitz's 60 Hz. The log says when the host is
+handed a rate.
+
+Adds 23 lines to upstream files: two GTK lifecycle hooks, the namespaced
+embedded C bridge and its header declaration, and AppKit hooks. Host logic
+stays in src/termio/hotty.zig.
+
+hottyterm: what plays out of view asks for no frames
+
+A hotty surface whose placement was scrolled out of the view, or whose
+window was hidden (minimised, covered), kept asking for a frame of every
+CSS animation on it, and each frame was painted, uploaded and drawn at the
+display's rate for pixels nobody saw. The terminal now tells hotty-blitz
+which surfaces can be seen (hotty_host_set_seen): placed on the screen
+that shows, on rows of the view, in a window that is visible. It looks
+again whenever it schedules a frame, when the renderer finds that the view
+moved (a scroll, output pushing lines up), and when the window is hidden
+or shown. Seen again, a surface asks for a frame at once, at the time it
+then is.
+
+Adds 8 lines in upstream files: a hook in the renderer's frame, the
+renderer state's pointer to the surfaces, and one in the occlusion
+callback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/ghostty.h                             |   2 +
+ .../Surface View/SurfaceView_AppKit.swift     |  26 ++
+ src/Surface.zig                               |   2 +
+ src/apprt/embedded.zig                        |   8 +
+ src/apprt/gtk/class/surface.zig               |   4 +
+ src/renderer/State.zig                        |   4 +
+ src/renderer/generic.zig                      |   2 +
+ src/termio/hotty.zig                          | 265 +++++++++++++++++-
+ 8 files changed, 312 insertions(+), 1 deletion(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 2a1796494..49fe08b33 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1219,6 +1219,8 @@ GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t)
+ GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
+ GHOSTTY_API uint64_t ghostty_surface_foreground_pid(ghostty_surface_t);
+ GHOSTTY_API ghostty_string_s ghostty_surface_tty_name(ghostty_surface_t);
++GHOSTTY_API void hottyterm_surface_set_reduced_motion(ghostty_surface_t, bool);
++GHOSTTY_API void hottyterm_surface_set_refresh_rate(ghostty_surface_t, uint32_t);
+ GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,
+                                                      ghostty_color_scheme_e);
+ GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,
+diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
+index fa514bda5..9d700ff61 100644
+--- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
++++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
+@@ -393,6 +393,13 @@ extension Ghostty {
+                 return
+             }
+             self.surfaceModel = Ghostty.Surface(cSurface: surface)
++            NSWorkspace.shared.notificationCenter.addObserver(
++                self, selector: #selector(hottyReducedMotionChanged),
++                name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
++            hottyReducedMotionChanged()
++            center.addObserver(
++                self, selector: #selector(hottyRefreshRateChanged),
++                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+ 
+             // Setup our tracking area so we get mouse moved events
+             updateTrackingAreas()
+@@ -405,6 +412,22 @@ extension Ghostty {
+             fatalError("init(coder:) is not supported for this view")
+         }
+ 
++        @objc private func hottyRefreshRateChanged() {
++            // With no screen, the last rate stays, as on GTK.
++            guard let surface, let screen = window?.screen else { return }
++            // The exact rate (59.94 Hz, not 60) where the screen gives it.
++            let interval = screen.minimumRefreshInterval
++            let mhz = interval > 0 ? 1000 / interval : Double(screen.maximumFramesPerSecond) * 1000
++            // No display runs past 1000 Hz; hotty-blitz clamps it further.
++            let rate = mhz.isFinite ? UInt32(min(max(mhz, 0), 1_000_000).rounded()) : 0
++            hottyterm_surface_set_refresh_rate(surface, rate)
++        }
++
++        @objc private func hottyReducedMotionChanged() {
++            guard let surface else { return }
++            hottyterm_surface_set_reduced_motion(surface, NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
++        }
++
+         deinit {
+             // Resolve clipboard callback state while surfaceModel is still
+             // alive. The request's weak SurfaceView reference is already nil
+@@ -414,6 +437,7 @@ extension Ghostty {
+             // Remove all of our notificationcenter subscriptions
+             let center = NotificationCenter.default
+             center.removeObserver(self)
++            NSWorkspace.shared.notificationCenter.removeObserver(self)
+ 
+             // Remove our event monitor
+             if let eventMonitor {
+@@ -839,6 +863,7 @@ extension Ghostty {
+             // ID. If vsync is enabled, this will be used with the CVDisplayLink to ensure
+             // the proper refresh rate is going.
+             ghostty_surface_set_display_id(surface, screen.displayID ?? 0)
++            hottyRefreshRateChanged()
+ 
+             // We also just trigger a backing property change. Just in case the screen has
+             // a different scaling factor, this ensures that we update our content scale.
+@@ -890,6 +915,7 @@ extension Ghostty {
+ 
+         override func viewDidChangeBackingProperties() {
+             super.viewDidChangeBackingProperties()
++            hottyRefreshRateChanged()
+ 
+             // The Core Animation compositing engine uses the layer's contentsScale property
+             // to determine whether to scale its contents during compositing. When the window
+diff --git a/src/Surface.zig b/src/Surface.zig
+index a69577083..891cce6f5 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -3526,6 +3526,8 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
+     self.io.terminal.flags.visible = visible;
+     const report_visibility = self.io.terminal.modes.get(.report_visibility);
+     self.renderer_state.mutex.unlock(global.io());
++    // hottyterm: what plays on hotty surfaces stops while the window is hidden.
++    self.io.terminal_stream.handler.hotty.visibilityChanged();
+     if (report_visibility) {
+         self.queueIo(.{ .visibility_report = .{
+             .visible = visible,
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 1fe60d5e1..5197f7fe6 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2033,6 +2033,14 @@ pub const CAPI = struct {
+         surface.colorSchemeCallback(scheme);
+     }
+ 
++    export fn hottyterm_surface_set_reduced_motion(surface: *Surface, reduce: bool) void {
++        @import("../termio/hotty.zig").surfaceReducedMotion(&surface.core_surface, reduce);
++    }
++
++    export fn hottyterm_surface_set_refresh_rate(surface: *Surface, millihertz: u32) void {
++        @import("../termio/hotty.zig").surfaceRefreshRate(&surface.core_surface, millihertz);
++    }
++
+     /// Update the content scale of the surface.
+     export fn ghostty_surface_set_content_scale(surface: *Surface, x: f64, y: f64) void {
+         surface.updateContentScale(x, y);
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index f58abd6e8..6c862079b 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -2000,6 +2000,8 @@ pub const Surface = extern struct {
+         const alloc = Application.default().allocator();
+         const priv = self.private();
+         if (priv.core_surface) |v| {
++            hotty.gtkUnwatchMotion(v);
++            hotty.gtkUnwatchRate(v);
+             // Remove ourselves from the list of known surfaces in the app.
+             // We do this before deinit in case a callback triggers
+             // searching for this surface.
+@@ -3752,6 +3754,8 @@ pub const Surface = extern struct {
+ 
+         // Store it!
+         priv.core_surface = surface;
++        hotty.gtkWatchMotion(surface);
++        hotty.gtkWatchRate(surface, self.as(gtk.Widget));
+         priv.desktop_notifications = .init(surface.id);
+ 
+         // Give the render surface a pointer to the core surface so it
+diff --git a/src/renderer/State.zig b/src/renderer/State.zig
+index 88990ef9d..1c72b4ed1 100644
+--- a/src/renderer/State.zig
++++ b/src/renderer/State.zig
+@@ -39,6 +39,10 @@ mouse: Mouse = .{},
+ /// update, until the update's surfaces are in (SPEC §6.3).
+ hotty_hold: bool = false,
+ 
++/// hottyterm: the terminal's hotty surfaces (termio/hotty.zig), told at each
++/// frame where the view is, so that what plays out of view stops.
++hotty: ?*@import("../termio/hotty.zig").Hotty = null,
++
+ /// The number of threads currently waiting to acquire `mutex` via
+ /// `lockDemand`. This is not protected by the mutex; it is read by
+ /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 6738f4661..a0fd93d4b 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -1423,6 +1423,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 state.lockDemand(global.io());
+                 defer state.unlockDemand(global.io());
+                 hotty.trace.waited(t_lock, "updateFrame");
++                // hottyterm: what hotty surfaces the view shows.
++                if (state.hotty) |hs| hs.viewMoved(state.terminal);
+ 
+                 // If we're in a synchronized output state, we pause all rendering.
+                 // hottyterm: and while its end waits for hotty surfaces.
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index c8f957e99..f4fb1d87c 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -712,6 +712,9 @@ extern fn hotty_host_selected_text(h: *Host) ?[*:0]const u8;
+ extern fn hotty_host_clear_selection(h: *Host) void;
+ extern fn hotty_host_paste(h: *Host, text: [*]const u8, len: usize, fx: *const Effects) bool;
+ extern fn hotty_host_copy_key(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize, text: *?[*:0]const u8) c_int;
++extern fn hotty_host_set_reduced_motion(h: *Host, reduce: bool) void;
++extern fn hotty_host_set_refresh_rate(h: *Host, millihertz: u32) void;
++extern fn hotty_host_set_seen(h: *Host, surface: [*:0]const u8, seen: bool) void;
+ extern fn hotty_host_set_network(h: *Host, policy: ?[*:0]const u8) void;
+ extern fn hotty_host_set_keys(h: *Host, mod_super: bool, edit: ?[*:0]const u8, commands: bool, menus: bool, fx: ?*const Effects) void;
+ extern fn hotty_host_edit_command(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) ?[*:0]const u8;
+@@ -878,6 +881,9 @@ const Placed = struct {
+     backdrop: bool = false,
+     /// The screen whose image storage holds it.
+     screen: terminal.ScreenSet.Key,
++    /// As the host last heard (`see`): in the terminal's view, in a window
++    /// that shows.
++    seen: bool = true,
+ };
+ 
+ pub const Hotty = struct {
+@@ -886,6 +892,8 @@ pub const Hotty = struct {
+     host: ?*Host = null,
+     /// Surface name (owned) → its image.
+     placed: std.StringHashMapUnmanaged(Placed) = .empty,
++    /// The view's top left at the renderer's last frame (`viewMoved`).
++    last_view: View = .{},
+     next_id: u32 = id_base,
+     cell_w: u32 = 0,
+     cell_h: u32 = 0,
+@@ -894,6 +902,12 @@ pub const Hotty = struct {
+     /// OSC 4, 10 and 11 leave them (`recolored`).
+     theme: [18]u32 = @splat(0),
+     theme_set: bool = false,
++    reduced_motion: bool = false,
++    gtk_motion_notify: c_ulong = 0,
++    /// The refresh rate of the display the window is on, in millihertz (0
++    /// not known): the host paces motion to it (`surfaceRefreshRate`).
++    refresh_mhz: u32 = 0,
++    gtk_rate: GtkRate = .{},
+     /// The size Ghostty loads the terminal's font at: points, and the DPI
+     /// that holds the display's content scale (Surface.font_size). The
+     /// Surface sets it (`surfaceFont`); a resize follows every change.
+@@ -1326,6 +1340,9 @@ pub const Hotty = struct {
+             // Backdrops are drawn under the cells (hotty 0.6, V6-06): a
+             // kitty z below the backgrounds' line (`stackZ`).
+             hotty_host_set_backdrops(h, true);
++            hotty_host_set_reduced_motion(h, self.reduced_motion);
++            hotty_host_set_refresh_rate(h, self.refresh_mhz);
++            log.info("host refresh rate {d} mHz", .{self.refresh_mhz});
+             hotty_host_set_network(h, self.settings.net.ptr);
+             if (self.wakeup != null) hotty_host_set_waker(h, wake, self);
+             self.setKeys(h);
+@@ -1756,6 +1773,8 @@ pub const Hotty = struct {
+     pub fn threadEnter(self: *Hotty, loop: *xev.Loop) void {
+         self.loop = loop;
+         self.loop_thread = std.Thread.getCurrentId();
++        // The renderer says when the view moves (`viewMoved`).
++        self.streamHandler().renderer_state.hotty = self;
+         if (self.timer == null) self.timer = xev.Timer.init() catch |err| t: {
+             log.warn("hotty: no timer, animated images stay still: {}", .{err});
+             break :t null;
+@@ -1776,6 +1795,66 @@ pub const Hotty = struct {
+         if (self.wakeup) |*w| w.notify() catch {};
+     }
+ 
++    /// Tells the host which surfaces can be seen (`hotty_host_set_seen`):
++    /// placed on the screen that shows, on rows of the view, in a window
++    /// that is not hidden. What plays on the others asks for no frames, so
++    /// an animation scrolled away or minimised costs nothing. The caller
++    /// holds the lock and has the host.
++    fn see(self: *Hotty, t: *terminal.Terminal, h: *Host) void {
++        var it = self.placed.iterator();
++        while (it.next()) |e| {
++            const p = e.value_ptr;
++            if (p.hidden) continue;
++            const seen = inView(t, p.*);
++            if (seen == p.seen) continue;
++            p.seen = seen;
++            var buf: [73]u8 = undefined;
++            const z = std.mem.printSentinel(&buf, "{s}", .{e.key_ptr.*}, 0) catch continue;
++            hotty_host_set_seen(h, z.ptr, seen);
++        }
++    }
++
++    /// Whether placed surface `p` shows: its rows meet the view's.
++    fn inView(t: *terminal.Terminal, p: Placed) bool {
++        if (!t.flags.visible) return false;
++        if (p.screen != t.screens.active_key) return false;
++        const screen = t.screens.get(p.screen) orelse return true;
++        const placement = screen.kitty_images.placements.get(.{
++            .image_id = p.image_id,
++            .placement_id = .{ .tag = .external, .id = 1 },
++        }) orelse return true;
++        const pin = switch (placement.location) {
++            .pin => |pin| pin.*,
++            else => return true,
++        };
++        const pages = &screen.pages;
++        const here = pages.pointFromPin(.screen, pin) orelse return true;
++        const top = pages.pointFromPin(.screen, pages.getTopLeft(.viewport)) orelse return true;
++        const y: usize = here.screen.y;
++        const y0: usize = top.screen.y;
++        return y < y0 + pages.rows and y + p.win.h > y0;
++    }
++
++    /// On the renderer's thread, with the lock held, for each frame: when
++    /// the view has moved since the last (a scroll, output that pushed
++    /// lines up), the loop looks again at what is seen (`see`).
++    pub fn viewMoved(self: *Hotty, t: *terminal.Terminal) void {
++        const tl = t.screens.active.pages.getTopLeft(.viewport);
++        const view: View = .{ .node = @intFromPtr(tl.node), .y = tl.y, .screen = t.screens.active_key };
++        if (std.meta.eql(view, self.last_view)) return;
++        self.last_view = view;
++        if (self.placed.count() == 0) return;
++        if (self.wakeup) |*w| w.notify() catch {};
++    }
++
++    /// The window was hidden or shown (the terminal's `visible` flag, set
++    /// with the lock held): the loop looks again at what is seen.
++    pub fn visibilityChanged(self: *Hotty) void {
++        if (self.wakeup) |*w| w.notify() catch {};
++    }
++
++    const View = struct { node: usize = 0, y: usize = 0, screen: terminal.ScreenSet.Key = .primary };
++
+     /// What a surface fetched arrived: draw it, and tell the program what
+     /// drawing it changed (`fit`), as the timer does.
+     fn onWake(
+@@ -1802,6 +1881,7 @@ pub const Hotty = struct {
+         const h = self.hostReady() orelse return;
+         const loop = self.loop orelse return;
+         const timer = self.timer orelse return;
++        self.see(t, h);
+         var ms = hotty_host_next_frame(h);
+         if (ms < 0) return; // nothing plays: a timer set before finds nothing and stops
+         if (self.loop_thread != std.Thread.getCurrentId()) {
+@@ -2637,8 +2717,11 @@ pub const Hotty = struct {
+     }
+ 
+     fn place(self: *Hotty, t: *terminal.Terminal, name: []const u8, p: Place, w: u32, h: u32, data: []const u8) !void {
+-        // One image per placement: a surface placed again moves.
++        // One image per placement: a surface placed again moves. What the
++        // host heard of it stays, for `see` to change.
++        var seen = true;
+         if (self.placed.fetchRemove(name)) |kv| {
++            seen = kv.value.seen;
+             self.deleteImage(t, kv.value);
+             self.alloc.free(kv.key);
+         }
+@@ -2671,6 +2754,7 @@ pub const Hotty = struct {
+             .created = p.created,
+             .backdrop = p.backdrop,
+             .screen = t.screens.active_key,
++            .seen = seen,
+         };
+         try self.placed.put(self.alloc, owned, entry);
+         keepImage(t, entry);
+@@ -3496,6 +3580,185 @@ fn openLink(s: *Surface, url: []const u8) void {
+     internal_os.open(action.kind, action.url) catch |err| log.warn("hotty: could not open a hyperlink: {}", .{err});
+ }
+ 
++/// The platform's watched preference (SPEC §8, HOST §4). Keep it before
++/// the lazy host exists too; changing it repaints even an idle surface.
++pub fn surfaceReducedMotion(s: *Surface, reduce: bool) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.reduced_motion == reduce) return;
++    hs.reduced_motion = reduce;
++    if (hs.hostReady()) |h| {
++        hotty_host_set_reduced_motion(h, reduce);
++        hs.flush(&s.io.terminal);
++    }
++}
++
++/// GTK owns its settings; the connection lasts exactly as long as the core
++/// surface, and is disconnected before its terminal and host are freed.
++pub fn gtkWatchMotion(s: *Surface) void {
++    const gtk = @import("gtk");
++    const gobject = @import("gobject");
++    const settings = gtk.Settings.getDefault() orelse return;
++    s.io.terminal_stream.handler.hotty.gtk_motion_notify = gobject.Object.signals.notify.connect(
++        settings,
++        *Surface,
++        gtkMotionChanged,
++        s,
++        .{ .detail = "gtk-enable-animations" },
++    );
++    gtkMotionChanged(settings, undefined, s);
++}
++
++pub fn gtkUnwatchMotion(s: *Surface) void {
++    const gtk = @import("gtk");
++    const gobject = @import("gobject");
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.gtk_motion_notify == 0) return;
++    if (gtk.Settings.getDefault()) |settings|
++        gobject.signalHandlerDisconnect(settings.as(gobject.Object), hs.gtk_motion_notify);
++    hs.gtk_motion_notify = 0;
++}
++
++fn gtkMotionChanged(settings: *@import("gtk").Settings, _: *@import("gobject").ParamSpec, s: *Surface) callconv(.c) void {
++    const gobject = @import("gobject");
++    var value = gobject.ext.Value.new(bool);
++    defer value.unset();
++    settings.as(gobject.Object).getProperty("gtk-enable-animations", &value);
++    surfaceReducedMotion(s, value.getBoolean() == 0);
++}
++
++/// The refresh rate of the display the terminal's window is on, in
++/// millihertz (0 when the platform cannot tell): CSS animations and fading
++/// scrollbars ask for frames at it. Kept before the lazy host exists, so
++/// that it starts with it.
++pub fn surfaceRefreshRate(s: *Surface, millihertz: u32) void {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.refresh_mhz == millihertz) return;
++    log.info("display refresh rate {d} mHz", .{millihertz});
++    hs.refresh_mhz = millihertz;
++    if (hs.hostReady()) |h| {
++        hotty_host_set_refresh_rate(h, millihertz);
++        log.info("host refresh rate {d} mHz", .{millihertz});
++        // A frame due at the old rate is armed again at the new one.
++        hs.flush(&s.io.terminal);
++    }
++}
++
++/// GTK: what the rate is watched through. The widget's realize and
++/// unrealize (reparented, it is realized again with its window's
++/// GdkSurface), that
++/// surface's enter-monitor and leave-monitor, and the monitor's
++/// notify::refresh-rate (its mode changed). Opaque, so that this file
++/// builds where GTK is not.
++pub const GtkRate = struct {
++    widget: ?*anyopaque = null,
++    surface: ?*anyopaque = null,
++    enter_id: c_ulong = 0,
++    leave_id: c_ulong = 0,
++    monitor: ?*anyopaque = null,
++    rate_id: c_ulong = 0,
++};
++
++/// Watches the refresh rate of the display `widget`'s window is on, for the
++/// core surface it shows; connected for exactly as long as the core
++/// surface lives (`gtkUnwatchRate`).
++pub fn gtkWatchRate(s: *Surface, widget: anytype) void {
++    const gtk = @import("gtk");
++    const w: *gtk.Widget = widget;
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    r.widget = w;
++    // The widget's dispose disconnects these; its core surface outlives it.
++    _ = gtk.Widget.signals.realize.connect(w, *Surface, gtkRateRealized, s, .{});
++    _ = gtk.Widget.signals.unrealize.connect(w, *Surface, gtkRateUnrealized, s, .{});
++    if (w.getRealized() != 0) gtkRateRealized(w, s);
++}
++
++pub fn gtkUnwatchRate(s: *Surface) void {
++    const gtk = @import("gtk");
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    const widget: *gtk.Widget = @ptrCast(@alignCast(r.widget orelse return));
++    // The widget's own realize and unrealize handlers went with its
++    // dispose, before this finalize; the surface's and monitor's are on
++    // other objects, and go here.
++    gtkRateUnrealized(widget, s);
++    r.* = .{};
++}
++
++fn gtkRateRealized(widget: *@import("gtk").Widget, s: *Surface) callconv(.c) void {
++    const gdk = @import("gdk");
++    const gobject = @import("gobject");
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    const native = widget.getNative() orelse return;
++    const surface = native.getSurface() orelse return;
++    if (r.surface != null) gtkRateUnrealized(widget, s);
++    _ = surface.as(gobject.Object).ref();
++    r.surface = surface;
++    r.enter_id = gdk.Surface.signals.enter_monitor.connect(surface, *Surface, gtkRateEntered, s, .{});
++    r.leave_id = gdk.Surface.signals.leave_monitor.connect(surface, *Surface, gtkRateLeft, s, .{});
++    gtkRateMonitor(s, surface.getDisplay().getMonitorAtSurface(surface));
++}
++
++fn gtkRateUnrealized(_: *@import("gtk").Widget, s: *Surface) callconv(.c) void {
++    const gdk = @import("gdk");
++    const gobject = @import("gobject");
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    gtkRateMonitor(s, null);
++    const surface: *gdk.Surface = @ptrCast(@alignCast(r.surface orelse return));
++    gobject.signalHandlerDisconnect(surface.as(gobject.Object), r.enter_id);
++    gobject.signalHandlerDisconnect(surface.as(gobject.Object), r.leave_id);
++    surface.as(gobject.Object).unref();
++    r.surface = null;
++    r.enter_id = 0;
++    r.leave_id = 0;
++}
++
++/// The window entered a monitor: the last one entered is the one it is on,
++/// as a window dragged onto another display enters it before it leaves the
++/// one it came from.
++fn gtkRateEntered(_: *@import("gdk").Surface, monitor: *@import("gdk").Monitor, s: *Surface) callconv(.c) void {
++    gtkRateMonitor(s, monitor);
++}
++
++/// The window left a monitor: if it was the one it was on, it is on what
++/// the display says it is on now.
++fn gtkRateLeft(surface: *@import("gdk").Surface, monitor: *@import("gdk").Monitor, s: *Surface) callconv(.c) void {
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    if (r.monitor != @as(?*anyopaque, monitor)) return;
++    const now = surface.getDisplay().getMonitorAtSurface(surface);
++    gtkRateMonitor(s, if (now == monitor) null else now);
++}
++
++/// The window is on `monitor` (null: none it can tell): watch its mode,
++/// and pass its rate.
++fn gtkRateMonitor(s: *Surface, monitor: ?*@import("gdk").Monitor) void {
++    const gdk = @import("gdk");
++    const gobject = @import("gobject");
++    const r = &s.io.terminal_stream.handler.hotty.gtk_rate;
++    if (r.monitor != @as(?*anyopaque, monitor)) {
++        if (r.monitor) |p| {
++            const old: *gdk.Monitor = @ptrCast(@alignCast(p));
++            gobject.signalHandlerDisconnect(old.as(gobject.Object), r.rate_id);
++            old.as(gobject.Object).unref();
++            r.monitor = null;
++            r.rate_id = 0;
++        }
++        if (monitor) |m| {
++            _ = m.as(gobject.Object).ref();
++            r.monitor = m;
++            r.rate_id = gobject.Object.signals.notify.connect(m, *Surface, gtkRateChanged, s, .{ .detail = "refresh-rate" });
++        }
++    }
++    // On no monitor it can tell, the window keeps the rate it had.
++    if (monitor) |m| surfaceRefreshRate(s, @intCast(@max(m.getRefreshRate(), 0)));
++}
++
++fn gtkRateChanged(monitor: *@import("gdk").Monitor, _: *@import("gobject").ParamSpec, s: *Surface) callconv(.c) void {
++    surfaceRefreshRate(s, @intCast(@max(monitor.getRefreshRate(), 0)));
++}
++
+ /// Surface.init and Surface.setFontSize: the size the terminal's font is
+ /// loaded at, and the size in the settings, for the CSS px (`cssPx`). The
+ /// resize that follows a change re-renders the surfaces with it.

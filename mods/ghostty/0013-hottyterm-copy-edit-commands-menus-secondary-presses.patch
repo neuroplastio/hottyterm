@@ -1,0 +1,1812 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 13/34] hottyterm: copy, edit commands, menus, secondary
+ presses and touch on the cells
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This is, in order:
+
+hottyterm: Control+c and Command+c copy a surface's selection too (SPEC §11)
+
+copy_to_clipboard takes the text selected in a surface when the terminal
+has no selection; a release on a surface copies it per copy-on-select,
+into PRIMARY by default. There is one selection: a press on a surface
+drops the terminal's, and one on the cells drops the surfaces'.
+performable ctrl+c and super+c copy only while something is selected, so
+Control+c still interrupts without a selection; the user's keybind
+changes them. While something is selected, the copy keys are kept from
+the surface holding the keyboard.
+
+hottyterm: a text field cuts, pastes and undoes (SPEC §10.2, §11)
+
+hotty-blitz's new effects: a field's cut puts its text on the clipboard,
+and a field's paste reads the clipboard with paste_from_clipboard, after
+the key, once the renderer lock is let go. While a surface's text field
+has the keyboard, completeClipboardPaste types what is pasted into it,
+the terminal's own paste included (Control+Shift+v, Command+v), instead
+of writing it to the pty; a paste then asks for text, not kitty's paste
+event. Undo is the field's own, in hotty-blitz.
+
+hottyterm: copying follows the keymap (SPEC §10.2, §11)
+
+A selection in a surface's document is offered every key first, before
+the surface holding the keyboard and the shortcuts, keyboard or not
+(hotty_host_copy_key): its keymap copies with Control+c and Command+c by
+default, and a program that binds one to program hears it while text is
+selected. A text field copies its selection by its own keymap, through
+the clipboard effect. Control+c and Super+c, which hottyterm binds to
+copy_to_clipboard for the cells, then copy nothing from a surface; the
+terminal's other copy keys (Control+Shift+c) and its menu copy a
+surface's selection whatever the keymaps say. Only a selection on the
+cells keeps the copy keys from the surface.
+
+hottyterm: edit commands and programs' menus (SPEC §10.5, §10.6)
+
+Mod is Command on macOS and Control elsewhere. A key of an edit command
+the program took (a=edit, per screen, dropped on leaving the alternate
+screen and on RIS) reaches it as the event command: a copy with a
+selection on the cells copies it instead, and a paste reads the
+clipboard first. A program's which-key menu (a=menu), from the cells or
+a surface, shows at the bottom right of the screen, and a key it does
+not list hides it. Key sequences are the program's (HOTTY 0.3): a key
+its keymap binds to prefix hands it the keys after it.
+
+Upstream files: Surface.zig +1 (the paste command's hook).
+
+hottyterm: keys wait behind a paste command, and a screen switch drops its commands at once (SPEC §10.6)
+
+Keys pressed while a paste command waits for the clipboard wait too, and
+reach the program after it, in order; a paste whose clipboard has not come
+in 2 s goes without text. The stream handler syncs the screen at each
+switch, so leaving the alternate screen and coming back within a frame
+still drops the commands taken there. Both found by plexos.
+
+hottyterm: the program's menu, kept per screen (SPEC §10.7)
+
+The terminal tells hotty-blitz the screen it is on, when the host is
+created and at each switch (hotty_host_set_screen, in place of
+hide_menu): the alternate screen's menu goes when it is left, and the
+level shown hides.
+
+Upstream files: none; the change is in src/termio/hotty.zig.
+
+hottyterm: key names are myelin key names 0.1 (HOTTY 0.4, SPEC §10.4)
+
+A press is offered to hotty-blitz by two names, as 0.4's C ABI takes them:
+its physical key (ctrl+key_w) and the character it types (ctrl+w), the
+modifiers in the order super, ctrl, alt, shift. A modifier tapped alone is
+named on its release, sided and as a modifier key (shift_left, shift).
+An edit command's key is the one name its bytes would carry (SPEC §10.6).
+Menus' cells_key and the copy keys take both names too.
+
+hottyterm: a finger drags in the cells (SPEC §9.6)
+
+A program that names areas of its cells with `a=touch` gets a finger's
+drag there as the mouse's primary button. A touch that begins on the
+cells, outside every surface, goes to hotty-blitz's cells touch
+(hotty_host_cells_touch) with whether the program reports the mouse's
+buttons and whether the viewport is at the screen. In an area it is held
+like a touch on a surface: a pan scrolls as before, and a drag or a tap
+becomes reports Ghostty makes itself (Surface.mouseReport), in the
+program's mode and encoding: the press where the touch began, moves with
+the button held, the release where it lifts or, at a second finger, on
+the last cell. The left button is held in Surface.mouse.click_state for
+the drag, nothing is selected, and a press drops the selection, as a
+reported press does. Shift is left out unless Ghostty would report a
+press with it (mouse-shift-capture), since Shift and a press select. GTK
+gives the touch no click: touch_hotty already keeps GestureClick off a
+touch that hotty-blitz holds.
+
+Upstream lines: 4 (2 in Surface.zig, mouseReport and mouseShiftCapture
+made pub; 2 of comment in the GTK surface). The logic is in hotty.zig.
+
+hottyterm: a program's pointer shape waits while a surface is hovered
+
+A motion over a hotty surface is the surface's and never reaches the
+program, so the program's idea of the pointer is the last cell it saw
+before the surface. A program that sets the pointer's shape per cell
+(OSC 22) sends its change one of its frames after the motion. When the
+pointer crosses into a surface within that frame, the change for the
+cell it left arrived while the surface was hovered, and
+Surface.handleMessage showed it at once, over the surface's CSS cursor.
+Hotty.shapeChange then showed the surface's shape again only once that
+shape changed, or the pointer left the surface.
+
+While a surface is hovered, .set_mouse_shape now shows nothing: the
+stream handler has already kept the shape in terminal.mouse_shape, and
+shapeChange shows it when the pointer leaves the surface (SPEC §9: over
+a surface, the pointer is its document's).
+
+hottyterm: a secondary press on an element that takes it is the surface's (SPEC 9)
+
+A secondary press on a surface is the surface's where an element there or
+outward has secondary in its data-on (hotty_host_secondary, HOST.md 3), as
+a left click on one is. hotty-blitz decides; hottyterm only asks.
+
+- Surface.mouseButtonCallback's existing hook (Hotty.surfaceButton) asks
+  for a .right press over a surface that takes the pointer, with device
+  pixels from the surface's top left and the mods as the pointer hook
+  passes them. When it answers true the press is consumed: no mouse report,
+  no right-click-action (no word selection, context menu or paste), and
+  Ghostty's state of the button goes back to released. The matching release
+  is consumed too, remembered in Hotty.secondary_down.
+- When it answers false nothing changes: Shift gives Ghostty's menu
+  (mouse-shift-capture), Alt with mouse reporting on gives the program's
+  report (SGR button 2 plus Alt's 8), otherwise right-click-action. Plain
+  moves still go to hotty as hover.
+- Not asked while a press on the cells holds the pointer.
+
+Upstream files: 0 lines added (the existing hook calls in).
+
+hottyterm: a long press over a surface is hotty's secondary press (SPEC 9.1)
+
+hotty_host_touch takes phase 4, a long press: over an element that takes a
+secondary press it is one, returns 2 (the surface's) and opens no menu.
+
+- TouchPhase gains long_press = 4. Hotty.touch passes it only for a touch
+  that began over a surface; over the cells it answers .cells and sends
+  nothing, so a touch there is unchanged.
+- Ghostty has no long-press gesture, so the GTK surface gets a
+  GestureLongPress, touch only and in the capture phase like the touch
+  drag. Its callback calls hotty.surfaceLongPress with the finger's point;
+  GTK's timeout carries no event, so the mods are the keyboard's last.
+  The touch stays the surface's to its end if the result is taken.
+
+Not run: the headless display has no touch. It compiles; the path is
+traced by reading.
+
+Upstream files: 15 lines added in src/apprt/gtk (6 in ui/1.0/surface.blp,
+9 in class/surface.zig: the callback and its binding).
+
+hottyterm: a secondary press that opens the menu does not hold the pointer
+
+A secondary press nothing takes was a press on the cells, and held the
+pointer for the program until the last button went up (SPEC 9.1,
+programHolds). When it was Ghostty's context menu that took it, the menu
+took the release as well (GTK's popover grabs the pointer, AppKit's menu
+tracks it), so no release came: Ghostty's state of the button stayed
+pressed and the hold never ended. Every later pointer event over a
+surface, a click, a hover or the wheel, was "the program's", and the
+program, with mouse reporting off, heard none of it. The window drew its
+chrome and the program was idle: it looked like a deadlock, but no thread
+waited on a lock; the paint thread and the parser sat in their idle waits.
+
+Surface.mouseButtonCallback calls hotty.menuPress where it leaves a
+secondary press unconsumed for the apprt's menu: the button is released,
+and the hold ends unless another button's gesture is still down. The logic
+and its test (menuTakesRelease) are in hotty.zig; the change adds 2 lines
+to src/Surface.zig. A right press over the cells is as it was.
+
+hottyterm: a touchpad's sideways scroll reaches the terminal
+
+GTK's horizontal scroll controller turned a touchpad's sideways
+swipe (scroll unit surface) into tab switching when
+gtk-horizontal-tab-scroll is on, its default, and never passed it
+on. hottyterm has no tabs (the no-tabs patch), so the swipe did
+nothing: a hotty surface that scrolls sideways (SPEC 5.3), such as
+a wide table, could not be scrolled with a touchpad.
+
+The swipe now always goes to Surface.scrollCallback, scaled as the
+vertical controller scales a precise scroll (times 10, precision
+set), so hotty's wheel hook takes it in pixels as it takes the
+vertical one. A notched wheel's sideways click is unchanged.
+gtk-horizontal-tab-scroll no longer does anything.
+
+Upstream files: 8 lines added, 42 removed, in
+src/apprt/gtk/class/surface.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Surface.zig                  |   18 +-
+ src/apprt/gtk/class/surface.zig  |   63 +-
+ src/apprt/gtk/ui/1.0/surface.blp |    6 +
+ src/config/Config.zig            |   13 +
+ src/termio/hotty.zig             | 1013 +++++++++++++++++++++++++++---
+ src/termio/stream_handler.zig    |    3 +
+ 6 files changed, 981 insertions(+), 135 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 43931f322..94acd83bd 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -1097,6 +1097,9 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
+ 
+         .set_mouse_shape => |shape| {
+             log.debug("changing mouse shape: {}", .{shape});
++            // hottyterm: over a surface the pointer is its document's; the
++            // program's shows when the pointer leaves it.
++            if (hotty.surfaceHovered(self)) return;
+             _ = try self.rt_app.performAction(
+                 .{ .surface = self },
+                 .mouse_shape,
+@@ -2457,7 +2460,7 @@ fn copySelectionToClipboards(
+ /// also copy per `copy_on_select`, use `setSelectionAndCopy`.
+ ///
+ /// This must be called with the renderer mutex held.
+-fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void {
++pub fn setSelection(self: *Surface, sel_: ?terminal.Selection) !void { // hottyterm: pub
+     // Compute the transition before `select` below, which untracks (frees)
+     // the previous selection's tracked pins; reading them after would be a
+     // use-after-free.
+@@ -3834,7 +3837,7 @@ pub fn mouseReportingActive(self: *Surface) bool {
+     return self.isMouseReporting();
+ }
+ 
+-fn mouseReport(
++pub fn mouseReport( // hottyterm: pub
+     self: *Surface,
+     button: ?input.MouseButton,
+     action: input.MouseAction,
+@@ -3901,7 +3904,7 @@ fn mouseReport(
+ /// Returns true if the shift modifier is allowed to be captured by modifier
+ /// events. It is up to the caller to still verify it is a situation in which
+ /// shift capture makes sense (i.e. left button, mouse click, etc.)
+-fn mouseShiftCapture(self: *const Surface, lock: bool) bool {
++pub fn mouseShiftCapture(self: *const Surface, lock: bool) bool { // hottyterm: pub
+     // Handle our never/always case where we don't need a lock.
+     switch (self.config.mouse_shift_capture) {
+         .never => return false,
+@@ -4270,6 +4273,7 @@ pub fn mouseButtonCallback(
+                 try self.queueRender();
+ 
+                 // Don't consume so that we show the context menu in apprt.
++                hotty.menuPress(self, button, action); // hottyterm: the menu takes the release
+                 return false;
+             },
+             .copy => {
+@@ -4320,6 +4324,7 @@ pub fn mouseButtonCallback(
+         return true;
+     }
+ 
++    hotty.menuPress(self, button, action); // hottyterm: the menu takes the release
+     return false;
+ }
+ 
+@@ -5217,7 +5222,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+                 return true;
+             }
+ 
+-            return false;
++            // hottyterm: else the text selected in a surface (SPEC §11).
++            return hotty.copySelection(self);
+         },
+ 
+         .copy_url_to_clipboard => {
+@@ -6264,7 +6270,7 @@ fn startClipboardRequest(
+             const event = self.io.terminal.modes.get(.kitty_paste_events);
+             self.renderer_state.mutex.unlock(global.io());
+ 
+-            break :effective if (event)
++            break :effective if (event and !hotty.pastesText(self))
+                 .{ .list = clipboard }
+             else
+                 req;
+@@ -6300,7 +6306,9 @@ fn completeClipboardPaste(
+     data: []const u8,
+     allow_unsafe: bool,
+ ) !void {
++    if (hotty.commandPaste(self, data)) return; // hottyterm
+     if (data.len == 0) return;
++    if (hotty.pasteInto(self, data)) return;
+ 
+     const encode_opts: input.paste.Options = encode_opts: {
+         self.renderer_state.mutex.lockUncancelable(global.io());
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 628ef5656..bf71df075 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -697,8 +697,8 @@ pub const Surface = extern struct {
+         /// scroll happen there, not where the mouse pointer was.
+         touch_start: apprt.CursorPos = .{ .x = 0, .y = 0 },
+ 
+-        /// hottyterm: the live touch began over a HOTTY surface, which has
+-        /// its taps (hotty.surfaceTouch).
++        /// hottyterm: the live touch began over a HOTTY surface, or in an
++        /// area of the program's, which has its taps (hotty.surfaceTouch).
+         touch_hotty: bool = false,
+ 
+         /// True when the child has exited.
+@@ -3269,6 +3269,14 @@ pub const Surface = extern struct {
+         _ = hotty.surfaceTouch(core_surface, if (lifted) .up else .cancel, self.touchFinger(offset_x, offset_y), touchMods(gesture));
+     }
+ 
++    // hottyterm: GTK took the live touch for a long press (SPEC §9.1).
++    fn touchLongPress(_: *gtk.GestureLongPress, x: f64, y: f64, self: *Self) callconv(.c) void {
++        const priv = self.private();
++        const core_surface = priv.core_surface orelse return;
++        const at = self.scaledCoordinates(x, y);
++        if (priv.touch_hotty) _ = hotty.surfaceLongPress(core_surface, .{ .x = @floatCast(at.x), .y = @floatCast(at.y) });
++    }
++
+     /// hottyterm: where the live touch's finger is, `offset` from where it
+     /// began, in surface pixels.
+     fn touchFinger(self: *Self, offset_x: f64, offset_y: f64) apprt.CursorPos {
+@@ -3323,52 +3331,18 @@ pub const Surface = extern struct {
+     ) callconv(.c) c_int {
+         const priv: *Private = self.private();
+ 
+-        // Check if horizontal tab scrolling is enabled and this is a
+-        // touchpad surface scroll. If not, forward to the terminal.
+-        const tab_scroll_enabled = if (priv.config) |config|
+-            config.get().@"gtk-horizontal-tab-scroll"
+-        else
+-            true;
+-
+-        const is_surface_scroll = ec.getUnit() == .surface;
+-
+-        if (tab_scroll_enabled and is_surface_scroll) {
+-            priv.pending_horizontal_scroll += x;
+-
+-            if (@abs(priv.pending_horizontal_scroll) < 120) {
+-                if (priv.pending_horizontal_scroll_reset) |v| {
+-                    _ = glib.Source.remove(v);
+-                    priv.pending_horizontal_scroll_reset = null;
+-                }
+-                priv.pending_horizontal_scroll_reset = glib.timeoutAdd(500, ecMouseScrollHorizontalReset, self);
+-                return @intFromBool(true);
+-            }
+-
+-            _ = self.as(gtk.Widget).activateAction(
+-                if (priv.pending_horizontal_scroll < 0.0)
+-                    "tab.next-page"
+-                else
+-                    "tab.previous-page",
+-                null,
+-            );
+-
+-            if (priv.pending_horizontal_scroll_reset) |v| {
+-                _ = glib.Source.remove(v);
+-                priv.pending_horizontal_scroll_reset = null;
+-            }
+-
+-            priv.pending_horizontal_scroll = 0.0;
+-
+-            return @intFromBool(true);
+-        }
+-
+-        // Forward horizontal scroll to the terminal (e.g. for neovim).
++        // hottyterm: there are no tabs to switch (no-tabs), so a touchpad's
++        // sideways scroll goes to the terminal, and to a surface that
++        // scrolls (SPEC §5.3), scaled as ecMouseScrollVertical scales a
++        // precise one.
++        const precision = ec.getUnit() == .surface;
++        const multiplier: f64 = if (precision) 10.0 else 1.0;
+         const surface = priv.core_surface orelse return @intFromBool(false);
+         const scaled = self.scaledCoordinates(x, 0);
+         surface.scrollCallback(
+-            scaled.x * -1,
++            scaled.x * -1 * multiplier,
+             0,
+-            .{},
++            .{ .precision = precision },
+         ) catch |err| {
+             log.warn("error in scroll callback err={}", .{err});
+             return @intFromBool(false);
+@@ -4126,6 +4100,7 @@ pub const Surface = extern struct {
+             class.bindTemplateCallback("touch_scroll_begin", &touchScrollBegin);
+             class.bindTemplateCallback("touch_scroll_update", &touchScrollUpdate);
+             class.bindTemplateCallback("touch_scroll_end", &touchScrollEnd);
++            class.bindTemplateCallback("touch_long_press", &touchLongPress);
+             class.bindTemplateCallback("drop", &dtDrop);
+             class.bindTemplateCallback("render_surface_realize", &renderSurfaceRealize);
+             class.bindTemplateCallback("render_surface_unrealize", &renderSurfaceUnrealize);
+diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
+index 991c5bb6d..2f9d94db2 100644
+--- a/src/apprt/gtk/ui/1.0/surface.blp
++++ b/src/apprt/gtk/ui/1.0/surface.blp
+@@ -86,6 +86,12 @@ Overlay terminal_page {
+       drag-update => $touch_scroll_update();
+       drag-end => $touch_scroll_end();
+     }
++
++    GestureLongPress {
++      touch-only: true;
++      propagation-phase: capture;
++      pressed => $touch_long_press();
++    }
+   };
+ 
+   [overlay]
+diff --git a/src/config/Config.zig b/src/config/Config.zig
+index d969b9159..f23a71eb1 100644
+--- a/src/config/Config.zig
++++ b/src/config/Config.zig
+@@ -6761,6 +6761,19 @@ pub const Keybinds = struct {
+                 );
+             }
+ 
++            // hottyterm: ctrl+c and super+c (Command) copy what is selected, on
++            // the cells or in a surface, and reach the program when nothing
++            // is (SPEC §11). Before the platform's own keys below, which the
++            // menu shows.
++            for ([_]inputpkg.Mods{ .{ .ctrl = true }, .{ .super = true } }) |m| {
++                try self.set.putFlags(
++                    alloc,
++                    .{ .key = .{ .unicode = 'c' }, .mods = m },
++                    .{ .copy_to_clipboard = .mixed },
++                    .{ .performable = true },
++                );
++            }
++
+             // On macOS we default to super but Linux ctrl+shift since
+             // ctrl+c is to kill the process.
+             const mods: inputpkg.Mods = if (builtin.target.os.tag.isDarwin())
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 6e1d0d84e..6a30b0bc7 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -29,6 +29,7 @@
+ //! loop's own thread touches it (`schedule`).
+ 
+ const std = @import("std");
++const builtin = @import("builtin");
+ const Allocator = std.mem.Allocator;
+ const build_options = @import("build_options");
+ const build_config = @import("../build_config.zig");
+@@ -82,10 +83,29 @@ pub const Effects = extern struct {
+     place: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16, u16, u16, u16, u16, i32, u32, bool) callconv(.c) void,
+     remove: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
+     hide: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
++    /// A text field's cut, for the clipboard (SPEC §10.2).
++    clipboard: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
++    /// A text field's paste: read the clipboard, for hotty_host_paste.
++    paste: ?*const fn (?*anyopaque) callconv(.c) void,
++    /// `a=edit` (SPEC §10.6): the edit commands the program takes on its
++    /// screen, comma-separated.
++    edit: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
++    /// A program's which-key menu (SPEC §10.5): show the surface, cols×rows,
++    /// at the bottom right of the screen.
++    menu: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16) callconv(.c) void,
+ };
+ 
+ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
+ 
++/// A report of the mouse's primary button for a finger in the cells (SPEC
++/// §9.6): kind 0 a move with the button held, 1 the press, 2 the release;
++/// where, in terminal pixels; the screen's cell; and the keys held, as
++/// `hostMods` writes them.
++pub const Mouse = extern struct { kind: u32, x: f32, y: f32, c: i32, r: i32, mods: u32 };
++
++/// The most reports one hotty_host_cells_touch makes (HOTTY_MOUSE_MAX).
++const mouse_max = 4;
++
+ /// (ctx, surface, w, h, premultiplied rgba of the whole frame, stride, damaged
+ /// rects, count, full): only the rects changed; copy just those.
+ const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, usize, [*]const Rect, usize, bool) callconv(.c) void;
+@@ -102,10 +122,12 @@ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_pointer(h: *Host, surface: [*:0]const u8, kind: u32, x: f32, y: f32, mods: u32, count: u32, fx: *const Effects) void;
+ extern fn hotty_host_key_bytes(h: *Host, data: [*]const u8, len: usize, fx: *const Effects) bool;
+-extern fn hotty_host_key_pressed(h: *Host, name: [*]const u8, len: usize, fx: *const Effects) bool;
++extern fn hotty_host_key_pressed(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize, fx: *const Effects) bool;
+ extern fn hotty_host_wheel(h: *Host, surface: ?[*:0]const u8, x: f32, y: f32, dx: f32, dy: f32, mods: u32, fx: *const Effects) bool;
+ extern fn hotty_host_end_gesture(h: *Host) void;
++extern fn hotty_host_secondary(h: *Host, surface: [*:0]const u8, x: f32, y: f32, mods: u32, fx: *const Effects) bool;
+ extern fn hotty_host_touch(h: *Host, surface: [*:0]const u8, phase: u32, x: f32, y: f32, mods: u32, fx: *const Effects) u32;
++extern fn hotty_host_cells_touch(h: *Host, phase: u32, x: f32, y: f32, mods: u32, reports: bool, at_screen: bool, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
+ extern fn hotty_host_blur(h: *Host, surface: [*:0]const u8, fx: *const Effects) void;
+ extern fn hotty_host_focused(h: *Host) ?[*:0]const u8;
+ extern fn hotty_host_cursor(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+@@ -113,7 +135,16 @@ extern fn hotty_host_hyperlink(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+ extern fn hotty_host_takes_pointer(h: *Host, surface: [*:0]const u8, x: f32, y: f32) bool;
+ extern fn hotty_host_set_passthrough(h: *Host, on: bool) void;
+ extern fn hotty_host_set_counts(h: *Host, on: bool) void;
++extern fn hotty_host_selected_text(h: *Host) ?[*:0]const u8;
++extern fn hotty_host_clear_selection(h: *Host) void;
++extern fn hotty_host_paste(h: *Host, text: [*]const u8, len: usize, fx: *const Effects) bool;
++extern fn hotty_host_copy_key(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize, text: *?[*:0]const u8) c_int;
+ extern fn hotty_host_set_network(h: *Host, policy: ?[*:0]const u8) void;
++extern fn hotty_host_set_keys(h: *Host, mod_super: bool, edit: ?[*:0]const u8, commands: bool, menus: bool, fx: ?*const Effects) void;
++extern fn hotty_host_edit_command(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) ?[*:0]const u8;
++extern fn hotty_host_command(name: [*:0]const u8, key: ?[*]const u8, key_len: usize, text: ?[*]const u8, text_len: usize, fx: ?*const Effects) void;
++extern fn hotty_host_cells_key(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) void;
++extern fn hotty_host_set_screen(h: *Host, alt: bool) void;
+ extern fn hotty_host_set_waker(h: *Host, wake: ?*const fn (?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void;
+ 
+ // --- wiring ------------------------------------------------------------------
+@@ -127,6 +158,17 @@ const osc_prefix = "7279;";
+ /// Surfaces get kitty image ids from here up ("HOT\x00"), clear of the ids
+ /// programs pick and of Ghostty's implicit ones in the upper half.
+ const id_base: u32 = 0x484F_5400;
++/// The surface hotty-blitz draws the which-key menu in (MENU).
++const menu_name = "hotty:menu";
++
++/// The edit actions (SPEC §10.2), each a bit of `Hotty.taken`.
++const edit_actions = [_][]const u8{ "select-all", "copy", "cut", "paste", "undo", "redo" };
++
++fn editBit(name: []const u8) u8 {
++    for (edit_actions, 0..) |a, i| if (std.mem.eql(u8, a, name)) return @as(u8, 1) << @intCast(i);
++    return 0;
++}
++
+ /// How many ids surfaces cycle through. Every placement at a new size takes
+ /// a fresh one, so a program resizing its surfaces goes through them fast.
+ const id_span: u32 = 0x1_0000;
+@@ -216,20 +258,24 @@ pub const PointerKind = enum(u32) { move = 0, down = 1, up = 2, leave = 3 };
+ 
+ /// A finger's phase, as hotty_host_touch takes it: down when the first
+ /// finger touches; cancel when a second one does or the platform cancelled
+-/// it. hottyterm takes no long press, so it never sends hotty-blitz's 4.
+-pub const TouchPhase = enum(u32) { down = 0, move = 1, up = 2, cancel = 3 };
++/// it; long_press when the apprt took the touch for one, at the finger.
++pub const TouchPhase = enum(u32) { down = 0, move = 1, up = 2, cancel = 3, long_press = 4 };
+ 
+-/// Whose a touch is after one of its phases (SPEC §9.1), for the apprt.
++/// Whose a touch is after one of its phases (SPEC §9.1, §9.6), for the
++/// apprt.
+ pub const Touch = enum {
+-    /// It began over the cells: the terminal's, clicks and scrolls.
++    /// It began over the cells, in none of the program's areas: the
++    /// terminal's, clicks and scrolls.
+     cells,
+-    /// It began over a surface, which has its taps, and the terminal
+-    /// scrolls with its moves: it pans.
++    /// It began over a surface, or in an area, which has its taps, and the
++    /// terminal scrolls with its moves: it pans.
+     scroll,
+-    /// It began over a surface that may drag with it: hold its moves, and
+-    /// scroll with them once it pans (the moves held included).
++    /// It began over a surface, or in an area, that may drag with it: hold
++    /// its moves, and scroll with them once it pans (the moves held
++    /// included).
+     hold,
+-    /// The surface's: a drag, or on up a tap it took as a click.
++    /// The surface's, or the program's mouse: a drag, or on up a tap it
++    /// took as a click.
+     taken,
+ 
+     /// The terminal scrolls with the touch's moves.
+@@ -281,6 +327,15 @@ pub const Hotty = struct {
+     places: std.ArrayListUnmanaged(Place) = .empty,
+     removes: std.ArrayListUnmanaged([]u8) = .empty,
+     hides: std.ArrayListUnmanaged([]u8) = .empty,
++    /// A text field's cut, for the clipboard, and whether a field's paste
++    /// asked for the clipboard (SPEC §10.2): `clipboard` carries them out
++    /// once the renderer lock is let go.
++    cut: ?[:0]u8 = null,
++    paste_wanted: bool = false,
++    /// A key pressed with a surface's selection that its keymap did not
++    /// copy with: copy_to_clipboard, which hottyterm binds that key to for
++    /// the cells, copies nothing from a surface (SPEC §11).
++    copy_denied: bool = false,
+ 
+     /// The surface under the pointer, so leaving it clears its hover state.
+     hover: [72]u8 = undefined,
+@@ -299,12 +354,23 @@ pub const Hotty = struct {
+     /// (`touch`); empty for one that began over the cells.
+     touch_surface: [72]u8 = undefined,
+     touch_len: usize = 0,
++    /// The live touch began on the cells in an area of the program's
++    /// (`a=touch`, SPEC §9.6): hotty-blitz has every phase of it
++    /// (`cellsTouch`), until it lifts.
++    touch_cells: bool = false,
++    /// The reports of the mouse the last phase of a touch made, for
++    /// `touchMouse`.
++    mouse: [mouse_max]Mouse = undefined,
++    mouse_len: usize = 0,
+     /// A press on the cells holds the pointer for the program until its
+     /// last button is released (`programHolds`): every event of the
+     /// gesture is the program's, even over a surface, so a drag that starts
+     /// on cells (a divider between two surfaces, say) reaches it whole.
+     /// Only the Surface entry points touch it, on the apprt thread.
+     program_hold: bool = false,
++    /// A surface took a secondary press (`secondaryPress`): its release is
++    /// the surface's too.
++    secondary_down: bool = false,
+     /// A pointer event or a key drew a frame: the renderer must show it,
+     /// whether or not a surface took the event (a leave repaints too).
+     drew: bool = false,
+@@ -342,6 +408,39 @@ pub const Hotty = struct {
+     /// The keys whose press a surface took: their releases are the
+     /// surface's too, wherever the keyboard is by then (`surfaceKey`).
+     held_keys: std.EnumSet(input.Key) = .empty,
++    /// A modifier key pressed with no other key since, and the modifiers
++    /// held before it: its release is a tap (`modifierKey`, SPEC §10.4).
++    tap_key: ?input.Key = null,
++    tap_mods: input.Mods = .{},
++    /// The edit commands the program took (`a=edit`, SPEC §10.6) on the
++    /// main screen and on the alternate one, a bit for each of
++    /// `edit_actions`.
++    taken: [2]u8 = .{ 0, 0 },
++    /// The screen the program was last seen on (`syncScreen`).
++    screen: terminal.ScreenSet.Key = .primary,
++    /// The which-key menu shown anew, placed with its first frame
++    /// (`onFrame`), and whether one shows.
++    menu_place: ?Place = null,
++    menu_shown: bool = false,
++    /// A paste command waits for the clipboard (`commandPaste`), with its
++    /// key, and since when.
++    paste_pending: bool = false,
++    paste_key: [64]u8 = undefined,
++    paste_key_len: usize = 0,
++    paste_since: i96 = 0,
++    /// The paste went without text after `paste_wait_ms`: a clipboard
++    /// that comes after all, within `paste_late_ms` of the key, is dropped.
++    paste_abandoned: bool = false,
++    /// The keys pressed while a paste command waits (SPEC §10.6): they
++    /// reach the program after it, in order (`releaseHeld`).
++    paste_held: [64]HeldKey = undefined,
++    paste_held_len: usize = 0,
++
++    const HeldKey = struct {
++        event: input.KeyEvent,
++        text: [32]u8,
++        len: u8,
++    };
+ 
+     const Place = struct {
+         surface: [:0]u8,
+@@ -378,6 +477,8 @@ pub const Hotty = struct {
+         self.removes.deinit(self.alloc);
+         self.clearHides();
+         self.hides.deinit(self.alloc);
++        if (self.cut) |c| self.alloc.free(c);
++        self.cut = null;
+     }
+ 
+     fn clearPlaces(self: *Hotty) void {
+@@ -396,7 +497,63 @@ pub const Hotty = struct {
+     }
+ 
+     fn effects(self: *Hotty) Effects {
+-        return .{ .ctx = self, .reply = onReply, .place = onPlace, .remove = onRemove, .hide = onHide };
++        return .{ .ctx = self, .reply = onReply, .place = onPlace, .remove = onRemove, .hide = onHide, .clipboard = onClipboard, .paste = onPaste, .edit = onEdit, .menu = onMenu };
++    }
++
++    /// `a=edit` (SPEC §10.6): what the program takes on the screen it is
++    /// on, in place of what it took there before.
++    fn onEdit(ctx: ?*anyopaque, names: [*]const u8, len: usize) callconv(.c) void {
++        const self: *Hotty = @ptrCast(@alignCast(ctx.?));
++        var bits: u8 = 0;
++        var it = std.mem.splitScalar(u8, names[0..len], ',');
++        while (it.next()) |n| bits |= editBit(n);
++        self.taken[@intFromBool(self.screen == .alternate)] = bits;
++    }
++
++    /// The which-key menu shows anew: its frame places it (`applyMenu`).
++    fn onMenu(ctx: ?*anyopaque, surface: [*:0]const u8, cols: u16, rows: u16) callconv(.c) void {
++        const self: *Hotty = @ptrCast(@alignCast(ctx.?));
++        const name = self.alloc.dupeSentinel(u8, std.mem.span(surface), 0) catch return;
++        if (self.menu_place) |p| self.alloc.free(p.surface);
++        self.menu_place = .{
++            .surface = name,
++            .cols = cols,
++            .rows = rows,
++            .win = .{ .x = 0, .y = 0, .w = cols, .h = rows },
++            // Above every surface.
++            .z = 1000,
++            .created = 0xFFFFF,
++            .move_cursor = false,
++        };
++    }
++
++    /// The program's screen changed (SPEC §10.6, §10.7): leaving the
++    /// alternate screen drops the commands and the menu taken there, and
++    /// the level shown hides. The stream handler calls it at each switch,
++    /// so leaving and coming back between two frames still drops them.
++    pub fn syncScreen(self: *Hotty, t: *terminal.Terminal) void {
++        const now = t.screens.active_key;
++        if (now == self.screen) return;
++        if (self.screen == .alternate) self.taken[1] = 0;
++        self.screen = now;
++        if (self.host) |h| hotty_host_set_screen(h, now == .alternate);
++    }
++
++    /// Whether the program took the edit command `name` on its screen.
++    fn takes(self: *Hotty, t: *terminal.Terminal, name: []const u8) bool {
++        self.syncScreen(t);
++        return self.taken[@intFromBool(self.screen == .alternate)] & editBit(name) != 0;
++    }
++
++    fn onClipboard(ctx: ?*anyopaque, text: [*]const u8, len: usize) callconv(.c) void {
++        const self: *Hotty = @ptrCast(@alignCast(ctx.?));
++        if (self.cut) |c| self.alloc.free(c);
++        self.cut = self.alloc.dupeSentinel(u8, text[0..len], 0) catch null;
++    }
++
++    fn onPaste(ctx: ?*anyopaque) callconv(.c) void {
++        const self: *Hotty = @ptrCast(@alignCast(ctx.?));
++        self.paste_wanted = true;
+     }
+ 
+     fn onReply(ctx: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
+@@ -478,15 +635,32 @@ pub const Hotty = struct {
+             hotty_host_set_counts(h, true);
+             hotty_host_set_network(h, self.settings.net.ptr);
+             if (self.wakeup != null) hotty_host_set_waker(h, wake, self);
++            self.setKeys(h);
++            // The screen it is told first (SPEC §10.7).
++            self.screen = t.screens.active_key;
++            hotty_host_set_screen(h, self.screen == .alternate);
+         } else log.warn("hotty-blitz failed to start", .{});
+         return self.host;
+     }
+ 
+     /// The configuration changed: a new network policy reaches the host
+-    /// (surfaces shown keep what they fetched).
++    /// (surfaces shown keep what they fetched), and the keys: a program
++    /// that asked hears what changed (`caps`, SPEC §9).
+     pub fn configure(self: *Hotty, settings: Settings) void {
+         self.settings = settings;
+-        if (self.host) |h| hotty_host_set_network(h, settings.net.ptr);
++        if (self.host) |h| {
++            hotty_host_set_network(h, settings.net.ptr);
++            self.setKeys(h);
++            self.sendReplies();
++        }
++    }
++
++    /// How the host reads keys (SPEC §10.4–§10.6): Mod is Command on
++    /// macOS and Ctrl elsewhere, with the default edit shortcuts.
++    /// hottyterm takes edit commands and shows programs' menus.
++    fn setKeys(self: *Hotty, h: *Host) void {
++        const fx = self.effects();
++        hotty_host_set_keys(h, comptime builtin.os.tag.isDarwin(), null, true, true, &fx);
+     }
+ 
+     // --- from the stream handler ---------------------------------------------
+@@ -502,6 +676,8 @@ pub const Hotty = struct {
+         }
+         const t: *terminal.Terminal = handler.terminal;
+         const h = self.ensureHost(t) orelse return;
++        // `a=edit` is the screen's the program is on now.
++        self.syncScreen(t);
+         const body = value.content[osc_prefix.len..];
+         const fx = self.effects();
+         hotty_host_osc(h, body.ptr, body.len, &fx);
+@@ -534,6 +710,13 @@ pub const Hotty = struct {
+         self.capture_len = 0;
+         self.touch_len = 0;
+         self.setLink(null);
++        // RIS drops the commands taken on both screens (SPEC §10.6), and
++        // the menu with its image.
++        self.taken = .{ 0, 0 };
++        self.menu_shown = false;
++        self.paste_pending = false;
++        if (self.menu_place) |p| self.alloc.free(p.surface);
++        self.menu_place = null;
+     }
+ 
+     /// Carries out what the host asked for: deletions, then placements (which
+@@ -677,6 +860,7 @@ pub const Hotty = struct {
+     pub fn flush(self: *Hotty, t: *terminal.Terminal) void {
+         const h = self.host orelse return;
+         self.prune(t);
++        self.syncScreen(t);
+         defer self.schedule(t);
+         if (t.modes.get(.synchronized_output)) return;
+         if (!hotty_host_has_dirty(h)) return;
+@@ -843,9 +1027,9 @@ pub const Hotty = struct {
+         hotty_host_configure(h, &cfg);
+         self.rewindow(t);
+         _ = self.render(t);
+-        // `resize` and `fit` (SPEC §9, §5.2) go out now: a resize runs
+-        // from the IO thread's coalescing timer, not from output, which
+-        // wakes the mailbox after it.
++        // `caps`, with the new `cellcss`, and `fit` (SPEC §4, §5.2) go out
++        // now: a resize runs from the IO thread's coalescing timer, not
++        // from output, which wakes the mailbox after it.
+         if (self.replies.items.len > 0) {
+             const handler: *StreamHandler = @fieldParentPtr("hotty", self);
+             self.sendReplies();
+@@ -869,9 +1053,51 @@ pub const Hotty = struct {
+         // replies, which every caller sends on.
+         const fx = self.effects();
+         hotty_host_events(h, &fx);
++        self.applyMenu(t, h, &ctx);
+         return ctx.drew;
+     }
+ 
++    /// The which-key menu (SPEC §10.5, §10.6): hidden, its image goes;
++    /// shown anew, it is drawn again, and its frame places it.
++    fn applyMenu(self: *Hotty, t: *terminal.Terminal, h: *Host, ctx: *RenderCtx) void {
++        var i: usize = 0;
++        while (i < self.removes.items.len) {
++            const name = self.removes.items[i];
++            if (!std.mem.eql(u8, name, menu_name)) {
++                i += 1;
++                continue;
++            }
++            if (self.placed.fetchRemove(name)) |kv| {
++                self.deleteImage(t, kv.value);
++                self.alloc.free(kv.key);
++            }
++            self.menu_shown = false;
++            ctx.drew = true;
++            self.alloc.free(name);
++            _ = self.removes.swapRemove(i);
++        }
++        if (self.menu_place == null) return;
++        hotty_host_redeliver(h, menu_name);
++        hotty_host_render(h, ctx, onFrame);
++    }
++
++    /// Places the menu at the bottom right of the screen, over the cells,
++    /// and puts the cursor back.
++    fn placeMenu(self: *Hotty, t: *terminal.Terminal, p: Place, w: u32, h: u32, data: []const u8) !void {
++        const screen = t.screens.active;
++        var shown = p;
++        shown.win.w = @min(p.cols, @as(u16, @intCast(t.cols)));
++        shown.win.h = @min(p.rows, @as(u16, @intCast(t.rows)));
++        const cur = screen.cursor;
++        screen.cursorAbsolute(@intCast(t.cols - shown.win.w), @intCast(t.rows - shown.win.h));
++        defer {
++            screen.cursorAbsolute(cur.x, cur.y);
++            screen.cursor.pending_wrap = cur.pending_wrap;
++        }
++        try self.place(t, p.surface, shown, w, h, data);
++        self.menu_shown = true;
++    }
++
+     fn onFrame(
+         ctx_ptr: ?*anyopaque,
+         surface: [*:0]const u8,
+@@ -890,6 +1116,16 @@ pub const Hotty = struct {
+         const name = std.mem.span(surface);
+         const frame = rgba[0 .. stride * h];
+ 
++        // The menu shown anew: at the bottom right.
++        if (self.menu_place) |p| if (std.mem.eql(u8, p.surface, name)) {
++            self.menu_place = null;
++            defer self.alloc.free(p.surface);
++            const data = straight(self.alloc, frame, stride, .{ .x = 0, .y = 0, .w = w, .h = h }) catch return;
++            defer self.alloc.free(data);
++            self.placeMenu(t, p, w, h, data) catch |err| log.warn("hotty menu failed: {}", .{err});
++            return;
++        };
++
+         // A new placement: transmit and display at the cursor.
+         for (self.places.items) |p| {
+             if (p.shown or !std.mem.eql(u8, p.surface, name)) continue;
+@@ -1193,6 +1429,7 @@ pub const Hotty = struct {
+             }
+             if (kind == .down) {
+                 if (hotty_host_focused(h)) |name| hotty_host_blur(h, name, &fx);
++                hotty_host_clear_selection(h); // one selection (SPEC §11)
+             }
+             if (self.render(t)) self.drew = true;
+             return false;
+@@ -1240,8 +1477,10 @@ pub const Hotty = struct {
+                 else => {},
+             }
+         } else if (kind == .down) {
+-            // A click outside every surface takes the keyboard back.
++            // A click outside every surface takes the keyboard back, and
++            // drops the selection: there is one (SPEC §11).
+             if (hotty_host_focused(h)) |name| hotty_host_blur(h, name, &fx);
++            hotty_host_clear_selection(h);
+         }
+         if (self.render(t)) self.drew = true;
+         // A thumb hovered or dragged holds its scrollbars; left, they fade.
+@@ -1268,10 +1507,10 @@ pub const Hotty = struct {
+ 
+     /// A key for the surface holding the keyboard as the user pressed it,
+     /// by its name (SPEC §10.4). True if it used it.
+-    fn keyPressed(self: *Hotty, t: *terminal.Terminal, name: []const u8) bool {
++    fn keyPressed(self: *Hotty, t: *terminal.Terminal, p: *const Press) bool {
+         const h = self.host orelse return false;
+         const fx = self.effects();
+-        const consumed = hotty_host_key_pressed(h, name.ptr, name.len, &fx);
++        const consumed = hotty_host_key_pressed(h, namePtr(p.physical), p.physical.len, namePtr(p.character), p.character.len, &fx);
+         if (self.render(t)) self.drew = true;
+         // A key that scrolled shows scrollbars, which fade.
+         self.schedule(t);
+@@ -1316,20 +1555,44 @@ pub const Hotty = struct {
+         return took;
+     }
+ 
+-    /// A finger at viewport pixel (`px`, `py`) (SPEC §9.1). A touch that
+-    /// begins over a surface that takes the pointer there is that surface's
+-    /// to decide, every phase of it, taps included, and hotty-blitz says
+-    /// whose it is; one over the cells, or while the program holds the
+-    /// pointer, is the terminal's. A touch hovers nothing.
+-    fn touch(self: *Hotty, t: *terminal.Terminal, phase: TouchPhase, px: f64, py: f64, mods: u32) Touch {
++    /// A secondary press at viewport pixel (`px`, `py`) (SPEC §9): true if
++    /// a surface took it. Not while the program holds the pointer, nor over
++    /// the cells.
++    fn secondaryPress(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, mods: u32) bool {
++        self.secondary_down = false;
++        const h = self.hostReady() orelse return false;
++        const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse return false;
++        var name_buf: [73]u8 = undefined;
++        const name = std.mem.printSentinel(&name_buf, "{s}", .{tg.name}, 0) catch return false;
++        const fx = self.effects();
++        const took = hotty_host_secondary(h, name.ptr, tg.x, tg.y, mods, &fx);
++        if (self.render(t)) self.drew = true;
++        self.secondary_down = took;
++        return took;
++    }
++
++    /// A finger at viewport pixel (`px`, `py`) (SPEC §9.1, §9.6). A touch
++    /// that begins over a surface that takes the pointer there is that
++    /// surface's to decide, every phase of it, taps included, and
++    /// hotty-blitz says whose it is. So is one that begins on the cells in
++    /// an area of the program's while it `reports` the mouse
++    /// (`cellsTouch`); any other on the cells, or while the program holds
++    /// the pointer, is the terminal's. A touch hovers nothing.
++    fn touch(self: *Hotty, t: *terminal.Terminal, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++        self.mouse_len = 0;
+         const h = self.host orelse return .cells;
+         if (phase == .down) {
+             self.touch_len = 0;
+-            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse return .cells;
++            self.touch_cells = false;
++            const tg = (if (self.program_hold) null else self.hit(t, px, py)) orelse
++                return self.cellsTouch(t, h, phase, px, py, mods, reports);
+             if (tg.name.len > self.touch_surface.len) return .cells;
+             @memcpy(self.touch_surface[0..tg.name.len], tg.name);
+             self.touch_len = tg.name.len;
+         }
++        // A long press is the terminal's anywhere but over a surface.
++        if (phase == .long_press and (self.touch_cells or self.touch_len == 0)) return .cells;
++        if (self.touch_cells) return self.cellsTouch(t, h, phase, px, py, mods, reports);
+         if (self.touch_len == 0) {
+             // The lift ends the wheel gesture the touch scrolled with.
+             if (phase == .up) hotty_host_end_gesture(h);
+@@ -1356,6 +1619,29 @@ pub const Hotty = struct {
+         };
+     }
+ 
++    /// A finger on the cells (SPEC §9.6), at terminal pixel (`px`, `py`):
++    /// hotty-blitz decides whether it is the program's mouse, where it
++    /// began in an area the program named (`a=touch`) while the program
++    /// `reports` the mouse's buttons and the viewport shows the screen,
++    /// and leaves the reports to make in `mouse` (`touchMouse`). A touch
++    /// that begins in no such area is the terminal's, as before.
++    fn cellsTouch(self: *Hotty, t: *terminal.Terminal, h: *Host, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
++        const fx = self.effects();
++        const r = hotty_host_cells_touch(h, @intFromEnum(phase), @floatCast(px), @floatCast(py), mods, reports, t.screens.active.viewportIsBottom(), &self.mouse, &self.mouse_len, &fx);
++        if (phase == .down) self.touch_cells = r != 0;
++        if (phase == .up) self.touch_cells = false;
++        // The lift ends the wheel gesture a pan scrolled with.
++        if (phase == .up and r != 2) hotty_host_end_gesture(h);
++        // A press on the cells gives the keyboard back (SPEC §10.1).
++        if (self.render(t)) self.drew = true;
++        if (phase == .down and r == 0) return .cells;
++        return switch (r) {
++            1 => .hold,
++            2 => .taken,
++            else => .scroll,
++        };
++    }
++
+     fn setLink(self: *Hotty, url: ?[]const u8) void {
+         if (self.link) |old| {
+             if (url != null and std.mem.eql(u8, old, url.?)) return;
+@@ -1459,6 +1745,11 @@ fn pointerAt(s: *Surface, kind: PointerKind, pos: apprt.CursorPos, mods: input.M
+         // A press's count in its run of clicks, and its release's (SPEC §9).
+         const count = hs.clickCount(kind, pos, s.config.mouse_interval, @floatFromInt(s.size.cell.width));
+         const took = hs.pointer(&s.io.terminal, kind, tp.x, tp.y, hostMods(mods), count);
++        // One selection (SPEC §11): a press on a surface drops the
++        // terminal's, and its release copies the surface's as Ghostty
++        // copies its own on select.
++        if (took and kind == .down) s.setSelection(null) catch {};
++        if (took and kind == .up) copyOnSelect(s);
+         shape = hs.shapeChange(s.io.terminal.mouse_shape, osc8, false);
+         if (hs.previewChange(osc8 and s.config.link_previews != .false, false)) |p| preview = s.alloc.dupeSentinel(u8, p, 0) catch null;
+         drew = hs.drew;
+@@ -1471,6 +1762,138 @@ fn pointerAt(s: *Surface, kind: PointerKind, pos: apprt.CursorPos, mods: input.M
+     return took;
+ }
+ 
++/// The text selected in a surface, to the clipboards `copy-on-select`
++/// names, at a release on it (SPEC §11). The renderer mutex is held.
++fn copyOnSelect(s: *Surface) void {
++    const clipboards: []const apprt.Clipboard = switch (s.config.copy_on_select) {
++        .none => return,
++        .primary => &.{.selection},
++        .clipboard => &.{.standard},
++        .both => &.{ .standard, .selection },
++    };
++    const h = s.io.terminal_stream.handler.hotty.host orelse return;
++    const text = hotty_host_selected_text(h) orelse return;
++    setClipboards(s, clipboards, std.mem.span(text));
++}
++
++/// Surface's copy_to_clipboard when the terminal has no selection: the
++/// text selected in a surface, which stays selected (SPEC §11). False if
++/// none is, and the key then reaches the program (`performable`). The
++/// renderer mutex is held.
++pub fn copySelection(s: *Surface) bool {
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.copy_denied) {
++        hs.copy_denied = false;
++        return false;
++    }
++    const h = hs.host orelse return false;
++    const text = hotty_host_selected_text(h) orelse return false;
++    setClipboards(s, &.{.standard}, std.mem.span(text));
++    return true;
++}
++
++/// What a text field's cut and paste ask of the clipboard (SPEC §10.2),
++/// after a key, once the renderer lock is let go: a paste's request may
++/// complete at once, and takes the lock to type into the field.
++fn clipboard(s: *Surface) void {
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const cut, const paste = taken: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        defer hs.cut = null;
++        defer hs.paste_wanted = false;
++        break :taken .{ hs.cut, hs.paste_wanted };
++    };
++    if (cut) |c| {
++        defer hs.alloc.free(c);
++        setClipboards(s, &.{.standard}, c);
++    }
++    if (paste) _ = s.performBindingAction(.paste_from_clipboard) catch |err|
++        log.warn("hotty: a field's paste could not read the clipboard err={}", .{err});
++}
++
++/// Surface.completeClipboardPaste: while a text field has the keyboard,
++/// what the terminal pastes types into it, a field's paste and the
++/// terminal's own alike, and does not reach the program (SPEC §11). False
++/// when none has it: the terminal pastes to the program as usual.
++pub fn pasteInto(s: *Surface, data: []const u8) bool {
++    if (s.readonly or !holdsKeyboard(s)) return false;
++    var drew = false;
++    const took = took: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const h = hs.host orelse break :took false;
++        const fx = hs.effects();
++        const took = hotty_host_paste(h, data.ptr, data.len, &fx);
++        if (hs.render(&s.io.terminal)) hs.drew = true;
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    deliver(s, took or drew);
++    return took;
++}
++
++/// Surface.startClipboardRequest: a paste asks for text, not for kitty's
++/// paste event, while a surface has the keyboard, so that a text field can
++/// take it (SPEC §11).
++pub fn pastesText(s: *Surface) bool {
++    if (holdsKeyboard(s)) return true;
++    // A paste command (SPEC §10.6) reads the text too.
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    return s.io.terminal_stream.handler.hotty.paste_pending;
++}
++
++fn setClipboards(s: *Surface, clipboards: []const apprt.Clipboard, text: [:0]const u8) void {
++    const contents: []const apprt.ClipboardContent = &.{.{ .mime = "text/plain", .data = text }};
++    for (clipboards) |c| s.rt_surface.setClipboard(c, contents, false) catch |err| {
++        log.warn("error setting clipboard={} err={}", .{ c, err });
++    };
++}
++
++/// Whether the terminal has a selection on its cells: a copy key is then
++/// its own, as without HOTTY, kept from the surface holding the keyboard
++/// (SPEC §11).
++fn cellsSelect(s: *Surface) bool {
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    return s.io.terminal.screens.active.selection != null;
++}
++
++/// Whether a surface has a selection, which its keymap copies (SPEC §11).
++fn surfaceSelects(s: *Surface) bool {
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const h = s.io.terminal_stream.handler.hotty.host orelse return false;
++    return hotty_host_selected_text(h) != null;
++}
++
++/// The keys hottyterm binds copy_to_clipboard to on every platform
++/// (Config.zig), for the cells. On a surface's selection they are its
++/// keymap's, which binds them to copy by default (SPEC §10.2); the
++/// terminal's other copy keys and its menu copy whatever the keymap says.
++fn keymapCopyKey(p: *const Press) bool {
++    return std.mem.eql(u8, p.character, "ctrl+c") or std.mem.eql(u8, p.character, "super+c");
++}
++
++/// A key for the selection in a surface's document outside a text field,
++/// offered before the surface holding the keyboard and the terminal's
++/// shortcuts, keyboard or not (SPEC §11): true if its keymap copies with
++/// it, and the key goes no further.
++fn selectionCopy(s: *Surface, event: input.KeyEvent, p: *const Press) bool {
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const h = hs.host orelse return false;
++    var text: ?[*:0]const u8 = null;
++    if (hotty_host_copy_key(h, namePtr(p.physical), p.physical.len, namePtr(p.character), p.character.len, &text) != 1) return false;
++    setClipboards(s, &.{.standard}, std.mem.span(text orelse return false));
++    hs.held_keys.insert(event.key);
++    return true;
++}
++
+ /// The OSC 8 gesture: Ctrl (Cmd on macOS) held, or with `hotty-link-click
+ /// = plain` no modifier, and Ghostty's link-osc8 on. Shift may be held
+ /// too: a surface never reports the mouse, so shift has nothing to
+@@ -1495,6 +1918,17 @@ pub fn plainLinkClick(s: *Surface, mods: input.Mods) bool {
+         mods.binding().equal(.{});
+ }
+ 
++/// Surface.handleMessage, for the program's pointer shape (OSC 22): whether
++/// a surface is hovered. Its document's shape is then shown (SPEC §9), and
++/// the program's, kept in terminal.mouse_shape, is shown when the pointer
++/// leaves the surface (`shapeChange`). The program sees no motion over a
++/// surface, so the shape it sends then is for where it saw the pointer last.
++pub fn surfaceHovered(s: *Surface) bool {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    return s.io.terminal_stream.handler.hotty.hover_len > 0;
++}
++
+ /// Shows the pointer's shape and the link preview that changed.
+ fn apply(s: *Surface, shape: ?terminal.MouseShape, preview: ?[:0]const u8) void {
+     // The pointer shows what the surface under it asks for (SPEC §9).
+@@ -1610,6 +2044,7 @@ pub fn surfaceButton(s: *Surface, action: input.MouseButtonState, button: input.
+         hs.program_hold = programHolds(hs.program_hold, first, false, any_down);
+         return false;
+     };
++    if (button == .right and secondaryButton(s, action, pos, mods)) return true;
+     const was = hs.program_hold;
+     const alt = altPress(action, first, mods);
+     const took = button == .left and !alt and pointerAt(s, if (action == .press) .down else .up, pos, mods);
+@@ -1621,6 +2056,91 @@ pub fn surfaceButton(s: *Surface, action: input.MouseButtonState, button: input.
+     return took;
+ }
+ 
++/// Surface.mouseButtonCallback, for a secondary press it leaves unconsumed:
++/// the apprt opens its context menu, and the menu takes the release (GTK's
++/// popover grabs the pointer, AppKit's menu tracks it), so no release
++/// follows. The press `surfaceButton` saw is over: Ghostty's state of the
++/// button is released, and the program no longer holds the pointer for a
++/// gesture that has no end. Left as it was, `program_hold` stayed true
++/// after the menu, and every later pointer event, a click, a hover or the
++/// wheel, was the program's, not the surface's: a surface that had
++/// opened the menu was dead until the next secondary release.
++pub fn menuPress(s: *Surface, button: input.MouseButton, action: input.MouseButtonState) void {
++    if (button != .right or action != .press) return;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    hs.program_hold = menuTakesRelease(&s.mouse.click_state, hs.program_hold);
++}
++
++/// `menuPress`: releases the secondary button in `states`, and says whether
++/// the program still holds the pointer, which it does only for a gesture
++/// another button began and has not ended.
++fn menuTakesRelease(states: []input.MouseButtonState, held: bool) bool {
++    states[@intFromEnum(input.MouseButton.right)] = .release;
++    for (states) |st| if (st == .press) return held;
++    return false;
++}
++
++test "menuTakesRelease" {
++    const t = std.testing;
++    const right = @intFromEnum(input.MouseButton.right);
++    const left = @intFromEnum(input.MouseButton.left);
++    var states: [input.MouseButton.max + 1]input.MouseButtonState = @splat(.release);
++    // A secondary press the program holds the pointer for (nothing took it,
++    // `programHolds`), whose menu takes the release: the hold ends with it.
++    states[right] = .press;
++    try t.expect(!menuTakesRelease(&states, true));
++    try t.expectEqual(input.MouseButtonState.release, states[right]);
++    // A press the program did not hold stays so.
++    states[right] = .press;
++    try t.expect(!menuTakesRelease(&states, false));
++    // A left press still down began a gesture of its own: the hold is its.
++    states[right] = .press;
++    states[left] = .press;
++    try t.expect(menuTakesRelease(&states, true));
++    try t.expectEqual(input.MouseButtonState.release, states[right]);
++    try t.expectEqual(input.MouseButtonState.press, states[left]);
++    states[right] = .press;
++    try t.expect(!menuTakesRelease(&states, false));
++}
++
++/// Surface.mouseButtonCallback, for the secondary button (SPEC §9): a press
++/// on an element that takes it is the surface's, and so is the release after
++/// it. Neither reaches the program or `right-click-action`, and Ghostty's
++/// own state of the button is as if it had not been pressed. A press no
++/// surface takes goes on as Ghostty would have it: Shift's menu, Alt's
++/// report, `right-click-action`.
++fn secondaryButton(s: *Surface, action: input.MouseButtonState, pos: apprt.CursorPos, mods: input.Mods) bool {
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    var drew = false;
++    const took = took: {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const took = switch (action) {
++            .press => hs.secondaryPress(&s.io.terminal, tp.x, tp.y, hostMods(mods)),
++            .release => rel: {
++                const was = hs.secondary_down;
++                hs.secondary_down = false;
++                break :rel was;
++            },
++        };
++        drew = hs.drew;
++        hs.drew = false;
++        break :took took;
++    };
++    if (took) s.mouse.click_state[@intFromEnum(input.MouseButton.right)] = .release;
++    deliver(s, took or drew);
++    return took;
++}
++
++/// The GTK apprt took a touch that began over a surface for a long press,
++/// with the finger at `pos` (SPEC §9.1). The apprt has no modifiers for it:
++/// those are the keyboard's last. True if the surface took it.
++pub fn surfaceLongPress(s: *Surface, pos: apprt.CursorPos) bool {
++    return surfaceTouch(s, .long_press, pos, s.mouse.mods) == .taken;
++}
++
+ /// The apprt's count of the press it is about to hand over in a run of
+ /// clicks (GTK's n_press): the platform's, by the user's own settings,
+ /// which a click on a surface carries (SPEC §9). An apprt that hands none
+@@ -1691,7 +2211,9 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+ /// every phase of every touch here, and does with it what the result says
+ /// (`Touch`). Over a surface, hotty-blitz decides whether the touch drags
+ /// (SPEC §9.1), so its taps never reach Surface.mouseButtonCallback, and its
+-/// moves reach Surface.scrollCallback only once it pans.
++/// moves reach Surface.scrollCallback only once it pans. So it does in an
++/// area of the program's on the cells (§9.6), where a drag or a tap is the
++/// mouse's primary button, reported here (`touchMouse`).
+ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods: input.Mods) Touch {
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+     const tp = coord.convert(.terminal, s.size).terminal;
+@@ -1704,9 +2226,12 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+         // (hotty-focus-click = focus), is the terminal's.
+         if (phase == .down and !s.focused and s.config.hotty_focus_click == .focus) {
+             hs.touch_len = 0;
++            hs.touch_cells = false;
+             break :r .cells;
+         }
+-        const r = hs.touch(&s.io.terminal, phase, tp.x, tp.y, hostMods(mods));
++        const reports = s.config.mouse_reporting and s.io.terminal.flags.mouse_event != .none;
++        const r = hs.touch(&s.io.terminal, phase, tp.x, tp.y, hostMods(mods), reports);
++        touchMouse(s, hs);
+         drew = hs.drew;
+         hs.drew = false;
+         break :r r;
+@@ -1715,16 +2240,59 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+     return r;
+ }
+ 
++/// The reports of the mouse that a finger in the program's area made
++/// (SPEC §9.6), as Ghostty reports the mouse's (Surface.mouseReport): in
++/// the program's mode and encoding, the primary button held from the press
++/// to the release, so its moves report as a drag. Nothing is selected, and
++/// a press drops the selection, as a reported press does. Shift is left
++/// out unless Ghostty would report a press with it (`mouse-shift-capture`,
++/// or the program asking): without that, Shift and a press select. A
++/// report the program no longer reads the mouse for is not made; the
++/// button is still let go. Under the renderer lock.
++fn touchMouse(s: *Surface, hs: *Hotty) void {
++    defer hs.mouse_len = 0;
++    const left = &s.mouse.click_state[@intFromEnum(input.MouseButton.left)];
++    const shift = s.mouseShiftCapture(false);
++    for (hs.mouse[0..hs.mouse_len]) |m| {
++        const action: input.MouseAction = switch (m.kind) {
++            1 => .press,
++            2 => .release,
++            else => .motion,
++        };
++        switch (action) {
++            .press => left.* = .press,
++            .release => left.* = .release,
++            .motion => {},
++        }
++        if (!s.config.mouse_reporting or s.io.terminal.flags.mouse_event == .none) continue;
++        if (action == .press) s.setSelection(null) catch {};
++        const at = (rendererpkg.Coordinate{ .terminal = .{ .x = m.x, .y = m.y } }).convert(.surface, s.size).surface;
++        var mods = modsOf(m.mods);
++        if (!shift) mods.shift = false;
++        s.mouseReport(.left, action, mods, .{ .x = @floatCast(at.x), .y = @floatCast(at.y) });
++    }
++}
++
++/// The keys `hostMods` wrote.
++fn modsOf(bits: u32) input.Mods {
++    return .{ .shift = bits & 1 != 0, .ctrl = bits & 2 != 0, .alt = bits & 4 != 0, .super = bits & 8 != 0 };
++}
++
+ /// Surface.keyCallback, before the terminal's shortcuts: the surface holding
+ /// the keyboard is offered a key that types no text as the user pressed it,
+-/// named from the key event (SPEC §10.4), so Shift+Home selects in a field
+-/// rather than scrolling the terminal, and Command+ArrowLeft goes to the
++/// named from the key event (SPEC §10.4), so shift+home selects in a field
++/// rather than scrolling the terminal, and super+arrow_left goes to the
+ /// line's start rather than becoming the 0x01 a binding writes. A key it
+ /// does not use goes on to the shortcuts, and then to surfaceKey. A release
+-/// goes where its press went.
++/// goes where its press went. A modifier tapped alone is offered on its
++/// release (`modifierKey`).
+ pub fn surfaceKeyPressed(s: *Surface, event: input.KeyEvent) bool {
+     if (s.readonly) return false;
++    if (holdForPaste(s, event)) return true;
+     const hs = &s.io.terminal_stream.handler.hotty;
++    if (event.key.modifier()) return modifierKey(s, event);
++    // Another key pressed makes a modifier held a chord's, not a tap.
++    if (event.action == .press) hs.tap_key = null;
+     if (event.action == .release) {
+         s.renderer_state.mutex.lockUncancelable(global.io());
+         defer s.renderer_state.mutex.unlock(global.io());
+@@ -1732,9 +2300,18 @@ pub fn surfaceKeyPressed(s: *Surface, event: input.KeyEvent) bool {
+         hs.held_keys.remove(event.key);
+         return true;
+     }
+-    var buf: [64]u8 = undefined;
+-    const name = pressedName(event, &buf) orelse return false;
+-    if (reserved(s, event) or !holdsKeyboard(s)) return false;
++    var press: Press = .{};
++    cellsKey(s, event);
++    if (!press.name(event, false)) return false;
++    const name = &press;
++    hs.copy_denied = false;
++    if (reserved(s, event)) return false;
++    if (selectionCopy(s, event, name)) return true;
++    if (!holdsKeyboard(s)) {
++        if (editCommand(s, event, name)) return true;
++        hs.copy_denied = keymapCopyKey(name);
++        return false;
++    }
+     var drew = false;
+     const used = used: {
+         s.renderer_state.mutex.lockUncancelable(global.io());
+@@ -1746,7 +2323,161 @@ pub fn surfaceKeyPressed(s: *Surface, event: input.KeyEvent) bool {
+         break :used used;
+     };
+     deliver(s, used or drew);
+-    return used;
++    clipboard(s);
++    if (used) return true;
++    if (editCommand(s, event, name)) return true;
++    hs.copy_denied = keymapCopyKey(name);
++    return false;
++}
++
++/// A key of an edit command the program took (SPEC §10.6) reaches it as
++/// the event `command`, with its key, in place of its bytes, and so does
++/// each of its repeats; its release goes nowhere. A copy while the cells
++/// have a selection copies it instead, as the terminal's own copy does,
++/// and a paste reads the clipboard first (`commandPaste`). True if the key
++/// was one. The command's key is the one name its bytes would carry: the
++/// press's character, and its physical key only when it has no character
++/// (SPEC §10.6).
++fn editCommand(s: *Surface, event: input.KeyEvent, p: *const Press) bool {
++    const name = p.only();
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const command = command: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const h = hs.host orelse return false;
++        const c = hotty_host_edit_command(h, namePtr(p.physical), p.physical.len, namePtr(p.character), p.character.len) orelse return false;
++        if (!hs.takes(&s.io.terminal, std.mem.span(c))) return false;
++        hs.held_keys.insert(event.key);
++        break :command c;
++    };
++    if (std.mem.eql(u8, std.mem.span(command), "copy") and cellsSelect(s)) {
++        _ = s.performBindingAction(.{ .copy_to_clipboard = .default }) catch {};
++        return true;
++    }
++    if (std.mem.eql(u8, std.mem.span(command), "paste")) {
++        {
++            s.renderer_state.mutex.lockUncancelable(global.io());
++            defer s.renderer_state.mutex.unlock(global.io());
++            const n = @min(name.len, hs.paste_key.len);
++            @memcpy(hs.paste_key[0..n], name[0..n]);
++            hs.paste_key_len = n;
++            hs.paste_pending = true;
++            hs.paste_abandoned = false;
++            hs.paste_since = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++        }
++        const started = s.performBindingAction(.paste_from_clipboard) catch false;
++        // Nothing to read: the paste goes without text.
++        if (!started) _ = commandPaste(s, "");
++        return true;
++    }
++    {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const fx = hs.effects();
++        hotty_host_command(command, name.ptr, name.len, null, 0, &fx);
++    }
++    deliver(s, false);
++    return true;
++}
++
++/// Surface.completeClipboardPaste: the clipboard a paste command waited
++/// for (SPEC §10.6) goes to the program with the command, as its text, and
++/// none when it holds none. False when no paste command waits.
++pub fn commandPaste(s: *Surface, data: []const u8) bool {
++    {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        if (hs.paste_abandoned) {
++            // It went without text already; a paste of the terminal's own,
++            // later, goes on.
++            hs.paste_abandoned = false;
++            const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++            if (now - hs.paste_since < paste_late_ms * std.time.ns_per_ms) return true;
++        }
++        if (!hs.paste_pending) return false;
++        hs.paste_pending = false;
++        const fx = hs.effects();
++        const text: ?[*]const u8 = if (data.len > 0) data.ptr else null;
++        hotty_host_command("paste", &hs.paste_key, hs.paste_key_len, text, data.len, &fx);
++    }
++    deliver(s, false);
++    releaseHeld(s);
++    return true;
++}
++
++/// How long a paste command waits for the clipboard before it goes without
++/// text (`holdForPaste`): a read that fails never completes.
++const paste_wait_ms = 2000;
++/// How late a clipboard read that a paste command gave up on may still
++/// come, and be dropped.
++const paste_late_ms = 10_000;
++
++/// A key while a paste command waits for the clipboard (SPEC §10.6) waits
++/// too, so that it reaches the program after the paste, as it was typed.
++/// Once the paste has waited `paste_wait_ms`, it goes without text, the
++/// keys held go on, and so does this one.
++fn holdForPaste(s: *Surface, event: input.KeyEvent) bool {
++    {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        if (!hs.paste_pending) return false;
++        const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++        if (now - hs.paste_since < paste_wait_ms * std.time.ns_per_ms) {
++            if (hs.paste_held_len < hs.paste_held.len) {
++                const h = &hs.paste_held[hs.paste_held_len];
++                const n = @min(event.utf8.len, h.text.len);
++                @memcpy(h.text[0..n], event.utf8[0..n]);
++                h.len = @intCast(n);
++                h.event = event;
++                hs.paste_held_len += 1;
++            } else log.warn("a key dropped while a paste command waits", .{});
++            return true;
++        }
++    }
++    _ = commandPaste(s, "");
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    s.io.terminal_stream.handler.hotty.paste_abandoned = true;
++    return false;
++}
++
++/// The keys held while a paste command waited go on, in order, as if typed
++/// now. One that is another paste command's holds those after it again.
++fn releaseHeld(s: *Surface) void {
++    var held: [64]Hotty.HeldKey = undefined;
++    const n = n: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const n = hs.paste_held_len;
++        @memcpy(held[0..n], hs.paste_held[0..n]);
++        hs.paste_held_len = 0;
++        break :n n;
++    };
++    for (held[0..n]) |*h| {
++        var event = h.event;
++        event.utf8 = h.text[0..h.len];
++        _ = s.keyCallback(event) catch |err| log.warn("a held key failed err={}", .{err});
++    }
++}
++
++/// A key pressed while the cells have the keyboard and a menu shows: the
++/// program's hides on Escape and on a key it does not list (SPEC §10.6).
++/// The key goes on.
++fn cellsKey(s: *Surface, event: input.KeyEvent) void {
++    if (event.action == .release) return;
++    var press: Press = .{};
++    if (!press.name(event, true)) press.character = event.utf8;
++    if (press.physical.len == 0 and press.character.len == 0) return;
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (!hs.menu_shown or hs.hasKeyboard()) return;
++    const h = hs.host orelse return;
++    hotty_host_cells_key(h, namePtr(press.physical), press.physical.len, namePtr(press.character), press.character.len);
++    if (hotty_host_has_dirty(h) and hs.render(&s.io.terminal)) hs.drew = true;
+ }
+ 
+ /// Surface.keyEventIsBinding, which macOS asks before a key reaches
+@@ -1756,73 +2487,179 @@ pub fn surfaceKeyPressed(s: *Surface, event: input.KeyEvent) bool {
+ /// still does, if the surface does not use it.
+ pub fn bindingFlags(s: *Surface, event: input.KeyEvent, flags: input.Binding.Flags) input.Binding.Flags {
+     var f = flags;
+-    var buf: [64]u8 = undefined;
+-    if (!s.readonly and pressedName(event, &buf) != null and !reserved(s, event) and holdsKeyboard(s)) f.consumed = false;
++    var press: Press = .{};
++    if (!press.name(event, false)) return f;
++    if (!s.readonly and !reserved(s, event) and (holdsKeyboard(s) or surfaceSelects(s) or takesCommand(s, &press))) f.consumed = false;
+     return f;
+ }
+ 
+-/// The key `event` is, named as SPEC §10.4 writes it, from the key itself,
+-/// with the command key (Super) as Meta, if it types no text: a key that is
+-/// not a character, or a character with Control or Meta. Null for the
+-/// others, which a surface is offered only as bytes, and for a character
+-/// with Shift that is not a letter, which the event does not name.
+-fn pressedName(event: input.KeyEvent, buf: []u8) ?[]const u8 {
+-    if (event.composing or event.key.modifier()) return null;
+-    const m = event.mods;
+-    var w: std.Io.Writer = .fixed(buf);
+-    if (namedKey(event.key)) |key| {
+-        writeMods(&w, m.ctrl, m.alt, m.super, m.shift) catch return null;
+-        w.writeAll(key) catch return null;
+-        return w.buffered();
++/// Whether a key is one of an edit command the program took (SPEC
++/// §10.6).
++fn takesCommand(s: *Surface, p: *const Press) bool {
++    s.renderer_state.mutex.lockUncancelable(global.io());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const h = hs.host orelse return false;
++    const c = hotty_host_edit_command(h, namePtr(p.physical), p.physical.len, namePtr(p.character), p.character.len) orelse return false;
++    return hs.takes(&s.io.terminal, std.mem.span(c));
++}
++
++/// The two names of a key pressed (SPEC §10.4, myelin key names 0.1): its
++/// physical key and the character it types, each with the modifiers held,
++/// `super` being the command key. A key that is only physical (`enter`,
++/// `arrow_left`, `f5`) has no character.
++const Press = struct {
++    physical_buf: [64]u8 = undefined,
++    character_buf: [64]u8 = undefined,
++    physical: []const u8 = "",
++    character: []const u8 = "",
++
++    /// Names `event`, if it types no text: a key that is only physical, or
++    /// a key with Ctrl or Super; any key, if `typing`. False for the
++    /// others, which a surface is offered only as bytes, and for a
++    /// composing key and a modifier key (`modifierKey` names those). The
++    /// character is left out where the event does not tell it: a non-letter
++    /// with Shift whose text is not a character, and a letter beyond ASCII
++    /// with Shift.
++    fn name(p: *Press, event: input.KeyEvent, typing: bool) bool {
++        if (event.composing or event.key.modifier() or event.key == .unidentified) return false;
++        const m = event.mods;
++        const physical_only = event.key.codepoint() == null or switch (event.key) {
++            .tab, .enter, .numpad_enter, .backspace, .escape, .space => true,
++            else => false,
++        };
++        if (!typing and !physical_only and !m.ctrl and !m.super) return false;
++        if (!typing and event.key == .space and !m.ctrl and !m.super) return false;
++        var w: std.Io.Writer = .fixed(&p.physical_buf);
++        writeMods(&w, m, m.shift) catch return false;
++        w.writeAll(@tagName(event.key)) catch return false;
++        p.physical = w.buffered();
++        p.character = "";
++        if (physical_only) return true;
++        var cw: std.Io.Writer = .fixed(&p.character_buf);
++        if (writeCharacter(&cw, event)) p.character = cw.buffered() else |_| {}
++        return true;
++    }
++
++    /// The one name its bytes would carry: the character, else the only
++    /// name the press has (SPEC §10.6).
++    fn only(p: *const Press) []const u8 {
++        return if (p.character.len > 0) p.character else p.physical;
+     }
+-    if (!m.ctrl and !m.super) return null;
++};
++
++/// A name's pointer for hotty-blitz, which takes none as NULL.
++fn namePtr(name: []const u8) ?[*]const u8 {
++    return if (name.len == 0) null else name.ptr;
++}
++
++/// The character `event` types, as myelin key names §2.4 writes it: a
++/// letter small, with `shift` before it, and another character as Shift
++/// types it, without. Fails where it cannot tell.
++fn writeCharacter(w: *std.Io.Writer, event: input.KeyEvent) !void {
++    const m = event.mods;
+     var cp: u21 = event.unshifted_codepoint;
+-    if (cp == 0) cp = event.key.codepoint() orelse return null;
+-    if (cp < 0x20 or cp == 0x7f) return null;
+-    // Shift shows in the character: Control+A.
++    if (cp == 0) cp = event.key.codepoint() orelse return error.NoCharacter;
++    if (cp < 0x20 or cp == 0x7f) return error.NoCharacter;
++    var shift = false;
+     if (m.shift) {
+-        if (cp < 'a' or cp > 'z') return null;
+-        cp -= 'a' - 'A';
+-    }
+-    writeMods(&w, m.ctrl, m.alt, m.super, false) catch return null;
+-    if (cp == ' ') w.writeAll("Space") catch return null else w.print("{u}", .{cp}) catch return null;
+-    return w.buffered();
++        if (cp >= 'A' and cp <= 'Z') cp += 'a' - 'A';
++        if (cp >= 'a' and cp <= 'z') {
++            shift = true;
++        } else if (cp < 0x80) {
++            // Shift types another character: the event's text, if it has one.
++            cp = shiftedCharacter(event.utf8) orelse return error.NoCharacter;
++        } else return error.NoCharacter;
++    }
++    try writeMods(w, m, shift);
++    try w.print("{u}", .{cp});
+ }
+ 
+-fn writeMods(w: *std.Io.Writer, ctrl: bool, alt: bool, meta: bool, shift: bool) !void {
+-    if (ctrl) try w.writeAll("Control+");
+-    if (alt) try w.writeAll("Alt+");
+-    if (meta) try w.writeAll("Meta+");
+-    if (shift) try w.writeAll("Shift+");
++/// The one printable character `text` is, if it is one.
++fn shiftedCharacter(text: []const u8) ?u21 {
++    if (text.len == 0) return null;
++    const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return null;
++    if (n != text.len) return null;
++    const cp = std.unicode.utf8Decode(text) catch return null;
++    if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return null;
++    return cp;
+ }
+ 
+-/// The W3C key value of a key that is not a character.
+-fn namedKey(key: input.Key) ?[]const u8 {
+-    return switch (key) {
+-        .arrow_left, .numpad_left => "ArrowLeft",
+-        .arrow_right, .numpad_right => "ArrowRight",
+-        .arrow_up, .numpad_up => "ArrowUp",
+-        .arrow_down, .numpad_down => "ArrowDown",
+-        .home, .numpad_home => "Home",
+-        .end, .numpad_end => "End",
+-        .page_up, .numpad_page_up => "PageUp",
+-        .page_down, .numpad_page_down => "PageDown",
+-        .insert, .numpad_insert => "Insert",
+-        .delete, .numpad_delete => "Delete",
+-        .backspace, .numpad_backspace => "Backspace",
+-        .enter, .numpad_enter => "Enter",
+-        .tab => "Tab",
+-        .escape => "Escape",
+-        inline .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20, .f21, .f22, .f23, .f24 => |k| comptime k.w3c(),
+-        else => null,
++/// The modifiers held, as myelin key names §2.1 orders them: super, ctrl,
++/// alt, shift, each with its `+`. Shift only if `shift`: a character that
++/// Shift types already has it.
++fn writeMods(w: *std.Io.Writer, m: input.Mods, shift: bool) !void {
++    if (m.super) try w.writeAll("super+");
++    if (m.ctrl) try w.writeAll("ctrl+");
++    if (m.alt) try w.writeAll("alt+");
++    if (shift) try w.writeAll("shift+");
++}
++
++/// A modifier key, for surfaceKeyPressed: one tapped alone, with no other
++/// key pressed in between, is a key named on its release (SPEC §10.4), as
++/// its sided physical key and as the modifier key: `ctrl+shift_left` and
++/// `ctrl+shift`, with the modifiers held before it. A press starts a tap, a
++/// press of another key (`surfaceKeyPressed`) or a release of another
++/// modifier ends it. True if the surface used the tap.
++fn modifierKey(s: *Surface, event: input.KeyEvent) bool {
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const key = event.key;
++    switch (event.action) {
++        .press => {
++            var before = event.mods;
++            switch (key) {
++                .shift_left, .shift_right => before.shift = false,
++                .control_left, .control_right => before.ctrl = false,
++                .alt_left, .alt_right => before.alt = false,
++                .meta_left, .meta_right => before.super = false,
++                else => {},
++            }
++            hs.tap_key = key;
++            hs.tap_mods = before;
++            return false;
++        },
++        .repeat => return false,
++        .release => {},
++    }
++    const tapped = hs.tap_key orelse return false;
++    hs.tap_key = null;
++    if (tapped != key) return false;
++    if (!holdsKeyboard(s)) return false;
++    var press: Press = .{};
++    var w: std.Io.Writer = .fixed(&press.physical_buf);
++    var cw: std.Io.Writer = .fixed(&press.character_buf);
++    writeMods(&w, hs.tap_mods, false) catch return false;
++    writeMods(&cw, hs.tap_mods, false) catch return false;
++    // A modifier key's own modifier is not among those before it.
++    w.writeAll(@tagName(key)) catch return false;
++    cw.writeAll(switch (key) {
++        .shift_left, .shift_right => "shift",
++        .control_left, .control_right => "ctrl",
++        .alt_left, .alt_right => "alt",
++        else => "super",
++    }) catch return false;
++    press.physical = w.buffered();
++    press.character = cw.buffered();
++    var drew = false;
++    const used = used: {
++        s.renderer_state.mutex.lockUncancelable(global.io());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const used = hs.keyPressed(&s.io.terminal, &press);
++        drew = hs.drew;
++        hs.drew = false;
++        break :used used;
+     };
++    deliver(s, used or drew);
++    clipboard(s);
++    return used;
+ }
+ 
+ /// The keys hottyterm keeps from a surface (SPEC §10.4 lets a host keep
+ /// some): every key while a key sequence or a key table is under way, a key
+ /// that starts a sequence, and a key bound to what a browser keeps too:
+ /// opening windows and splits, closing them, quitting, full screen, the
+-/// config, key tables. hottyterm has no tabs.
++/// config, key tables; and a copy key while something is selected (SPEC
++/// §11). hottyterm has no tabs.
+ fn reserved(s: *Surface, event: input.KeyEvent) bool {
+     if (s.keyboard.sequence_set != null or s.keyboard.table_stack.items.len > 0) return true;
+     const entry = s.config.keybind.set.getEvent(event) orelse return false;
+@@ -1844,6 +2681,7 @@ fn reserved(s: *Surface, event: input.KeyEvent) bool {
+         .activate_key_table,
+         .activate_key_table_once,
+         => return true,
++        .copy_to_clipboard => if (cellsSelect(s)) return true,
+         else => {},
+     };
+     return false;
+@@ -1860,6 +2698,7 @@ fn reserved(s: *Surface, event: input.KeyEvent) bool {
+ pub fn surfaceKey(s: *Surface, event: input.KeyEvent) bool {
+     if (s.readonly) return false;
+     const hs = &s.io.terminal_stream.handler.hotty;
++    hs.copy_denied = false;
+     // Encoding takes the renderer lock itself.
+     var buf: [1024]u8 = undefined;
+     const bytes = if (event.action == .release or !holdsKeyboard(s)) "" else encodeKey(s, event, &buf);
+@@ -1879,13 +2718,14 @@ pub fn surfaceKey(s: *Surface, event: input.KeyEvent) bool {
+         break :consumed used;
+     };
+     deliver(s, consumed or drew);
++    clipboard(s);
+     return consumed;
+ }
+ 
+ /// Surface.performBindingAction: what a binding writes to the pty (`text:`,
+ /// `csi:`, `esc:`, `cursor_key`) goes to the surface holding the keyboard
+ /// first, as the keys the program would read in it (SPEC §10.4). Ghostty's
+-/// macOS Cmd+Left writes 0x01, which a field's keymap reads as Control+a.
++/// macOS Cmd+Left writes 0x01, which a field's keymap reads as ctrl+a.
+ /// True if the surface used any of it: the binding then writes nothing, and
+ /// the keys it did not use reach the program as replies.
+ pub fn surfaceBindingBytes(s: *Surface, bytes: []const u8) bool {
+@@ -1901,6 +2741,7 @@ pub fn surfaceBindingBytes(s: *Surface, bytes: []const u8) bool {
+         break :used used;
+     };
+     deliver(s, used or drew);
++    clipboard(s);
+     return used;
+ }
+ 
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 4a323a040..633bf5309 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -713,14 +713,17 @@ pub const StreamHandler = struct {
+ 
+             .alt_screen_legacy => {
+                 try self.terminal.switchScreenMode(.@"47", enabled);
++                self.hotty.syncScreen(self.terminal); // hottyterm
+             },
+ 
+             .alt_screen => {
+                 try self.terminal.switchScreenMode(.@"1047", enabled);
++                self.hotty.syncScreen(self.terminal); // hottyterm
+             },
+ 
+             .alt_screen_save_cursor_clear_enter => {
+                 try self.terminal.switchScreenMode(.@"1049", enabled);
++                self.hotty.syncScreen(self.terminal); // hottyterm
+             },
+ 
+             // Mode 1048 is xterm's conditional save cursor depending

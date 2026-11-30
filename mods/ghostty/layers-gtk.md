@@ -1,6 +1,6 @@
 ---
 title: "GTK composites hotty layers as GL textures"
-patch: 0071-gtk-hotty-layers-are-GL-textures-over-the-terminal-s.patch
+patch: 0031-gtk-hotty-layers-are-GL-textures-over-the-terminal-s.patch
 upstream-fit: no
 ---
 
@@ -10,16 +10,13 @@ placement. A layer's texture is one of up to three GL textures in a
 context shared with GTK's. The next one is brought up to date from the
 newest on the GPU (`glCopyImageSubData`), only the rectangles that changed
 are uploaded (`glTexSubImage2D`), and GTK waits on a fence. Without GL, a
-layer is a memory texture.
+layer is a memory texture. A layer shown at its own size is appended as a
+plain texture, as the terminal's frame is, so at a fractional scale GTK
+doesn't resample it through an offscreen.
 
 **Why we carry it:** GTK 4.24's GL renderer uploads a memory texture
-whole, even with an update region (measured: no difference), so the
-layers upload their own changes. On a 3440×1440 144 Hz output, a plx-like
-page went from about 14% CPU to 9%, and terminal frames from about 330 a
-second to 2.
+whole, even with an update region, so the layers upload their own
+changes; and layers came out blurred at a fractional scale while the text
+stayed sharp.
 
-Layers blend in sRGB, as browsers do, where Ghostty's Linux renderer
-blends in linear light, so translucent surfaces over the text look a
-little darker than before.
-
-**For upstream:** no, it composites hotty's layers (`layers.md`).
+**For upstream:** no. It composites hotty's layers.

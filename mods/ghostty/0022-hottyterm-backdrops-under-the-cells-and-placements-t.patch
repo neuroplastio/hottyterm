@@ -1,0 +1,1097 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 22/34] hottyterm: backdrops under the cells, and placements
+ that last
+
+This is, in order:
+
+hottyterm: a backdrop placement is drawn under the cells (V6-06)
+
+hotty 0.6's V6-06: a placement with b=1 is a backdrop. hotty-blitz reads
+the key, lists the feature `backdrop` once the terminal says it draws
+them (hotty_host_set_backdrops), and passes each placement's backdrop to
+the place callback. hottyterm draws one where kitty graphics draws an
+image whose z is below INT32_MIN/2: after the window's background and
+before the cells' (Ghostty's kitty_below_bg layer). A cell with the
+default background is transparent over it, and any other background, the
+text and the cursor cover it. Backdrops stack among themselves by z and
+creation, under every other placement, and take no pointer: the hit test
+leaves them out, so a press reaches the cells.
+
+All of it is in src/termio/hotty.zig; no upstream file changes. It needs
+hotty-blitz with V6-06 (its place callback carries the backdrop).
+
+hottyterm: a backdrop bleeds to the window's edges (V6-06)
+
+A backdrop that reaches an edge of the grid goes on to the window's edge,
+over the padding and the pixels left over when the window isn't a whole
+number of cells. Without it, a program that cards its panes on a
+backdrop the size of the screen still shows the terminal's background in
+a strip along the bottom and the right: at 1.6 in a 2874x1845 window,
+55 rows of 33 pixels and 191 columns of 15 leave 30 pixels below the
+grid and 9 to its right, whatever the backdrop draws.
+
+The strips are the backdrop's outermost pixels: past each edge it
+reaches, a quad sampling the middle of its last row or column, and in a
+corner its corner pixel, so they are those pixels' colour exactly. Only
+hotty backdrops bleed: a surface's image (hotty's image ids) below
+kitty's line for images under the backgrounds. A program's own kitty
+image there draws as before. A cell that paints its background still
+covers the padding beside it with window-padding-color = extend, since
+the cells' backgrounds draw after.
+
+hottyterm: the host hears of a placement the terminal removed (SPEC 5.4)
+
+A placement can go without the program removing it (SPEC 5.4): the line
+it was placed on leaves the scrollback, or an erase or an eviction takes
+its image. prune() forgot such a placement but left hotty-blitz with the
+surface placed: a surface that had the keyboard kept it off screen, and
+a backdrop stayed one, though hotty 0.6 makes b=1 the placement's.
+
+- prune() now asks what became of each placement (fate). Gone with its
+  image (an erase, an eviction): forgotten, as before. The placement
+  gone and the image kept, which is what a line leaving the scrollback
+  does to a kitty placement: hidden, as a=hide hides, so placing it
+  again sends no pixels. Before, this went unnoticed until the image
+  went too. Left behind on the alternate screen: deleted with a=del, as
+  before.
+- Each that was placed and stays a surface is unplaced in the host
+  (hotty_host_unplaced, hotty-blitz 0.6.0): the keyboard goes back to
+  the terminal, with a blur the program hears now, a drag ends, and it
+  is no backdrop until a placement makes it one.
+- deleteSurface() drops only what the host answered to its own a=del,
+  not replies collected before it.
+- A test, "Hotty.fate", covers each case.
+
+Only src/termio/hotty.zig changes: no line in an upstream file.
+
+hottyterm: a placed surface's image is never evicted
+
+Each hotty surface is a kitty image in its screen's image storage.
+Past image-storage-limit (320 MB a screen by default), the storage
+evicted the oldest images first, and those are the static surfaces: a
+focus ring, a dock, a tool at rest. prune then forgot the surface and
+told hotty-blitz it was unplaced (SPEC 5.4), but the program had not
+asked for that and nothing made it place the surface again, so the
+surface stayed blank until a restart. A workspace manager with many
+surfaces hit it after a while.
+
+A placed surface's image is now kept (Image.evictable = false, the
+previous patch): other kitty images go first, and a hotty image never
+does. It still counts toward the limit. Nothing else bounds what
+surfaces take: hotty-blitz takes a surface up to 1000 by 1000 cells and
+any number of them, and SPEC 13 names no surface limit it enforces. So
+past the limit, with only surfaces left, a new image or surface fails
+as one over the limit does. A hidden surface's image may go: it only
+saves sending pixels, and showing the surface again draws it anew.
+
+The other ways a surface's image goes without the program asking (an
+erase, a delete by another program, Cmd+K, RIS, the limit set to 0)
+still follow SPEC 5.4 as before (prune, unplaced, reset).
+
+Lines added to upstream files: none (hotty.zig only). Test: a placed
+surface's image stays while a program's images make room for each
+other, and goes once hidden (Hotty.keepImage).
+
+hottyterm: a program's kitty delete leaves surfaces alone (SPEC 5.4)
+
+Every hotty surface is a kitty image in the screen's image storage, its
+id in hotty's range. A kitty delete from a program took those too: plx,
+relaying its panes' kitty images, sends a=d before placing them again,
+and each time every surface lost its placement, was unplaced and was
+placed again by plx. The hotty UI flashed away and back whenever a pane
+showed a picture. SPEC 5.4 lists what removes a placement, and a
+program's kitty command is not among them.
+
+- The stream's kitty graphics command goes through Hotty.kittyGraphics.
+  A delete, by any selector, runs with the active screen's surface
+  images and their placements set aside, and puts them back unchanged:
+  no allocation on the way back (a removal returns its slot to the map's
+  free count and a delete only removes), tracked pins kept, total_bytes
+  untouched. A program's own images go exactly as before.
+- A transmit, placement or animation command naming a surface's image
+  id, or placing relative to one, is refused with EINVAL (a query is let
+  through). hotty.zig's own commands still go straight to the terminal,
+  and so do the terminal's own erases, Cmd+K, scrollback pruning and RIS.
+- A test, "Hotty.kittyGraphics", covers a=d, a=d,d=A, a delete by the
+  surface's id and by a range over it, and a refused a=p.
+
+Upstream files: 1 line changed in src/termio/stream_handler.zig (the
+call in apcEnd), 0 added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/renderer/generic.zig      |  14 ++
+ src/renderer/image.zig        | 254 ++++++++++++++++---
+ src/termio/hotty.zig          | 453 +++++++++++++++++++++++++++++++---
+ src/termio/stream_handler.zig |   2 +-
+ 4 files changed, 653 insertions(+), 70 deletions(-)
+
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 7dda82a5e..6738f4661 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -1958,6 +1958,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+ 
+                 // Then we draw any kitty images that need
+                 // to be behind text AND cell backgrounds.
++                // hottyterm: a hotty backdrop among them bleeds to the
++                // window's edges (image.State.Bleed), which are here in
++                // pixels from the grid's top left, as the projection puts
++                // the grid's top left at the padding's.
++                self.images.bleed = .{
++                    .cell_width = @floatFromInt(self.grid_metrics.cell_width),
++                    .cell_height = @floatFromInt(self.grid_metrics.cell_height),
++                    .grid_width = @floatFromInt(@as(u32, self.cells.size.columns) * self.grid_metrics.cell_width),
++                    .grid_height = @floatFromInt(@as(u32, self.cells.size.rows) * self.grid_metrics.cell_height),
++                    .left = -@as(f32, @floatFromInt(self.size.padding.left)),
++                    .top = -@as(f32, @floatFromInt(self.size.padding.top)),
++                    .right = @as(f32, @floatFromInt(self.size.screen.width)) - @as(f32, @floatFromInt(self.size.padding.left)),
++                    .bottom = @as(f32, @floatFromInt(self.size.screen.height)) - @as(f32, @floatFromInt(self.size.padding.top)),
++                };
+                 self.images.draw(
+                     &self.api,
+                     self.shaders.pipelines.image,
+diff --git a/src/renderer/image.zig b/src/renderer/image.zig
+index 8b21eb06e..621d92b1c 100644
+--- a/src/renderer/image.zig
++++ b/src/renderer/image.zig
+@@ -9,6 +9,7 @@ const Renderer = @import("../renderer.zig").Renderer;
+ const GraphicsAPI = Renderer.API;
+ const Texture = GraphicsAPI.Texture;
+ const Overlay = @import("Overlay.zig");
++const hotty = @import("../termio/hotty.zig");
+ 
+ const log = std.log.scoped(.renderer_image);
+ 
+@@ -47,6 +48,27 @@ pub const State = struct {
+     /// Overlays
+     overlay_placements: std.ArrayList(Placement),
+ 
++    /// hottyterm: where a backdrop bleeds to, set before each draw.
++    bleed: Bleed = .{},
++
++    /// hottyterm: a hotty backdrop (hotty 0.6's V6-06, a draft) that
++    /// reaches an edge of the grid goes on to the window's edge, over the
++    /// padding and the pixels left over when the window isn't a whole
++    /// number of cells, so that no strip of the window shows the
++    /// terminal's background where no cell paints it. The window's edges
++    /// here are in pixels from the grid's top left, as the image shader
++    /// places images.
++    pub const Bleed = struct {
++        cell_width: f32 = 0,
++        cell_height: f32 = 0,
++        grid_width: f32 = 0,
++        grid_height: f32 = 0,
++        left: f32 = 0,
++        top: f32 = 0,
++        right: f32 = 0,
++        bottom: f32 = 0,
++    };
++
+     pub const empty: State = .{
+         .images = .empty,
+         .kitty_placements = .empty,
+@@ -148,49 +170,120 @@ pub const State = struct {
+                 },
+             };
+ 
+-            // Create our vertex buffer, which is always exactly one item.
+-            // future(mitchellh): we can group rendering multiple instances of a single image
+-            var buf = GraphicsAPI.Buffer(GraphicsAPI.shaders.Image).initFill(
+-                api.imageBufferOptions(),
+-                &.{.{
+-                    .grid_pos = .{
+-                        @as(f32, @floatFromInt(p.x)),
+-                        @as(f32, @floatFromInt(p.y)),
+-                    },
++            drawQuad(api, pipeline, pass, texture, .{
++                .grid_pos = .{
++                    @as(f32, @floatFromInt(p.x)),
++                    @as(f32, @floatFromInt(p.y)),
++                },
+ 
+-                    .cell_offset = .{
+-                        @as(f32, @floatFromInt(p.cell_offset_x)),
+-                        @as(f32, @floatFromInt(p.cell_offset_y)),
+-                    },
++                .cell_offset = .{
++                    @as(f32, @floatFromInt(p.cell_offset_x)),
++                    @as(f32, @floatFromInt(p.cell_offset_y)),
++                },
+ 
+-                    .source_rect = .{
+-                        @as(f32, @floatFromInt(p.source_x)),
+-                        @as(f32, @floatFromInt(p.source_y)),
+-                        @as(f32, @floatFromInt(p.source_width)),
+-                        @as(f32, @floatFromInt(p.source_height)),
+-                    },
++                .source_rect = .{
++                    @as(f32, @floatFromInt(p.source_x)),
++                    @as(f32, @floatFromInt(p.source_y)),
++                    @as(f32, @floatFromInt(p.source_width)),
++                    @as(f32, @floatFromInt(p.source_height)),
++                },
+ 
+-                    .dest_size = .{
+-                        @as(f32, @floatFromInt(p.width)),
+-                        @as(f32, @floatFromInt(p.height)),
+-                    },
+-                }},
+-            ) catch |err| {
+-                log.warn("error creating image vertex buffer err={}", .{err});
+-                continue;
+-            };
+-            defer buf.deinit();
+-
+-            pass.step(.{
+-                .pipeline = pipeline,
+-                .buffers = &.{buf.buffer},
+-                .textures = &.{texture},
+-                .draw = .{
+-                    .type = .triangle_strip,
+-                    .vertex_count = 4,
++                .dest_size = .{
++                    @as(f32, @floatFromInt(p.width)),
++                    @as(f32, @floatFromInt(p.height)),
+                 },
+             });
++
++            // hottyterm: a backdrop goes on past the grid (Bleed).
++            if (placement_type == .kitty_below_bg and p.backdrop) {
++                for (bleedQuads(self.bleed, p)) |q| {
++                    if (q) |quad| drawQuad(api, pipeline, pass, texture, quad);
++                }
++            }
++        }
++    }
++
++    /// Draws one image quad.
++    fn drawQuad(
++        api: *GraphicsAPI,
++        pipeline: GraphicsAPI.Pipeline,
++        pass: *GraphicsAPI.RenderPass,
++        texture: Texture,
++        quad: GraphicsAPI.shaders.Image,
++    ) void {
++        // Create our vertex buffer, which is always exactly one item.
++        // future(mitchellh): we can group rendering multiple instances of a single image
++        var buf = GraphicsAPI.Buffer(GraphicsAPI.shaders.Image).initFill(
++            api.imageBufferOptions(),
++            &.{quad},
++        ) catch |err| {
++            log.warn("error creating image vertex buffer err={}", .{err});
++            return;
++        };
++        defer buf.deinit();
++
++        pass.step(.{
++            .pipeline = pipeline,
++            .buffers = &.{buf.buffer},
++            .textures = &.{texture},
++            .draw = .{
++                .type = .triangle_strip,
++                .vertex_count = 4,
++            },
++        });
++    }
++
++    /// hottyterm: the quads a backdrop bleeds in (Bleed): past each edge of
++    /// the grid it reaches, to the window's edge, a strip of its outermost
++    /// pixels, and in a corner its corner pixel. Each samples the middle of
++    /// those pixels, so the strip is their colour exactly. Null for a part
++    /// with nothing to draw.
++    fn bleedQuads(b: Bleed, p: Placement) [8]?GraphicsAPI.shaders.Image {
++        var out: [8]?GraphicsAPI.shaders.Image = @splat(null);
++        if (b.cell_width <= 0 or b.cell_height <= 0) return out;
++        const x0 = @as(f32, @floatFromInt(p.x)) * b.cell_width + @as(f32, @floatFromInt(p.cell_offset_x));
++        const y0 = @as(f32, @floatFromInt(p.y)) * b.cell_height + @as(f32, @floatFromInt(p.cell_offset_y));
++        const x1 = x0 + @as(f32, @floatFromInt(p.width));
++        const y1 = y0 + @as(f32, @floatFromInt(p.height));
++        // The parts across and down: before the placement, the placement,
++        // and after it, each as far as the window where it reaches the
++        // grid's edge (half a pixel is rounding), else empty.
++        const xs = [3][2]f32{
++            .{ if (x0 <= 0.5) @min(b.left, x0) else x0, x0 },
++            .{ x0, x1 },
++            .{ x1, if (x1 >= b.grid_width - 0.5) @max(b.right, x1) else x1 },
++        };
++        const ys = [3][2]f32{
++            .{ if (y0 <= 0.5) @min(b.top, y0) else y0, y0 },
++            .{ y0, y1 },
++            .{ y1, if (y1 >= b.grid_height - 0.5) @max(b.bottom, y1) else y1 },
++        };
++        // The source across and down for each: the first pixels' middle,
++        // all of it, the last pixels' middle.
++        const sx: f32 = @floatFromInt(p.source_x);
++        const sy: f32 = @floatFromInt(p.source_y);
++        const sw: f32 = @floatFromInt(p.source_width);
++        const sh: f32 = @floatFromInt(p.source_height);
++        const us = [3][2]f32{ .{ sx + 0.5, 0 }, .{ sx, sw }, .{ sx + sw - 0.5, 0 } };
++        const vs = [3][2]f32{ .{ sy + 0.5, 0 }, .{ sy, sh }, .{ sy + sh - 0.5, 0 } };
++        var n: usize = 0;
++        for (0..3) |j| {
++            for (0..3) |i| {
++                if (i == 1 and j == 1) continue; // the placement itself
++                const k = n;
++                n += 1;
++                const w = xs[i][1] - xs[i][0];
++                const h = ys[j][1] - ys[j][0];
++                if (w <= 0 or h <= 0) continue;
++                out[k] = .{
++                    .grid_pos = .{ 0, 0 },
++                    .cell_offset = .{ xs[i][0], ys[j][0] },
++                    .source_rect = .{ us[i][0], vs[j][0], us[i][1], vs[j][1] },
++                    .dest_size = .{ w, h },
++                };
++            }
+         }
++        return out;
+     }
+ 
+     /// Update our overlay state. Null value deletes any existing overlay.
+@@ -347,6 +440,7 @@ pub const State = struct {
+                 .source_y = p.source_y,
+                 .source_width = p.source_width,
+                 .source_height = p.source_height,
++                .backdrop = hotty.Hotty.isBackdrop(image.id, p.z),
+             }) catch |err| {
+                 log.warn("error preparing kitty placement err={}", .{err});
+             };
+@@ -573,6 +667,9 @@ pub const Placement = struct {
+     source_y: u32,
+     source_width: u32,
+     source_height: u32,
++
++    /// hottyterm: a hotty backdrop's, which bleeds (State.Bleed).
++    backdrop: bool = false,
+ };
+ 
+ /// Image identifier used to store and lookup images.
+@@ -1611,3 +1708,86 @@ test "kitty renderer prepares only the rectangles a frame edit changed" {
+     entry.image.update.free(alloc);
+     _ = state.images.remove(id);
+ }
++
++test "hottyterm: a backdrop bleeds past the grid's edges it reaches" {
++    const testing = std.testing;
++    // 191x55 cells of 15x33 in a window 2874x1845 with no padding: 9
++    // pixels left over at the right and 30 at the bottom.
++    const b: State.Bleed = .{
++        .cell_width = 15,
++        .cell_height = 33,
++        .grid_width = 191 * 15,
++        .grid_height = 55 * 33,
++        .left = 0,
++        .top = 0,
++        .right = 2874,
++        .bottom = 1845,
++    };
++    const full: Placement = .{
++        .image_id = .{ .kitty = 1 },
++        .layer = .below_background,
++        .x = 0,
++        .y = 0,
++        .z = 0,
++        .width = 191 * 15,
++        .height = 55 * 33,
++        .cell_offset_x = 0,
++        .cell_offset_y = 0,
++        .source_x = 0,
++        .source_y = 0,
++        .source_width = 191 * 15,
++        .source_height = 55 * 33,
++        .backdrop = true,
++    };
++    const qs = State.bleedQuads(b, full);
++    var drawn: usize = 0;
++    for (qs) |q| drawn += @intFromBool(q != null);
++    // The right strip, the bottom strip and their corner.
++    try testing.expectEqual(@as(usize, 3), drawn);
++    // Parts in order: the three above, left and right, the three below.
++    // The right strip: the last column's middle, all the way down.
++    const right = qs[4].?;
++    try testing.expectEqual([2]f32{ 2865, 0 }, right.cell_offset);
++    try testing.expectEqual([2]f32{ 9, 1815 }, right.dest_size);
++    try testing.expectEqual([4]f32{ 2864.5, 0, 0, 1815 }, right.source_rect);
++    // The bottom strip: the last row's middle, all the way across.
++    const bottom = qs[6].?;
++    try testing.expectEqual([2]f32{ 0, 1815 }, bottom.cell_offset);
++    try testing.expectEqual([2]f32{ 2865, 30 }, bottom.dest_size);
++    try testing.expectEqual([4]f32{ 0, 1814.5, 2865, 0 }, bottom.source_rect);
++    // Their corner: the corner pixel's middle.
++    const corner = qs[7].?;
++    try testing.expectEqual([2]f32{ 2865, 1815 }, corner.cell_offset);
++    try testing.expectEqual([2]f32{ 9, 30 }, corner.dest_size);
++    try testing.expectEqual([4]f32{ 2864.5, 1814.5, 0, 0 }, corner.source_rect);
++
++    // With 10 pixels of padding all round, 190x55 cells: every side and
++    // corner.
++    var padded = b;
++    padded.grid_width = 190 * 15;
++    padded.left = -10;
++    padded.top = -10;
++    padded.right = 2874 - 10;
++    padded.bottom = 1845 - 10;
++    var fits = full;
++    fits.width = 190 * 15;
++    fits.source_width = 190 * 15;
++    drawn = 0;
++    for (State.bleedQuads(padded, fits)) |q| drawn += @intFromBool(q != null);
++    try testing.expectEqual(@as(usize, 8), drawn);
++    const top_left = State.bleedQuads(padded, fits)[0].?;
++    try testing.expectEqual([2]f32{ -10, -10 }, top_left.cell_offset);
++    try testing.expectEqual([2]f32{ 10, 10 }, top_left.dest_size);
++    try testing.expectEqual([4]f32{ 0.5, 0.5, 0, 0 }, top_left.source_rect);
++    const bottom_right = State.bleedQuads(padded, fits)[7].?;
++    try testing.expectEqual([2]f32{ 2850, 1815 }, bottom_right.cell_offset);
++    try testing.expectEqual([2]f32{ 14, 20 }, bottom_right.dest_size);
++
++    // A backdrop that reaches no edge doesn't bleed.
++    var inner = full;
++    inner.x = 2;
++    inner.y = 1;
++    inner.width = 10 * 15;
++    inner.height = 4 * 33;
++    for (State.bleedQuads(padded, inner)) |q| try testing.expect(q == null);
++}
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 493acc5b3..865c9a1f8 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -649,8 +649,9 @@ pub const Config = extern struct {
+ pub const Effects = extern struct {
+     ctx: ?*anyopaque,
+     reply: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
+-    /// (surface, cols, rows, window x, y, w, h, z, created, move_cursor)
+-    place: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16, u16, u16, u16, u16, i32, u32, bool) callconv(.c) void,
++    /// (surface, cols, rows, window x, y, w, h, z, created, move_cursor,
++    /// backdrop)
++    place: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16, u16, u16, u16, u16, i32, u32, bool, bool) callconv(.c) void,
+     remove: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
+     hide: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void,
+     /// A text field's cut, for the clipboard (SPEC §10.2).
+@@ -690,6 +691,7 @@ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
++extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+ extern fn hotty_host_pointer(h: *Host, surface: [*:0]const u8, kind: u32, x: f32, y: f32, mods: u32, count: u32, fx: *const Effects) void;
+ extern fn hotty_host_key_bytes(h: *Host, data: [*]const u8, len: usize, fx: *const Effects) bool;
+ extern fn hotty_host_key_pressed(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize, fx: *const Effects) bool;
+@@ -705,6 +707,7 @@ extern fn hotty_host_hyperlink(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
+ extern fn hotty_host_takes_pointer(h: *Host, surface: [*:0]const u8, x: f32, y: f32) bool;
+ extern fn hotty_host_set_passthrough(h: *Host, on: bool) void;
+ extern fn hotty_host_set_counts(h: *Host, on: bool) void;
++extern fn hotty_host_set_backdrops(h: *Host, on: bool) void;
+ extern fn hotty_host_selected_text(h: *Host) ?[*:0]const u8;
+ extern fn hotty_host_clear_selection(h: *Host) void;
+ extern fn hotty_host_paste(h: *Host, text: [*]const u8, len: usize, fx: *const Effects) bool;
+@@ -871,6 +874,8 @@ const Placed = struct {
+     created: u32,
+     /// Hidden (SPEC §5.4): no placement, and the image kept to show again.
+     hidden: bool = false,
++    /// A backdrop (hotty 0.6's V6-06): drawn under the cells.
++    backdrop: bool = false,
+     /// The screen whose image storage holds it.
+     screen: terminal.ScreenSet.Key,
+ };
+@@ -1077,6 +1082,8 @@ pub const Hotty = struct {
+         z: i32,
+         created: u32,
+         move_cursor: bool,
++        /// Drawn under the cells (`b=1`, `backdrop`).
++        backdrop: bool = false,
+         /// Shown at once from the image the terminal has: no frame needed.
+         shown: bool = false,
+     };
+@@ -1214,7 +1221,7 @@ pub const Hotty = struct {
+             log.warn("hotty: reply dropped, out of memory", .{});
+     }
+ 
+-    fn onPlace(ctx: ?*anyopaque, surface: [*:0]const u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool) callconv(.c) void {
++    fn onPlace(ctx: ?*anyopaque, surface: [*:0]const u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool, backdrop: bool) callconv(.c) void {
+         const self: *Hotty = @ptrCast(@alignCast(ctx.?));
+         const name = self.alloc.dupeSentinel(u8, std.mem.span(surface), 0) catch return;
+         self.places.append(self.alloc, .{
+@@ -1225,6 +1232,7 @@ pub const Hotty = struct {
+             .z = z,
+             .created = created,
+             .move_cursor = move_cursor,
++            .backdrop = backdrop,
+         }) catch self.alloc.free(name);
+     }
+ 
+@@ -1285,6 +1293,9 @@ pub const Hotty = struct {
+             hotty_host_set_passthrough(h, true);
+             // Clicks carry the platform's count (SPEC §9): `clickCount`.
+             hotty_host_set_counts(h, true);
++            // Backdrops are drawn under the cells (hotty 0.6, V6-06): a
++            // kitty z below the backgrounds' line (`stackZ`).
++            hotty_host_set_backdrops(h, true);
+             hotty_host_set_network(h, self.settings.net.ptr);
+             if (self.wakeup != null) hotty_host_set_waker(h, wake, self);
+             self.setKeys(h);
+@@ -1399,6 +1410,7 @@ pub const Hotty = struct {
+             if (self.placed.getPtr(name)) |p| {
+                 self.deletePlacement(t, p.*);
+                 p.hidden = true;
++                keepImage(t, p.*);
+             }
+         }
+         self.clearHides();
+@@ -1441,7 +1453,9 @@ pub const Hotty = struct {
+         e.win = p.win;
+         e.z = p.z;
+         e.created = p.created;
++        e.backdrop = p.backdrop;
+         e.hidden = false;
++        keepImage(t, e.*);
+         if (p.move_cursor) moveCursor(t, p.win.h);
+         return true;
+     }
+@@ -1489,7 +1503,7 @@ pub const Hotty = struct {
+             .height = r.h,
+             .columns = p.win.w,
+             .rows = p.win.h,
+-            .z = stackZ(p.z, p.created),
++            .z = stackZ(p.z, p.created, p.backdrop),
+             .cursor_movement = .none,
+         };
+     }
+@@ -1507,11 +1521,23 @@ pub const Hotty = struct {
+     /// The kitty z of a placement (SPEC §5.2): its z, from -1000 to 1000,
+     /// then the order its surface was created in, all above the text (a
+     /// kitty z of 0 or more). Creation wraps after a million surfaces.
+-    fn stackZ(z: i32, created: u32) i32 {
++    /// A backdrop's is the same order under kitty's line for images below
++    /// the cells' backgrounds (INT32_MIN/2), where Ghostty draws them
++    /// before the cells and a cell with the default background lets them
++    /// show; its creation wraps after half a million.
++    fn stackZ(z: i32, created: u32, backdrop: bool) i32 {
+         const band: i32 = std.math.clamp(z, -1000, 1000) + 1000;
++        if (backdrop) return std.math.minInt(i32) + ((band << 19) | @as(i32, @intCast(created & 0x7FFFF)));
+         return (band << 20) | @as(i32, @intCast(created & 0xFFFFF));
+     }
+ 
++    /// Whether a kitty placement is a backdrop's: a surface's image, at a
++    /// z under kitty's line for images below the cells' backgrounds
++    /// (stackZ). The renderer bleeds it into the window's padding.
++    pub fn isBackdrop(image_id: u32, z: i32) bool {
++        return isSurfaceImage(image_id) and z < std.math.minInt(i32) / 2;
++    }
++
+     /// The cursor goes to the start of the line below a placement `rows`
+     /// tall, scrolling as needed (the polyfill does the same).
+     fn moveCursor(t: *terminal.Terminal, rows: u16) void {
+@@ -1791,43 +1817,128 @@ pub const Hotty = struct {
+         self.schedule(t);
+     }
+ 
+-    /// Forgets placements whose image is gone: scrolled out of the
+-    /// scrollback, erased, or left behind on the alternate screen. The
+-    /// document stays, so the program can place it again (SPEC §5.4),
+-    /// except when the terminal left the alternate screen the surface was
+-    /// placed on: then the surface goes with it. An erase on the alternate
+-    /// screen (a full-screen program repainting) only takes the placement.
++    /// What became of a surface's placement since `prune` last looked.
++    const Fate = enum {
++        /// As it was: placed, or hidden with its image kept.
++        stays,
++        /// The placement went and the image stayed: the line it was on
++        /// left the scrollback, which takes a kitty placement, not its
++        /// image.
++        unplaced,
++        /// The image went, and its placement with it: erased (ED 2), or
++        /// evicted.
++        gone,
++        /// Placed on the alternate screen, which the terminal left.
++        left_alt,
++    };
++
++    fn fate(t: *terminal.Terminal, p: Placed) Fate {
++        if (p.screen == .alternate and t.screens.active_key != .alternate) return .left_alt;
++        const s = t.screens.get(p.screen) orelse return .gone;
++        const storage = &s.kitty_images;
++        if (!storage.images.contains(p.image_id)) return .gone;
++        if (p.hidden) return .stays;
++        const placement = storage.placements.get(.{
++            .image_id = p.image_id,
++            .placement_id = .{ .tag = .external, .id = 1 },
++        }) orelse return .unplaced;
++        return switch (placement.location) {
++            .pin => |pin| if (pin.garbage) .unplaced else .stays,
++            .virtual, .relative => .stays,
++        };
++    }
++
++    /// A placed surface's image stays when the storage evicts to make room
++    /// for another image (`Image.evictable`): it is the program's interface
++    /// on screen, and nothing would tell the program to place it again, so
++    /// the surface would stay blank. The image still counts toward
++    /// `image-storage-limit`: nothing else bounds what surfaces take (a
++    /// surface may be 1000 by 1000 cells, and there may be any number), so
++    /// past the limit a new image or surface fails as one over the limit
++    /// does, and other kitty images are evicted first. A hidden surface's
++    /// image may go: it only saves pixels, and showing the surface again
++    /// without it draws it anew (`show`, `prune`).
++    fn keepImage(t: *terminal.Terminal, p: Placed) void {
++        const s = t.screens.get(p.screen) orelse return;
++        const img = s.kitty_images.images.getPtr(p.image_id) orelse return;
++        img.evictable = p.hidden;
++    }
++
++    /// Follows what the terminal did to placements on its own (SPEC §5.4,
++    /// `fate`). One whose line left the scrollback is hidden, its image
++    /// kept, so placing it again sends no pixels. One whose image is gone
++    /// is forgotten; the document stays, so the program can place it
++    /// again. An erase on the alternate screen (a full-screen program
++    /// repainting) only takes the placement. When the terminal left the
++    /// alternate screen the surface was placed on, the surface goes with
++    /// it. Each that was placed and stays a surface is unplaced in the host
++    /// (`unplaced`).
+     fn prune(self: *Hotty, t: *terminal.Terminal) void {
+-        const Gone = struct { name: []const u8, left_alt: bool };
++        const Gone = struct { name: []const u8, fate: Fate };
+         var gone: [16]Gone = undefined;
+         var n: usize = 0;
+         var it = self.placed.iterator();
+         while (it.next()) |e| {
+-            const p = e.value_ptr.*;
+-            const left_alt = p.screen == .alternate and t.screens.active_key != .alternate;
+-            const alive = if (t.screens.get(p.screen)) |s| s.kitty_images.images.contains(p.image_id) else false;
+-            if (alive and !left_alt) continue;
+-            gone[n] = .{ .name = e.key_ptr.*, .left_alt = left_alt };
++            const f = fate(t, e.value_ptr.*);
++            if (f == .stays) continue;
++            gone[n] = .{ .name = e.key_ptr.*, .fate = f };
+             n += 1;
+             if (n == gone.len) break;
+         }
+-        for (gone[0..n]) |g| {
+-            const kv = self.placed.fetchRemove(g.name) orelse continue;
+-            defer self.alloc.free(kv.key);
+-            if (!g.left_alt) continue;
+-            self.deleteImage(t, kv.value);
+-            self.deleteSurface(kv.key);
+-        }
++        var told = false;
++        for (gone[0..n]) |g| switch (g.fate) {
++            .stays => unreachable,
++            .unplaced => {
++                const p = self.placed.getPtr(g.name) orelse continue;
++                self.deletePlacement(t, p.*);
++                p.hidden = true;
++                keepImage(t, p.*);
++                self.unplaced(g.name);
++                told = true;
++            },
++            .gone => {
++                const kv = self.placed.fetchRemove(g.name) orelse continue;
++                defer self.alloc.free(kv.key);
++                if (kv.value.hidden) continue;
++                self.unplaced(kv.key);
++                told = true;
++            },
++            .left_alt => {
++                const kv = self.placed.fetchRemove(g.name) orelse continue;
++                defer self.alloc.free(kv.key);
++                self.deleteImage(t, kv.value);
++                self.deleteSurface(kv.key);
++            },
++        };
++        // A blur goes to the program now, not with the next frame.
++        if (told) self.sendReplies();
++    }
++
++    /// The terminal removed the placement of surface `name` and keeps the
++    /// surface (SPEC §5.4): the host does what `a=hide` does but remove
++    /// it. The keyboard goes back to the terminal (`blur`), a drag ends,
++    /// and the surface is no backdrop until a placement makes it one
++    /// (hotty 0.6, §5.2).
++    fn unplaced(self: *Hotty, name: []const u8) void {
++        if (std.mem.eql(u8, name, menu_name)) return;
++        const h = self.hostReady() orelse return;
++        var buf: [73]u8 = undefined;
++        const z = std.mem.printSentinel(&buf, "{s}", .{name}, 0) catch return;
++        const fx = self.effects();
++        hotty_host_unplaced(h, z.ptr, &fx);
+     }
+ 
+     /// Deletes a surface's document, as the program's `a=del:s=` would.
++    /// What the host answers is not the program's, which sent no `a=del`;
++    /// what was already collected for it stays.
+     fn deleteSurface(self: *Hotty, name: []const u8) void {
+         const h = self.hostReady() orelse return;
+         var buf: [128]u8 = undefined;
+         const body = std.fmt.bufPrint(&buf, "a=del:s={s}", .{name}) catch return;
+         const fx = self.effects();
++        const keep = self.replies.items.len;
+         hotty_host_osc(h, body.ptr, body.len, &fx);
+-        self.replies.clearRetainingCapacity();
++        self.replies.shrinkRetainingCapacity(keep);
+         self.clearRemoves();
+     }
+ 
+@@ -1956,7 +2067,7 @@ pub const Hotty = struct {
+ 
+         const Effect = union(enum) {
+             reply: []u8,
+-            place: struct { surface: [:0]u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool },
++            place: struct { surface: [:0]u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool, backdrop: bool },
+             remove: [:0]u8,
+             hide: [:0]u8,
+             clipboard: []u8,
+@@ -1995,7 +2106,7 @@ pub const Hotty = struct {
+         fn replay(self: *Paint, hotty: *Hotty) void {
+             for (self.effects_.items) |e| switch (e) {
+                 .reply => |b| Hotty.onReply(hotty, b.ptr, b.len),
+-                .place => |p| Hotty.onPlace(hotty, p.surface.ptr, p.cols, p.rows, p.x, p.y, p.w, p.h, p.z, p.created, p.move_cursor),
++                .place => |p| Hotty.onPlace(hotty, p.surface.ptr, p.cols, p.rows, p.x, p.y, p.w, p.h, p.z, p.created, p.move_cursor, p.backdrop),
+                 .remove => |n| Hotty.onRemove(hotty, n.ptr),
+                 .hide => |n| Hotty.onHide(hotty, n.ptr),
+                 .clipboard => |b| Hotty.onClipboard(hotty, b.ptr, b.len),
+@@ -2021,10 +2132,10 @@ pub const Hotty = struct {
+             self.add(.{ .reply = self.alloc.dupe(u8, data[0..len]) catch return });
+         }
+ 
+-        fn onPlace(ctx: ?*anyopaque, surface: [*:0]const u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool) callconv(.c) void {
++        fn onPlace(ctx: ?*anyopaque, surface: [*:0]const u8, cols: u16, rows: u16, x: u16, y: u16, w: u16, h: u16, z: i32, created: u32, move_cursor: bool, backdrop: bool) callconv(.c) void {
+             const self: *Paint = @ptrCast(@alignCast(ctx.?));
+             const name = self.dupeZ(surface) orelse return;
+-            self.add(.{ .place = .{ .surface = name, .cols = cols, .rows = rows, .x = x, .y = y, .w = w, .h = h, .z = z, .created = created, .move_cursor = move_cursor } });
++            self.add(.{ .place = .{ .surface = name, .cols = cols, .rows = rows, .x = x, .y = y, .w = w, .h = h, .z = z, .created = created, .move_cursor = move_cursor, .backdrop = backdrop } });
+         }
+ 
+         fn onRemove(ctx: ?*anyopaque, surface: [*:0]const u8) callconv(.c) void {
+@@ -2296,6 +2407,85 @@ pub const Hotty = struct {
+         return true;
+     }
+ 
++    /// Whether a kitty image id is a surface's (`id_base`, `id_span`).
++    fn isSurfaceImage(image_id: u32) bool {
++        return image_id >= id_base and image_id - id_base < id_span;
++    }
++
++    /// Runs a kitty graphics command a program sent (the stream handler's
++    /// APC). Surfaces are kitty images only inside hottyterm, so no kitty
++    /// command a program sends touches one: SPEC §5.4 lists what removes a
++    /// placement, and a kitty delete is not among them. A multiplexer
++    /// relaying its panes' images sends `a=d` before placing them again,
++    /// which took every surface off the screen with them.
++    ///
++    /// A delete runs with the active screen's surface images and their
++    /// placements set aside, then puts them back as they were: a program's
++    /// own images go exactly as before, by any selector. The placements
++    /// keep their tracked pins, and `total_bytes` still counts the images.
++    /// A command that would make or change a surface's image or placement,
++    /// or place an image relative to one, is refused with EINVAL.
++    pub fn kittyGraphics(_: *Hotty, t: *terminal.Terminal, alloc: Allocator, cmd: *kitty.graphics.Command) ?kitty.graphics.Response {
++        const storage = &t.screens.active.kitty_images;
++        switch (cmd.control) {
++            .delete => {},
++            .query => return t.kittyGraphics(global.io(), alloc, cmd),
++            else => |c| {
++                const ids = c.identifiers();
++                const parent = switch (c) {
++                    .display => |d| d.parent_id,
++                    .transmit_and_display => |td| td.display.parent_id,
++                    else => 0,
++                };
++                if (!storage.enabled() or !(isSurfaceImage(ids.image_id) or isSurfaceImage(parent)))
++                    return t.kittyGraphics(global.io(), alloc, cmd);
++                const resp: kitty.graphics.Response = .{
++                    .id = ids.image_id,
++                    .image_number = ids.image_number,
++                    .placement_id = ids.placement_id,
++                    .message = "EINVAL: image id is reserved",
++                };
++                return switch (cmd.quiet) {
++                    .no, .ok => resp,
++                    .failures => null,
++                };
++            },
++        }
++
++        const Images = @TypeOf(storage.images);
++        const Placements = @TypeOf(storage.placements);
++        var images: std.ArrayList(Images.KV) = .empty;
++        defer images.deinit(alloc);
++        var placements: std.ArrayList(Placements.KV) = .empty;
++        defer placements.deinit(alloc);
++        images.ensureTotalCapacity(alloc, storage.images.count()) catch
++            return t.kittyGraphics(global.io(), alloc, cmd);
++        placements.ensureTotalCapacity(alloc, storage.placements.count()) catch
++            return t.kittyGraphics(global.io(), alloc, cmd);
++
++        var pit = storage.placements.iterator();
++        while (pit.next()) |e| {
++            if (!isSurfaceImage(e.key_ptr.image_id)) continue;
++            placements.appendAssumeCapacity(.{ .key = e.key_ptr.*, .value = e.value_ptr.* });
++            storage.placements.removeByPtr(e.key_ptr);
++        }
++        var iit = storage.images.iterator();
++        while (iit.next()) |e| {
++            if (!isSurfaceImage(e.key_ptr.*)) continue;
++            images.appendAssumeCapacity(.{ .key = e.key_ptr.*, .value = e.value_ptr.* });
++            storage.images.removeByPtr(e.key_ptr);
++        }
++
++        const resp = t.kittyGraphics(global.io(), alloc, cmd);
++
++        // A removal gives its slot back to the map's free count
++        // (`available`) and a delete only removes, so each goes back
++        // without allocating, under a key nothing took meanwhile.
++        for (placements.items) |kv| storage.placements.putAssumeCapacityNoClobber(kv.key, kv.value);
++        for (images.items) |kv| storage.images.putAssumeCapacityNoClobber(kv.key, kv.value);
++        return resp;
++    }
++
+     /// Runs a kitty graphics command built in memory on the active screen.
+     /// True unless the terminal reported a failure.
+     fn exec(self: *Hotty, t: *terminal.Terminal, cmd: *kitty.graphics.Command) bool {
+@@ -2432,15 +2622,18 @@ pub const Hotty = struct {
+         if (!self.exec(t, &cmd)) return error.PlaceFailed;
+         const owned = try self.alloc.dupe(u8, name);
+         errdefer self.alloc.free(owned);
+-        try self.placed.put(self.alloc, owned, .{
++        const entry: Placed = .{
+             .image_id = id,
+             .cols = p.cols,
+             .rows = p.rows,
+             .win = p.win,
+             .z = p.z,
+             .created = p.created,
++            .backdrop = p.backdrop,
+             .screen = t.screens.active_key,
+-        });
++        };
++        try self.placed.put(self.alloc, owned, entry);
++        keepImage(t, entry);
+         if (p.move_cursor) moveCursor(t, p.win.h);
+     }
+ 
+@@ -2491,8 +2684,10 @@ pub const Hotty = struct {
+             var it = self.placed.iterator();
+             while (it.next()) |e| {
+                 const p = e.value_ptr.*;
++                // A backdrop takes no pointer: it reaches the cells.
++                if (p.backdrop) continue;
+                 const b = self.onScreen(t, p) orelse continue;
+-                const z = stackZ(p.z, p.created);
++                const z = stackZ(p.z, p.created, false);
+                 if (z >= below) continue;
+                 if (px >= b.x0 and px < b.x0 + b.w and py >= b.y0 and py < b.y0 + b.h and (top == null or z > top_z)) {
+                     // The placement shows the window; the surface's pixel is
+@@ -4096,3 +4291,197 @@ fn encodeKey(s: *Surface, event: input.KeyEvent, buf: []u8) []const u8 {
+     input.key_encode.encode(&w, event, s.encodeKeyOpts()) catch return "";
+     return w.buffered();
+ }
++
++test "Hotty.stackZ backdrops" {
++    const t = std.testing;
++    const below_bg = std.math.minInt(i32) / 2;
++    // A backdrop is under kitty's line for images below the backgrounds,
++    // at every z and creation; a placement without one is above the text.
++    for ([_]i32{ -1000, 0, 1000 }) |z| {
++        for ([_]u32{ 0, 1, 0x7FFFF, 0xFFFFF }) |c| {
++            try t.expect(Hotty.stackZ(z, c, true) < below_bg);
++            try t.expect(Hotty.stackZ(z, c, false) >= 0);
++        }
++    }
++    // Backdrops stack among themselves by z, then creation.
++    try t.expect(Hotty.stackZ(-1, 5, true) < Hotty.stackZ(0, 0, true));
++    try t.expect(Hotty.stackZ(0, 4, true) < Hotty.stackZ(0, 5, true));
++}
++
++test "Hotty.isBackdrop" {
++    const t = std.testing;
++    // A surface's backdrop placement, at every z and creation.
++    for ([_]i32{ -1000, 0, 1000 }) |z| {
++        for ([_]u32{ 0, 0x7FFFF }) |c| {
++            try t.expect(Hotty.isBackdrop(id_base, Hotty.stackZ(z, c, true)));
++            try t.expect(Hotty.isBackdrop(id_base + id_span - 1, Hotty.stackZ(z, c, true)));
++            // Not a surface's placement above the cells.
++            try t.expect(!Hotty.isBackdrop(id_base, Hotty.stackZ(z, c, false)));
++        }
++    }
++    // Not a program's own kitty image under the backgrounds.
++    try t.expect(!Hotty.isBackdrop(7, std.math.minInt(i32)));
++    try t.expect(!Hotty.isBackdrop(id_base - 1, std.math.minInt(i32)));
++    try t.expect(!Hotty.isBackdrop(id_base + id_span, std.math.minInt(i32)));
++}
++
++test "Hotty.fate: a backdrop's placement the terminal removed" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const storage = &s.kitty_images;
++    try storage.addImage(io, alloc, s, .{ .id = id_base });
++    const pin = try s.pages.trackPin(s.pages.pin(.{ .active = .{} }).?);
++    try storage.addPlacement(io, alloc, s, id_base, 1, .{ .location = .{ .pin = pin } });
++    var p: Placed = .{
++        .image_id = id_base,
++        .cols = 4,
++        .rows = 1,
++        .win = .{ .x = 0, .y = 0, .w = 4, .h = 1 },
++        .z = 0,
++        .created = 0,
++        .backdrop = true,
++        .screen = .primary,
++    };
++    try t.expectEqual(Hotty.Fate.stays, Hotty.fate(&term, p));
++    // The line it was on left the scrollback: kitty takes the placement
++    // and keeps the image, so the host is told (SPEC §5.4) and the surface
++    // is no backdrop (§5.2).
++    pin.garbage = true;
++    try t.expectEqual(Hotty.Fate.unplaced, Hotty.fate(&term, p));
++    // Hidden then (`prune`), it has no placement left to lose.
++    p.hidden = true;
++    try t.expectEqual(Hotty.Fate.stays, Hotty.fate(&term, p));
++    // A placement deleted under it, the image kept, is unplaced too.
++    p.hidden = false;
++    storage.delete(io, alloc, &term, .{ .id = .{ .image_id = id_base, .delete = false } });
++    try t.expect(storage.images.contains(id_base));
++    try t.expectEqual(Hotty.Fate.unplaced, Hotty.fate(&term, p));
++    // The image gone (an erase, an eviction), hidden or not.
++    storage.delete(io, alloc, &term, .{ .id = .{ .image_id = id_base, .delete = true } });
++    try t.expectEqual(Hotty.Fate.gone, Hotty.fate(&term, p));
++    p.hidden = true;
++    try t.expectEqual(Hotty.Fate.gone, Hotty.fate(&term, p));
++    // Placed on the alternate screen, which the terminal left: the surface
++    // goes (`a=del`).
++    p.screen = .alternate;
++    try t.expectEqual(Hotty.Fate.left_alt, Hotty.fate(&term, p));
++}
++
++test "Hotty.keepImage: eviction passes over a placed surface's image" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const storage = &s.kitty_images;
++    storage.total_limit = 3 * 64;
++    const px = struct {
++        fn new() ![]u8 {
++            const b = try std.testing.allocator.alloc(u8, 64);
++            @memset(b, 0xff);
++            return b;
++        }
++    };
++    // A static surface, placed first: the oldest image, so the first to
++    // go were it not kept.
++    try storage.addImage(io, alloc, s, .{ .id = id_base, .width = 4, .height = 4, .format = .rgba, .data = .{ .complete = try px.new() } });
++    var p: Placed = .{
++        .image_id = id_base,
++        .cols = 4,
++        .rows = 1,
++        .win = .{ .x = 0, .y = 0, .w = 4, .h = 1 },
++        .z = 0,
++        .created = 0,
++        .screen = .primary,
++    };
++    Hotty.keepImage(&term, p);
++    // A program's kitty images, past the limit: they make room for each
++    // other, and the surface stays.
++    for (1..5) |id| try storage.addImage(io, alloc, s, .{ .id = @intCast(id), .data = .{ .complete = try px.new() } });
++    try t.expect(storage.images.contains(id_base));
++    try t.expect(!storage.images.contains(1));
++    try t.expect(!storage.images.contains(2));
++    try t.expect(storage.images.contains(3));
++    try t.expect(storage.images.contains(4));
++    try t.expect(Hotty.fate(&term, p) != .gone);
++    // Hidden, its image is only a cache, and goes like any other.
++    p.hidden = true;
++    Hotty.keepImage(&term, p);
++    try storage.addImage(io, alloc, s, .{ .id = 5, .data = .{ .complete = try px.new() } });
++    try t.expect(!storage.images.contains(id_base));
++    try t.expectEqual(Hotty.Fate.gone, Hotty.fate(&term, p));
++}
++
++test "Hotty.kittyGraphics: a program's kitty deletes pass over surfaces" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const storage = &s.kitty_images;
++    var hotty: Hotty = undefined;
++    const run = struct {
++        fn run(h: *Hotty, tm: *terminal.Terminal, data: []const u8) !?kitty.graphics.Response {
++            var cmd = try kitty.graphics.CommandParser.parseString(std.testing.allocator, data);
++            defer cmd.deinit(std.testing.allocator);
++            return h.kittyGraphics(tm, std.testing.allocator, &cmd);
++        }
++    }.run;
++    // A surface, placed, and a program's own image, placed beside it.
++    try storage.addImage(io, alloc, s, .{ .id = id_base });
++    const pin = try s.pages.trackPin(s.pages.pin(.{ .active = .{} }).?);
++    try storage.addPlacement(io, alloc, s, id_base, 1, .{ .location = .{ .pin = pin } });
++    const p: Placed = .{
++        .image_id = id_base,
++        .cols = 4,
++        .rows = 1,
++        .win = .{ .x = 0, .y = 0, .w = 4, .h = 1 },
++        .z = 0,
++        .created = 0,
++        .screen = .primary,
++    };
++    const program = struct {
++        fn place(st: *kitty.graphics.ImageStorage, sc: *terminal.Screen) !void {
++            const pp = try sc.pages.trackPin(sc.pages.pin(.{ .active = .{ .y = 1 } }).?);
++            try st.addPlacement(std.testing.io, std.testing.allocator, sc, 7, 1, .{ .location = .{ .pin = pp } });
++        }
++        fn placed(st: *kitty.graphics.ImageStorage) bool {
++            return st.placements.contains(.{ .image_id = 7, .placement_id = .{ .tag = .external, .id = 1 } });
++        }
++    };
++    try storage.addImage(io, alloc, s, .{ .id = 7 });
++    try program.place(storage, s);
++    const bytes = storage.total_bytes;
++
++    // a=d: every visible placement goes but the surface's.
++    try t.expect((try run(&hotty, &term, "a=d")) == null);
++    try t.expect(!program.placed(storage));
++    try t.expect(storage.images.contains(7));
++    try t.expectEqual(Hotty.Fate.stays, Hotty.fate(&term, p));
++
++    // a=d,d=A: the program's image goes with its placement.
++    try program.place(storage, s);
++    try t.expect((try run(&hotty, &term, "a=d,d=A")) == null);
++    try t.expect(!storage.images.contains(7));
++    try t.expectEqual(Hotty.Fate.stays, Hotty.fate(&term, p));
++
++    // By the surface's own id, or a range over it: nothing.
++    _ = try run(&hotty, &term, std.fmt.comptimePrint("a=d,d=I,i={d}", .{id_base}));
++    _ = try run(&hotty, &term, "a=d,d=R,x=1,y=4294967295");
++    try t.expectEqual(Hotty.Fate.stays, Hotty.fate(&term, p));
++    try t.expectEqual(bytes, storage.total_bytes);
++    const kept = storage.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }).?;
++    try t.expectEqual(pin, kept.location.pin);
++    try t.expectEqual(@as(u32, 1), storage.images.get(id_base).?.metadata.placement_count);
++
++    // Placing the surface's image anew is refused, and changes nothing.
++    const resp = (try run(&hotty, &term, std.fmt.comptimePrint("a=p,i={d},p=1", .{id_base}))).?;
++    try t.expect(!resp.ok());
++    try t.expectEqual(pin, storage.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }).?.location.pin);
++}
+diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
+index 0330e1750..e96fc429e 100644
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -528,7 +528,7 @@ pub const StreamHandler = struct {
+         switch (result) {
+             .unknown => return,
+             .kitty => |*kitty_cmd| {
+-                if (self.terminal.kittyGraphics(global.io(), self.alloc, kitty_cmd)) |resp| {
++                if (self.hotty.kittyGraphics(self.terminal, self.alloc, kitty_cmd)) |resp| { // hottyterm
+                     var buf: [1024]u8 = undefined;
+                     var writer: std.Io.Writer = .fixed(&buf);
+                     try resp.encode(&writer);

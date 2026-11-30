@@ -20,7 +20,7 @@ frame instead.
 
 ## Stage 0: waste in the current path (days)
 
-Landed: patches 0067 and 0068, and glifo's decode on a miss (hotty-blitz).
+Landed: patches 0027 and 0028, and glifo's decode on a miss (hotty-blitz).
 Region uploads are left for stage 1, which replaces them. On Linux's
 headless display, the plx-like page went from 3.11G to 2.46G instructions
 per 10 s (-21%, three alternating rounds). That display renders on the
@@ -46,7 +46,7 @@ Found in a sample of that Mac:
 
 ## Stage 1: a surface is a layer (weeks)
 
-Landed: patches 0069–0072 (`mods/ghostty/layers*.md`). A surface placed
+Landed: patches 0029–0032 (`mods/ghostty/layers*.md`). A surface placed
 above the text on the active screen is a layer on both platforms. Surfaces
 under the text, and the stacking split below, are still drawn in the
 terminal's frame. What was built differs from the plan below in three ways:
@@ -58,7 +58,7 @@ terminal's frame. What was built differs from the plan below in three ways:
   subsurfaces. GTK 4.24 uploads a memory texture whole even with an update
   region, so hottyterm updates its own GL textures with `glTexSubImage2D`.
 - A paint that changed only layers ends without a terminal frame, and so
-  does a hold that kept no frame back (patch 0069).
+  does a hold that kept no frame back (patch 0029).
 
 Measured, with the plx-like page and its animations:
 

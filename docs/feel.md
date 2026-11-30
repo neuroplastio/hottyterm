@@ -423,4 +423,4 @@ does not; `--control` skips the right-click, and `--cells` runs a shell with
 text in the cells instead, whose word under the pointer gets selected and
 whose menu opens as stock Ghostty's does. Found on 2026-11-15: the menu
 took the secondary release, so the program kept the pointer for a press that
-never ended (mods/ghostty/menu-takes-release.md).
+never ended (mods/ghostty/edit-menus-presses.md).

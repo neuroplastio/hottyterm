@@ -1,6 +1,6 @@
 ---
 title: "The click that focuses a terminal clicks too"
-patch: 0012-hottyterm-the-click-that-focuses-a-terminal-clicks-t.patch
+patch: 0005-hottyterm-the-click-that-focuses-a-terminal-clicks-t.patch
 upstream-fit: maybe
 ---
 

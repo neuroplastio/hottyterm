@@ -1,6 +1,6 @@
 ---
 title: "A new frame paints now, not a refresh after the last input"
-patch: 0042-gtk-paint-a-new-frame-now-not-a-refresh-after-the-la.patch
+patch: 0019-gtk-paint-a-new-frame-now-not-a-refresh-after-the-la.patch
 upstream-fit: maybe
 ---
 

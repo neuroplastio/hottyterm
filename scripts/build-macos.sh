@@ -28,11 +28,11 @@ echo "== hotty-blitz"
 (cd "$BLITZ" && make -s blitz >/dev/null && mise x -- cargo build --release -p hotty-blitz)
 
 # The name a person reads the version by (gov P-5 rule 6): --version shows it
-# (mods/ghostty/version-label.md), and the About window, from Info.plist.
+# (mods/ghostty/product-defaults.md), and the About window, from Info.plist.
 LABEL="$("$HERE/scripts/versions.sh" "$BLITZ" | sed -n 's/^label=//p')"
 
 # CoreText draws no CBDT, so the cells' Noto Color Emoji is the same PNGs as
-# sbix (mods/ghostty/emoji-noto.md), made from the file the fork embeds, with
+# sbix (mods/ghostty/palette-key-emoji.md), made from the file the fork embeds, with
 # fontTools pinned in a venv of its own.
 echo "== Noto Color Emoji as sbix"
 FONTTOOLS=4.68.0

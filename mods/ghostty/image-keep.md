@@ -1,6 +1,6 @@
 ---
 title: "An image can be kept through eviction"
-patch: 0050-terminal-kitty-an-image-can-be-kept-through-eviction.patch
+patch: 0023-terminal-kitty-an-image-can-be-kept-through-eviction.patch
 upstream-fit: maybe
 ---
 
@@ -18,7 +18,7 @@ test of the eviction order and of the failure.
 **Why we carry it:** hottyterm draws each hotty surface as a kitty image.
 Surfaces that change little are the oldest images, so a program's images
 evicted them first, and the surface went blank with nothing to bring it
-back (patch `never-evicted`).
+back (patch `backdrops-and-placements`).
 
 **For upstream:** maybe. Nothing in Ghostty sets the flag, so as it is it
 only serves an embedder (libghostty) that draws its own interface as

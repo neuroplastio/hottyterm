@@ -68,10 +68,10 @@ carry it and whether Ghostty might want it; neuroplast.io/modding lists them.
 
 | | |
 | --- | --- |
-| upstream | `ghostty-org/ghostty` at `0fa3d577` (2026-11-06, the commit tagged `vt-1.0.0`, libghostty-vt's first release; the app is "1.4.1-dev"; Zig 0.17) |
-| patches | 88, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
-| new code | `src/termio/hotty.zig`, 3867 lines: all of the hotty logic |
-| upstream files touched | 37 files, 1504 lines added and 211 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
+| upstream | `ghostty-org/ghostty` at `1d15433c` (2026-11-29, `main`; the app is "1.4.1-dev"; Zig 0.17) |
+| patches | 34, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
+| new code | `src/termio/hotty.zig`, 5997 lines: all of the hotty logic; the compositor layers' store and their Metal half, 858 lines in `src/renderer/` |
+| upstream files touched | 44 files, 2230 lines added and 387 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
 | branding | generated on top from [`brand/`](brand/) (below), never kept as a patch |
 
 The hooks:
@@ -320,7 +320,7 @@ Its default font is Adwaita Mono, not Ghostty's JetBrains Mono: hotty-blitz
 draws surfaces in Adwaita Mono, so a terminal left at its defaults shows its
 cells and the surfaces under them in one font. `font-family` still picks
 another, and surfaces follow it
-([`mods/ghostty/default-font-adwaita-mono.md`](mods/ghostty/default-font-adwaita-mono.md)).
+([`mods/ghostty/product-defaults.md`](mods/ghostty/product-defaults.md)).
 
 ### `hotty-net`: what surfaces may fetch
 
