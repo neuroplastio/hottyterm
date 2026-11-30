@@ -58,7 +58,7 @@ index a40aaf3c..3c0c8eec 100644
  
          const scaled = self.scaledCoordinates(x, y);
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 7e6eff2d..dfa09cea 100644
+index 7e6eff2d..509f3a75 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -703,8 +703,18 @@ pub const Input = extern struct {
@@ -88,8 +88,8 @@ index 7e6eff2d..dfa09cea 100644
 +const hotty_host_input_c = @extern(*const fn (h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) callconv(.c) u32, .{ .name = "hotty_host_input" });
 +
 +/// hotty_host_input, with `motion`'s time and pressure where the input has none.
-+fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32 {
-+    var in = input.*;
++fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, pointer: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32 {
++    var in = pointer.*;
 +    if (in.time == 0) in.time = motion.time;
 +    if (in.pressure < 0) in.pressure = motion.pressure;
 +    return hotty_host_input_c(h, surface, &in, mouse, nmouse, fx);
