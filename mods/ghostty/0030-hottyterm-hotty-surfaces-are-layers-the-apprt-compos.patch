@@ -38,16 +38,31 @@ screen until something else changed an image.
 
 syncLayers now calls markMutated, which takes a fresh stamp.
 
+hottyterm: a layer plays its surface's loops in the apprt
+
+hotty-blitz 0.10.2 offers a surface's infinite CSS animations
+(hotty_host_set_loops) once its loop cache has seen them whole: regions
+of the frame, each a flipbook or a fade, with its period and phase. A
+layer takes them into the store beside its pixels (hotty_layers.Loops),
+and an apprt that plays them (plays_loops) gets them from take() with the
+pixels; hotty-blitz then draws no frames of that surface. A surface that
+is no layer declines them, and hotty-blitz goes on drawing it. Taken off
+(n == 0, or hotty_host_redeliver), they leave the layer with the frame
+that follows, under the store's lock, so the apprt never shows the one
+without the other; with no frame after them, at the render's end.
+
+No upstream lines: hotty_layers.zig and src/termio/hotty.zig only.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/Surface.zig               |   1 +
  src/renderer.zig              |   1 +
  src/renderer/State.zig        |   4 +
- src/renderer/generic.zig      |  43 ++-
- src/renderer/hotty_layers.zig | 499 ++++++++++++++++++++++++++++++++++
+ src/renderer/generic.zig      |  43 +-
+ src/renderer/hotty_layers.zig | 721 ++++++++++++++++++++++++++++++++++
  src/renderer/image.zig        |  23 +-
- src/termio/hotty.zig          | 115 +++++++-
- 7 files changed, 680 insertions(+), 6 deletions(-)
+ src/termio/hotty.zig          | 218 +++++++++-
+ 7 files changed, 992 insertions(+), 19 deletions(-)
  create mode 100644 src/renderer/hotty_layers.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
@@ -214,10 +229,10 @@ index 962113d37..81885b5d7 100644
              try self.uploadBackgroundImage();
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
 new file mode 100644
-index 000000000..7c6f5e60a
+index 000000000..d7af66ad5
 --- /dev/null
 +++ b/src/renderer/hotty_layers.zig
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,721 @@
 +//! hottyterm: hotty surfaces the apprt composites over the terminal's frame,
 +//! as a browser composites layers. A change to one writes its pixels here
 +//! and asks the apprt for a draw: no terminal frame is drawn for it. The
@@ -231,10 +246,17 @@ index 000000000..7c6f5e60a
 +//! does not hold, brought up to date first from the newest one with only
 +//! what changed since it was the newest (`Buffer.stale`).
 +//!
++//! A layer may also have loops (`Loops`): its surface's infinite
++//! animations, which hotty-blitz hands over once it has seen them whole,
++//! and the apprt plays itself (`docs/compositor.md`, stage 2a). They are
++//! taken off together with the frame that follows, so the apprt never shows
++//! the one without the other.
++//!
 +//! The terminal's lock may be held when this mutex is taken, never the
 +//! other way round.
 +
 +const std = @import("std");
++const builtin = @import("builtin");
 +const global = @import("../global.zig");
 +
 +const alloc = std.heap.c_allocator;
@@ -315,6 +337,90 @@ index 000000000..7c6f5e60a
 +    }
 +};
 +
++/// A surface's infinite animations, held by the layer and by whoever took
++/// them (`Layers.take`).
++pub const Loops = struct {
++    refs: std.atomic.Value(u32) = .init(1),
++    arena: std.heap.ArenaAllocator,
++    items: []Loop = &.{},
++
++    /// A region of the surface's frame that repeats every `period`.
++    pub const Loop = struct {
++        /// In the surface's pixels.
++        rect: Rect,
++        /// Seconds.
++        period: f64,
++        /// When a period began, in seconds on `clock`.
++        start: f64,
++        /// A fade: images[1] over images[0] at `weight`, linearly between
++        /// keys. Otherwise a flipbook: key k shows images[index[k]] until
++        /// the next key.
++        fade: bool,
++        /// Premultiplied RGBA, `rect.w * 4` bytes a row.
++        images: []const []const u8,
++        /// Seconds into the period of each key, from 0, ascending.
++        at: []const f64,
++        index: []const u32 = &.{},
++        weight: []const f32 = &.{},
++    };
++
++    pub fn create(n: usize) ?*Loops {
++        const self = alloc.create(Loops) catch return null;
++        self.* = .{ .arena = .init(alloc) };
++        self.items = self.arena.allocator().alloc(Loop, n) catch {
++            self.arena.deinit();
++            alloc.destroy(self);
++            return null;
++        };
++        return self;
++    }
++
++    /// Copies loop `i` in, `now` seconds into its period. False if it is
++    /// not one hotty-blitz hands over (out of memory, or its keys do not
++    /// fit its images).
++    pub fn set(self: *Loops, i: usize, rect: Rect, period: f64, now: f64, fade: bool, images: []const [*]const u8, at: []const f64, index: ?[*]const u32, weight: ?[*]const f32) bool {
++        if (rect.w == 0 or rect.h == 0 or !(period > 0) or at.len == 0) return false;
++        if (fade and (images.len != 2 or weight == null or at.len < 2)) return false;
++        if (!fade and index == null) return false;
++        if (!fade) for (index.?[0..at.len]) |k| if (k >= images.len) return false;
++        const a = self.arena.allocator();
++        const size = @as(usize, rect.w) * rect.h * 4;
++        const imgs = a.alloc([]const u8, images.len) catch return false;
++        for (images, imgs) |src, *dst| dst.* = a.dupe(u8, src[0..size]) catch return false;
++        self.items[i] = .{
++            .rect = rect,
++            .period = period,
++            .start = clock() - now,
++            .fade = fade,
++            .images = imgs,
++            .at = a.dupe(f64, at) catch return false,
++            .index = if (fade) &.{} else a.dupe(u32, index.?[0..at.len]) catch return false,
++            .weight = if (fade) a.dupe(f32, weight.?[0..at.len]) catch return false else &.{},
++        };
++        return true;
++    }
++
++    pub fn retain(self: *Loops) void {
++        _ = self.refs.fetchAdd(1, .monotonic);
++    }
++
++    /// Any thread.
++    pub fn release(self: *Loops) void {
++        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
++        self.arena.deinit();
++        alloc.destroy(self);
++    }
++};
++
++/// Seconds on a monotonic clock, for when a loop's period began: on macOS
++/// Core Animation's (`CACurrentMediaTime`).
++pub fn clock() f64 {
++    const id: std.c.clockid_t = if (builtin.os.tag.isDarwin()) .UPTIME_RAW else .MONOTONIC;
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(id, &ts);
++    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s;
++}
++
 +const Layer = struct {
 +    image_id: u32,
 +    w: u32,
@@ -329,8 +435,13 @@ index 000000000..7c6f5e60a
 +    version: u64,
 +    /// Seen by the sync under way (`keep`).
 +    kept: bool = true,
++    /// Played by the apprt over the pixels.
++    loops: ?*Loops = null,
++    /// To be taken off with the next frame (`Layers.takeOff`).
++    take_off: bool = false,
 +
 +    fn deinit(self: *Layer) void {
++        if (self.loops) |l| l.release();
 +        for (self.bufs.items) |b| b.release();
 +        self.bufs.deinit(alloc);
 +        self.pending.deinit();
@@ -387,7 +498,14 @@ index 000000000..7c6f5e60a
 +        for (rs) |r| self.pending.add(r);
 +        self.newest = b;
 +        self.version = version;
++        if (self.take_off) self.dropLoops();
 +        return true;
++    }
++
++    fn dropLoops(self: *Layer) void {
++        self.take_off = false;
++        if (self.loops) |l| l.release();
++        self.loops = null;
 +    }
 +};
 +
@@ -408,6 +526,8 @@ index 000000000..7c6f5e60a
 +    mutex: std.Io.Mutex = .init,
 +    /// Whether the apprt composites: set by it once, before any frame.
 +    enabled: std.atomic.Value(bool) = .init(false),
++    /// Whether it plays loops too (`play`): set with `enabled`.
++    plays_loops: std.atomic.Value(bool) = .init(false),
 +    /// Surface name (owned) → its layer.
 +    layers: std.StringHashMapUnmanaged(Layer) = .empty,
 +    /// Whether the sync under way made or let go of a layer.
@@ -493,11 +613,17 @@ index 000000000..7c6f5e60a
 +    /// premultiplied: a surface placed again has a new image, whose first
 +    /// frame went to the image and not to the layer.
 +    pub fn keep(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8) void {
++        // Placed again, the surface keeps its loops: hotty-blitz takes them
++        // off when it draws again.
++        var loops: ?*Loops = null;
++        defer if (loops) |l| l.release();
 +        if (self.layers.getPtr(name)) |l| {
 +            if (l.image_id == image_id) {
 +                l.kept = true;
 +                return;
 +            }
++            loops = l.loops;
++            l.loops = null;
 +            self.drop(name);
 +        }
 +        if (straight.len != @as(usize, w) * h * 4) return;
@@ -512,12 +638,63 @@ index 000000000..7c6f5e60a
 +        premultiply(b.data);
 +        b.stale.rects.clearRetainingCapacity();
 +        l.newest = b;
++        l.loops = loops;
++        loops = null;
 +        self.layers.put(alloc, owned, l) catch {
 +            alloc.free(owned);
 +            l.deinit();
 +            return;
 +        };
 +        self.synced = true;
++    }
++
++    /// The apprt plays `loops` over surface `name`'s pixels from now on,
++    /// in place of any it played. Takes `loops`. False if `name` is not
++    /// a layer.
++    pub fn play(self: *Layers, name: []const u8, loops: *Loops) bool {
++        if (!self.on() or !self.plays_loops.load(.acquire)) {
++            loops.release();
++            return false;
++        }
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse {
++            loops.release();
++            return false;
++        };
++        l.dropLoops();
++        l.loops = loops;
++        self.stamp += 1;
++        l.version = self.stamp;
++        return true;
++    }
++
++    /// Surface `name`'s loops come off with its next frame (`write`), or
++    /// at `settle` if no frame came.
++    pub fn takeOff(self: *Layers, name: []const u8) void {
++        if (!self.on()) return;
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse return;
++        if (l.loops != null) l.take_off = true;
++    }
++
++    /// After a render: loops taken off with no frame after them come off
++    /// now. True if any did.
++    pub fn settle(self: *Layers) bool {
++        if (!self.on()) return false;
++        self.lock();
++        defer self.unlock();
++        var any = false;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (!l.take_off) continue;
++            l.dropLoops();
++            self.stamp += 1;
++            l.version = self.stamp;
++            any = true;
++        }
++        return any;
 +    }
 +
 +    /// Whether `name` is a layer (within a sync).
@@ -575,6 +752,9 @@ index 000000000..7c6f5e60a
 +        /// What changed since the caller last took them; the whole of it
 +        /// when `None` came before.
 +        changed: []const Rect,
++        /// The loops played over the pixels, held for the caller, who
++        /// releases them. A new version may bring only new loops.
++        loops: ?*Loops,
 +    };
 +
 +    /// Image `image_id`'s newest pixels, if their version is not
@@ -594,7 +774,8 @@ index 000000000..7c6f5e60a
 +                changed.append(alloc, .{ .x = 0, .y = 0, .w = l.w, .h = l.h }) catch {};
 +            };
 +            l.pending.rects.clearRetainingCapacity();
-+            return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items };
++            if (l.loops) |lp| lp.retain();
++            return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items, .loops = l.loops };
 +        }
 +        return null;
 +    }
@@ -717,6 +898,62 @@ index 000000000..7c6f5e60a
 +    defer b.buffer.release();
 +    try std.testing.expectEqual(@as(u8, 0), b.buffer.data[0]);
 +}
++
++test "loops come off with the frame after them" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_loops.store(true, .release);
++    const w = 2;
++    const h = 1;
++    var px: [w * h * 4]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("s", 9, w, h, &px);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const first = ls.take(9, 0, &changed).?;
++    first.buffer.release();
++    try std.testing.expect(first.loops == null);
++
++    // Handed over: a new version with the loops and no pixels changed.
++    const img: [4]u8 = .{ 1, 2, 3, 255 };
++    const imgs = [_][*]const u8{&img};
++    const at = [_]f64{0};
++    const index = [_]u32{0};
++    const set = Loops.create(1).?;
++    try std.testing.expect(set.set(0, .{ .x = 1, .y = 0, .w = 1, .h = 1 }, 0.5, 0.25, false, &imgs, &at, &index, null));
++    try std.testing.expect(ls.play("s", set));
++    const played = ls.take(9, first.version, &changed).?;
++    played.buffer.release();
++    try std.testing.expectEqual(@as(usize, 0), played.changed.len);
++    try std.testing.expectEqual(@as(u8, 3), played.loops.?.items[0].images[0][2]);
++    played.loops.?.release();
++
++    // Taken off: nothing until the frame after it, which comes with no loops.
++    ls.takeOff("s");
++    try std.testing.expect(ls.take(9, played.version, &changed) == null);
++    var frame: [w * h * 4]u8 = @splat(0);
++    try std.testing.expect(ls.write("s", w, h, &frame, w * 4, &.{.{ .x = 1, .y = 0, .w = 1, .h = 1 }}, false));
++    const next = ls.take(9, played.version, &changed).?;
++    next.buffer.release();
++    try std.testing.expect(next.loops == null);
++    try std.testing.expectEqual(@as(usize, 1), next.changed.len);
++
++    // Taken off with no frame after: at the render's end.
++    try std.testing.expect(ls.play("s", Loops.create(0).?));
++    const again = ls.take(9, next.version, &changed).?;
++    again.buffer.release();
++    again.loops.?.release();
++    ls.takeOff("s");
++    try std.testing.expect(ls.settle());
++    const off = ls.take(9, again.version, &changed).?;
++    off.buffer.release();
++    try std.testing.expect(off.loops == null);
++
++    // Not a layer: not taken.
++    try std.testing.expect(!ls.play("t", Loops.create(0).?));
++}
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
 index 362d67b22..9435cfd92 100644
 --- a/src/renderer/image.zig
@@ -803,7 +1040,7 @@ index 362d67b22..9435cfd92 100644
  
  /// Image identifier used to store and lookup images.
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index ed75a327f..3bb362370 100644
+index ed75a327f..77cc5b518 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -47,6 +47,7 @@ const StreamHandler = @import("stream_handler.zig").StreamHandler;
@@ -814,17 +1051,55 @@ index ed75a327f..3bb362370 100644
  
  const log = std.log.scoped(.hotty);
  
-@@ -1060,6 +1061,9 @@ pub const Hotty = struct {
+@@ -682,6 +683,27 @@ const mouse_max = 4;
+ /// rects, count, full): only the rects changed; copy just those.
+ const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, usize, [*]const Rect, usize, bool) callconv(.c) void;
+ 
++/// One of a surface's infinite animations (hotty_loop), for the apprt to
++/// play: a region of its frame that repeats every `period` seconds, `now`
++/// seconds into it.
++const Loop = extern struct {
++    rect: Rect,
++    period: f64,
++    now: f64,
++    fade: bool,
++    nimages: usize,
++    images: [*]const [*]const u8,
++    nkeys: usize,
++    at: [*]const f64,
++    index: ?[*]const u32,
++    weight: ?[*]const f32,
++};
++
++/// (ctx of the render, surface, loops, count): n > 0 offers them, after
++/// the surface's frame, and true takes them; n == 0 takes them off, and
++/// the surface's next frame follows in the same render.
++const LoopsFn = *const fn (?*anyopaque, [*:0]const u8, ?[*]const Loop, usize) callconv(.c) bool;
++
+ extern fn hotty_host_new(cfg: *const Config) ?*Host;
+ extern fn hotty_host_free(h: *Host) void;
+ extern fn hotty_host_configure(h: *Host, cfg: *const Config) void;
+@@ -693,6 +715,7 @@ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
++extern fn hotty_host_set_loops(h: *Host, cb: ?LoopsFn) void;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+@@ -1060,6 +1083,11 @@ pub const Hotty = struct {
      /// The which-key menu shown anew, placed with its first frame
      /// (`onFrame`), and whether one shows.
      menu_place: ?Place = null,
 +    /// A layer took a frame since the apprt was last asked to draw
 +    /// (`afterPaint`).
 +    layered: bool = false,
++    /// The host hands loops over to the apprt (`playLoops`).
++    loops_on: bool = false,
      menu_shown: bool = false,
      /// A paste command waits for the clipboard (`commandPaste`), with its
      /// key, and since when.
-@@ -1184,6 +1188,65 @@ pub const Hotty = struct {
+@@ -1184,6 +1212,66 @@ pub const Hotty = struct {
          return @fieldParentPtr("hotty", self);
      }
  
@@ -838,6 +1113,7 @@ index ed75a327f..3bb362370 100644
 +    fn afterPaint(self: *Hotty, t: *terminal.Terminal) void {
 +        const ls = self.layers();
 +        if (!ls.on()) return;
++        if (ls.settle()) self.layered = true;
 +        self.syncLayers(t);
 +        if (!self.layered) return;
 +        self.layered = false;
@@ -890,64 +1166,192 @@ index ed75a327f..3bb362370 100644
      /// The host, for a call into it, with the terminal's lock held: first
      /// waits, the lock let go meanwhile, while a paint has it (`painting`).
      /// Every call into the host but the painter's goes through here.
-@@ -2155,6 +2218,7 @@ pub const Hotty = struct {
+@@ -1371,6 +1459,7 @@ pub const Hotty = struct {
+         if (self.hostReady()) |h| return h;
+         const cfg = self.config(t);
+         self.host = hotty_host_new(&cfg);
++        self.loops_on = false;
+         if (self.host) |h| {
+             self.inlet = hotty_host_inlet(h);
+             // The pointer passes through what a surface does not take
+@@ -1520,7 +1609,7 @@ pub const Hotty = struct {
+             p.shown = self.show(t, p.*);
+             if (p.shown) continue;
+             pending = true;
+-            if (self.hostReady()) |h| hotty_host_redeliver(h, p.surface.ptr);
++            if (self.hostReady()) |h| self.redeliver(h, p.surface.ptr);
+         }
+         if (pending) _ = self.renderUnlocked(t, true);
+         self.clearPlaces();
+@@ -2140,7 +2229,54 @@ pub const Hotty = struct {
+ 
+     // --- rendering -----------------------------------------------------------
+ 
+-    const RenderCtx = struct { self: *Hotty, t: *terminal.Terminal, drew: bool = false };
++    const RenderCtx = struct { sink: Sink, self: *Hotty, t: *terminal.Terminal, drew: bool = false };
++
++    /// What every render's ctx holds (`RenderCtx`, `Paint`), and the ctx
++    /// hotty-blitz gets: where loops go (`onLoops`).
++    const Sink = struct {
++        layers: *hotty_layers.Layers,
++        /// A layer took a frame, or loops.
++        layered: bool = false,
++    };
++
++    /// Where the apprt plays loops (`hotty_layers.Loops`), the host hands
++    /// them over. Before a render, with the host this thread's.
++    fn playLoops(self: *Hotty, h: *Host) void {
++        if (self.loops_on) return;
++        const ls = self.layers();
++        if (!ls.on() or !ls.plays_loops.load(.acquire)) return;
++        hotty_host_set_loops(h, onLoops);
++        self.loops_on = true;
++    }
++
++    /// A surface's infinite animations, offered: its layer plays them from
++    /// now on, and a surface that is no layer (a kitty image) leaves them
++    /// to the host. With n == 0, taken off with the frame that follows.
++    fn onLoops(ctx: ?*anyopaque, surface: [*:0]const u8, loops: ?[*]const Loop, n: usize) callconv(.c) bool {
++        const sink: *Sink = @ptrCast(@alignCast(ctx.?));
++        const name = std.mem.span(surface);
++        if (n == 0) {
++            sink.layers.takeOff(name);
++            return true;
++        }
++        const set = hotty_layers.Loops.create(n) orelse return false;
++        for (loops.?[0..n], 0..) |l, i| {
++            if (set.set(i, .{ .x = l.rect.x, .y = l.rect.y, .w = l.rect.w, .h = l.rect.h }, l.period, l.now, l.fade, l.images[0..l.nimages], l.at[0..l.nkeys], l.index, l.weight)) continue;
++            log.warn("hotty: surface {s}'s loops not played", .{name});
++            set.release();
++            return false;
++        }
++        if (!sink.layers.play(name, set)) return false;
++        sink.layered = true;
++        return true;
++    }
++
++    /// hotty_host_redeliver, which ends a handover of loops: they come off
++    /// the layer with the whole frame that follows.
++    fn redeliver(self: *Hotty, h: *Host, surface: [*:0]const u8) void {
++        self.layers().takeOff(std.mem.span(surface));
++        hotty_host_redeliver(h, surface);
++    }
+ 
+     /// Renders the dirty surfaces into their images. True if a frame went
+     /// out, for the renderer to draw.
+@@ -2148,13 +2284,16 @@ pub const Hotty = struct {
+         const h = self.hostReady() orelse return false;
+         const t0 = trace.now();
+         defer trace.span("term.render", t0);
+-        var ctx: RenderCtx = .{ .self = self, .t = t };
+-        hotty_host_render(h, &ctx, onFrame);
++        self.playLoops(h);
++        var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
++        hotty_host_render(h, &ctx.sink, onFrame);
+         // What drawing told the program (`fit`, SPEC §5.2): with the
+         // replies, which every caller sends on.
          const fx = self.effects();
          hotty_host_events(h, &fx);
          self.applyMenu(t, h, &ctx);
++        if (ctx.sink.layered) self.layered = true;
 +        self.afterPaint(t);
          return ctx.drew;
      }
  
-@@ -2172,7 +2236,7 @@ pub const Hotty = struct {
+@@ -2172,7 +2311,8 @@ pub const Hotty = struct {
          defer trace.span("term.render", t0);
          const io = global.io();
          const mutex = self.streamHandler().renderer_state.mutex;
 -        var paint: Paint = .{ .alloc = self.alloc };
-+        var paint: Paint = .{ .alloc = self.alloc, .layers = self.layers() };
++        self.playLoops(h);
++        var paint: Paint = .{ .alloc = self.alloc, .sink = .{ .layers = self.layers() } };
          defer paint.deinit();
          const menu = self.menu_place != null;
          // The renderer waits for this paint, as it waited for the lock,
-@@ -2204,6 +2268,8 @@ pub const Hotty = struct {
+@@ -2181,17 +2321,17 @@ pub const Hotty = struct {
+         self.painting = true;
+         mutex.unlock(io);
+         const fx = paint.effects();
+-        hotty_host_render(h, &paint, Paint.onFrame);
++        hotty_host_render(h, &paint.sink, Paint.onFrame);
+         hotty_host_events(h, &fx);
+         if (menu) {
+-            hotty_host_redeliver(h, menu_name);
+-            hotty_host_render(h, &paint, Paint.onFrame);
++            self.redeliver(h, menu_name);
++            hotty_host_render(h, &paint.sink, Paint.onFrame);
+         }
+         self.relock();
+         // The lock held again, the host is this thread's until it lets go.
+         self.painting = false;
+         defer self.host_cond.broadcast(io);
+-        var ctx: RenderCtx = .{ .self = self, .t = t };
++        var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
+         paint.replay(self);
+         self.dropMenu(t, &ctx);
+         // A frame with too little in it to carry out (a part of a surface
+@@ -2200,10 +2340,12 @@ pub const Hotty = struct {
+         var again = !menu and self.menu_place != null;
+         for (paint.frames.items) |*f| {
+             if (self.applyFrame(t, f, &ctx)) continue;
+-            hotty_host_redeliver(h, f.name.ptr);
++            self.redeliver(h, f.name.ptr);
              again = true;
          }
          if (again and self.render(t)) ctx.drew = true;
-+        if (paint.layered) self.layered = true;
++        if (paint.sink.layered) self.layered = true;
 +        self.afterPaint(t);
          // Output that came during an input's paint keeps its hold.
          if (!self.hold_wanted and (hold or !self.paint_holds)) self.unhold();
          return ctx.drew;
-@@ -2228,6 +2294,10 @@ pub const Hotty = struct {
+@@ -2228,6 +2370,9 @@ pub const Hotty = struct {
          alloc: Allocator,
          frames: std.ArrayListUnmanaged(Frame) = .empty,
          effects_: std.ArrayListUnmanaged(Effect) = .empty,
-+        /// The apprt's layers, which take frames as they come (`onFrame`).
-+        layers: ?*hotty_layers.Layers = null,
-+        /// A layer took a frame.
-+        layered: bool = false,
++        /// The apprt's layers, which take frames and loops as they come
++        /// (`onFrame`, `onLoops`).
++        sink: Sink,
  
          const Frame = struct {
              name: [:0]u8,
-@@ -2358,6 +2428,11 @@ pub const Hotty = struct {
+@@ -2357,7 +2502,13 @@ pub const Hotty = struct {
+             nrects: usize,
              full: bool,
          ) callconv(.c) void {
-             const self: *Paint = @ptrCast(@alignCast(ctx_ptr.?));
+-            const self: *Paint = @ptrCast(@alignCast(ctx_ptr.?));
++            const sink: *Sink = @ptrCast(@alignCast(ctx_ptr.?));
++            const self: *Paint = @fieldParentPtr("sink", sink);
 +            // A layer's frame needs no image, only its size when that changes.
-+            if (self.layers) |ls| if (ls.write(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full)) {
-+                self.layered = true;
++            if (sink.layers.write(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full)) {
++                sink.layered = true;
 +                if (!full) return;
-+            };
++            }
              self.collect(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, rects[0..nrects], full) catch
                  log.warn("hotty: surface {s} not updated, out of memory", .{surface});
          }
-@@ -2516,6 +2591,7 @@ pub const Hotty = struct {
+@@ -2463,8 +2614,8 @@ pub const Hotty = struct {
+     fn applyMenu(self: *Hotty, t: *terminal.Terminal, h: *Host, ctx: *RenderCtx) void {
+         self.dropMenu(t, ctx);
+         if (self.menu_place == null) return;
+-        hotty_host_redeliver(h, menu_name);
+-        hotty_host_render(h, ctx, onFrame);
++        self.redeliver(h, menu_name);
++        hotty_host_render(h, &ctx.sink, onFrame);
+     }
+ 
+     /// The menu hidden: its image goes.
+@@ -2515,7 +2666,9 @@ pub const Hotty = struct {
+         nrects: usize,
          full: bool,
      ) callconv(.c) void {
-         const ctx: *RenderCtx = @ptrCast(@alignCast(ctx_ptr.?));
+-        const ctx: *RenderCtx = @ptrCast(@alignCast(ctx_ptr.?));
++        const sink: *Sink = @ptrCast(@alignCast(ctx_ptr.?));
++        const ctx: *RenderCtx = @fieldParentPtr("sink", sink);
 +        const drew = ctx.drew;
          ctx.drew = true;
          const self = ctx.self;
          const t = ctx.t;
-@@ -2541,6 +2617,15 @@ pub const Hotty = struct {
+@@ -2541,6 +2694,15 @@ pub const Hotty = struct {
              return;
          }
  
@@ -963,7 +1367,7 @@ index ed75a327f..3bb362370 100644
          const placed = self.placed.get(name) orelse return;
          const screen = t.screens.get(placed.screen) orelse return;
          const storage = &screen.kitty_images;
-@@ -2696,6 +2781,10 @@ pub const Hotty = struct {
+@@ -2696,6 +2858,10 @@ pub const Hotty = struct {
  
      /// A tightly packed straight-alpha copy of rectangle `r` of a
      /// premultiplied frame.
@@ -974,7 +1378,7 @@ index ed75a327f..3bb362370 100644
      fn straight(alloc: Allocator, frame: []const u8, stride: usize, r: Rect) ![]u8 {
          const row_len = @as(usize, r.w) * 4;
          const out = try alloc.alloc(u8, row_len * r.h);
-@@ -5051,6 +5140,30 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
+@@ -5051,6 +5217,30 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
      try t.expectEqual(Hotty.Fate.left_alt, Hotty.fate(&term, p));
  }
  

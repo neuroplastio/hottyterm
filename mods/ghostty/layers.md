@@ -15,9 +15,14 @@ kitty image again whole. A layer is kept by surface name: placed again
 with a new image, it takes that image's pixels, with a version no other
 layer's pixels share. A change of layers marks the image storage mutated
 (`markMutated`), so the next edit gets a stamp of its own.
+A layer also keeps its surface's loops, the infinite animations
+hotty-blitz offers once it has seen them whole (`Loops`), for an apprt
+that plays them; a surface that is no layer declines them. They come off
+with the frame after them, under the store's lock.
 
-**Why we carry it:** it's stage 1 of `docs/compositor.md`, the browser's
-model: only a surface's changed pixels move. The apprt patches
+**Why we carry it:** it's stages 1 and 2a of `docs/compositor.md`, the
+browser's model: only a surface's changed pixels move, and its loops run
+in the compositor. The apprt patches
 (`layers-gtk.md`, `layers-macos.md`) composite them.
 
 **For upstream:** no. It's built on hotty's surfaces. Animated kitty

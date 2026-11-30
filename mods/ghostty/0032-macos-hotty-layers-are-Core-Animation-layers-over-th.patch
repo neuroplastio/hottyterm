@@ -12,22 +12,33 @@ the newest first, and draws no terminal frame. Where the layers show
 goes with the terminal frame's IOSurface, and the main thread lays them
 out as it shows that IOSurface, in the same transaction.
 
+A layer's loops are sublayers of its content. A flipbook is a discrete
+CAKeyframeAnimation on contents, of CGImages shared by the keys that show
+them; a fade is its high image at a linearly keyframed opacity over its
+low one. Each repeats with its period, begun as far back as the loop is
+into its period now, and the window server plays it: hottyterm and
+hotty-blitz do nothing per frame. The IOSurface shows their rectangles
+cleared, and the pixels again when they come off, in the transaction
+that takes the sublayers off.
+
+Upstream lines: 4, the two calculation modes in pkg/macos/animation.zig.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- pkg/macos/animation.zig               |   4 +
+ pkg/macos/animation.zig               |   8 +
  src/renderer/Metal.zig                |  20 +-
  src/renderer/generic.zig              |   7 +
- src/renderer/metal/HottyLayers.zig    | 359 ++++++++++++++++++++++++++
+ src/renderer/metal/HottyLayers.zig    | 585 ++++++++++++++++++++++++++
  src/renderer/metal/IOSurfaceLayer.zig |  12 +-
  src/renderer/metal/Target.zig         |   5 +
- 6 files changed, 403 insertions(+), 4 deletions(-)
+ 6 files changed, 633 insertions(+), 4 deletions(-)
  create mode 100644 src/renderer/metal/HottyLayers.zig
 
 diff --git a/pkg/macos/animation.zig b/pkg/macos/animation.zig
-index 247f97605..6ae7f9a33 100644
+index 247f97605..f41d2bc67 100644
 --- a/pkg/macos/animation.zig
 +++ b/pkg/macos/animation.zig
-@@ -4,6 +4,10 @@ pub const c = @import("animation/c.zig").c;
+@@ -4,6 +4,14 @@ pub const c = @import("animation/c.zig").c;
  pub extern "c" const kCAGravityTopLeft: *anyopaque;
  pub extern "c" const kCAGravityBottomLeft: *anyopaque;
  pub extern "c" const kCAGravityCenter: *anyopaque;
@@ -35,6 +46,10 @@ index 247f97605..6ae7f9a33 100644
 +
 +/// https://developer.apple.com/documentation/quartzcore/calayer/filters?language=objc
 +pub extern "c" const kCAFilterNearest: *anyopaque;
++
++/// https://developer.apple.com/documentation/quartzcore/cakeyframeanimation/calculationmode?language=objc
++pub extern "c" const kCAAnimationLinear: *anyopaque;
++pub extern "c" const kCAAnimationDiscrete: *anyopaque;
  
  test {
      @import("std").testing.refAllDecls(@This());
@@ -129,10 +144,10 @@ index 81885b5d7..70d78620c 100644
              defer frame_ctx.complete(sync);
 diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
 new file mode 100644
-index 000000000..21ac7d716
+index 000000000..024bff9c5
 --- /dev/null
 +++ b/src/renderer/metal/HottyLayers.zig
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,585 @@
 +//! hottyterm: hotty surfaces as Core Animation layers over the terminal's
 +//! (hotty_layers.zig). Each shows an IOSurface the window server composites
 +//! with the terminal's; a change to one writes only what changed into an
@@ -142,6 +157,12 @@ index 000000000..21ac7d716
 +//! frame's completion stages it by the frame's IOSurface, and the main
 +//! thread lays the layers out as it shows that IOSurface, in the same
 +//! transaction. Everything else here is the main thread's.
++//!
++//! A layer's loops (`hotty_layers.Loops`) are sublayers of its content,
++//! each a keyframe animation the window server plays: a flipbook on
++//! `contents`, a fade on the opacity of its high image over its low one.
++//! The IOSurface shows their rectangles cleared, and the pixels again
++//! when they come off, in the transaction that takes them off.
 +const HottyLayers = @This();
 +
 +const std = @import("std");
@@ -156,6 +177,7 @@ index 000000000..21ac7d716
 +const Geometry = hotty_layers.Geometry;
 +const Rect = hotty_layers.Rect;
 +const Region = hotty_layers.Region;
++const Loops = hotty_layers.Loops;
 +
 +const alloc = std.heap.c_allocator;
 +
@@ -202,6 +224,35 @@ index 000000000..21ac7d716
 +    h: u32 = 0,
 +    slots: std.ArrayListUnmanaged(Slot) = .empty,
 +    newest: ?usize = null,
++    /// What plays over the pixels, held.
++    loops: ?*Loops = null,
++    /// Its sublayers of `content`, and the rectangles they cover, which
++    /// the IOSurface shows cleared.
++    loop_layers: std.ArrayListUnmanaged(LoopLayer) = .empty,
++    loop_rects: std.ArrayListUnmanaged(Rect) = .empty,
++    /// Points per pixel of the image, as `content` is laid out.
++    kx: f64 = 0,
++    ky: f64 = 0,
++
++    const LoopLayer = struct { layer: objc.Object, rect: Rect };
++
++    /// Lays the loops' sublayers out over their rectangles.
++    fn layoutLoops(self: *Entry) void {
++        for (self.loop_layers.items) |l| l.layer.setProperty("frame", graphics.Rect.init(
++            @as(f64, @floatFromInt(l.rect.x)) * self.kx,
++            @as(f64, @floatFromInt(l.rect.y)) * self.ky,
++            @as(f64, @floatFromInt(l.rect.w)) * self.kx,
++            @as(f64, @floatFromInt(l.rect.h)) * self.ky,
++        ));
++    }
++
++    fn dropLoopLayers(self: *Entry) void {
++        for (self.loop_layers.items) |l| {
++            l.layer.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
++            l.layer.release();
++        }
++        self.loop_layers.clearRetainingCapacity();
++    }
 +
 +    fn dropSlots(self: *Entry) void {
 +        for (self.slots.items) |*s| {
@@ -215,6 +266,10 @@ index 000000000..21ac7d716
 +    fn deinit(self: *Entry) void {
 +        self.dropSlots();
 +        self.slots.deinit(alloc);
++        self.dropLoopLayers();
++        self.loop_layers.deinit(alloc);
++        self.loop_rects.deinit(alloc);
++        if (self.loops) |l| l.release();
 +        self.clip.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
 +        self.content.release();
 +        self.clip.release();
@@ -253,6 +308,7 @@ index 000000000..21ac7d716
 +    if (self.store.load(.acquire) != null) return;
 +    store.setNotifier(.{ .ctx = self, .f = &notify });
 +    self.store.store(store, .release);
++    store.plays_loops.store(true, .release);
 +    store.enabled.store(true, .release);
 +}
 +
@@ -348,8 +404,8 @@ index 000000000..21ac7d716
 +            gop.value_ptr.* = .{ .clip = clip, .content = content };
 +        }
 +        const e = gop.value_ptr;
-+        const resized = self.refresh(store, g.image_id, e);
-+        if (!laid_out and !resized and gop.found_existing) continue;
++        const r = self.refresh(store, g.image_id, e, scale);
++        if (!laid_out and !r.resized and !r.looped and gop.found_existing) continue;
 +        if (e.w == 0 or e.h == 0 or g.source_w == 0 or g.source_h == 0) continue;
 +        e.clip.setProperty("zPosition", @as(f64, @floatFromInt(i)));
 +        e.clip.setProperty("contentsScale", scale);
@@ -369,6 +425,9 @@ index 000000000..21ac7d716
 +            @as(f64, @floatFromInt(e.w)) * sx / scale,
 +            @as(f64, @floatFromInt(e.h)) * sy / scale,
 +        ));
++        e.kx = sx / scale;
++        e.ky = sy / scale;
++        e.layoutLoops();
 +    }
 +
 +    if (!laid_out) return;
@@ -384,9 +443,16 @@ index 000000000..21ac7d716
 +    }
 +}
 +
++const Refreshed = struct {
++    /// The image's size changed.
++    resized: bool = false,
++    /// Its loops did.
++    looped: bool = false,
++};
++
 +/// Writes image `id`'s new pixels into an IOSurface of `e` the window
-+/// server is not reading, and shows it. True when its size changed.
-+fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry) bool {
++/// server is not reading, and shows it, with the loops that play over it.
++fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry, scale: f64) Refreshed {
 +    // A slot to write first: one not shown, else a new one.
 +    var free: ?usize = null;
 +    for (e.slots.items, 0..) |s, i| {
@@ -400,8 +466,10 @@ index 000000000..21ac7d716
 +        free = if (e.newest == 0) 1 else 0;
 +    }
 +
-+    const t = store.take(id, e.version, &self.changed) orelse return false;
++    const t = store.take(id, e.version, &self.changed) orelse return .{};
 +    defer t.buffer.release();
++    var loops = t.loops;
++    defer if (loops) |l| l.release();
 +    const resized = e.w != t.w or e.h != t.h;
 +    if (resized) {
 +        e.dropSlots();
@@ -410,8 +478,38 @@ index 000000000..21ac7d716
 +        free = null;
 +    }
 +    const whole = [_]Rect{.{ .x = 0, .y = 0, .w = t.w, .h = t.h }};
++    // New loops: where the old ones played shows the pixels again, and
++    // where the new ones play is cleared.
++    const looped = loops != e.loops;
++    var changed: []const Rect = t.changed;
++    if (looped) {
++        var ok = true;
++        for (e.loop_rects.items) |r| self.changed.append(alloc, r) catch {
++            ok = false;
++        };
++        e.loop_rects.clearRetainingCapacity();
++        if (loops) |l| for (l.items) |lp| if (clamp(lp.rect, t.w, t.h)) |r| {
++            e.loop_rects.append(alloc, r) catch {};
++            self.changed.append(alloc, r) catch {
++                ok = false;
++            };
++        };
++        changed = if (ok) self.changed.items else &whole;
++    }
++    defer if (looped) {
++        e.dropLoopLayers();
++        if (e.loops) |l| l.release();
++        e.loops = loops;
++        if (loops) |l| self.play(e, l, scale);
++        loops = null;
++    };
++    const result: Refreshed = .{ .resized = resized, .looped = looped };
++    if (changed.len == 0 and e.newest != null) {
++        e.version = t.version;
++        return result;
++    }
 +    const at = free orelse at: {
-+        const colorspace = graphics.ColorSpace.createNamed(.sRGB) catch return resized;
++        const colorspace = graphics.ColorSpace.createNamed(.sRGB) catch return result;
 +        defer colorspace.release();
 +        const surface = IOSurface.init(.{
 +            .width = @intCast(t.w),
@@ -419,22 +517,22 @@ index 000000000..21ac7d716
 +            .pixel_format = .@"32BGRA",
 +            .bytes_per_element = 4,
 +            .colorspace = colorspace,
-+        }) catch return resized;
++        }) catch return result;
 +        e.slots.append(alloc, .{ .surface = surface }) catch {
 +            surface.deinit();
-+            return resized;
++            return result;
 +        };
 +        e.slots.items[e.slots.items.len - 1].stale.add(whole[0]);
 +        break :at e.slots.items.len - 1;
 +    };
 +    const slot = &e.slots.items[at];
 +
-+    if (IOSurfaceLock(slot.surface, 0, null) != 0) return resized;
++    if (IOSurfaceLock(slot.surface, 0, null) != 0) return result;
 +    const dst: [*]u8 = @ptrCast(IOSurfaceGetBaseAddress(slot.surface));
 +    const dst_stride = IOSurfaceGetBytesPerRow(slot.surface);
 +    // Up to date with the newest first; without one, all of it comes from
 +    // the pixels.
-+    var upload: []const Rect = t.changed;
++    var upload: []const Rect = changed;
 +    if (e.newest) |n| {
 +        const src_surface = e.slots.items[n].surface;
 +        if (slot.stale.rects.items.len > 0 and IOSurfaceLock(src_surface, kIOSurfaceLockReadOnly, null) == 0) {
@@ -453,13 +551,154 @@ index 000000000..21ac7d716
 +    } else upload = &whole;
 +    slot.stale.rects.clearRetainingCapacity();
 +    for (upload) |r| writeBgra(dst, dst_stride, t.buffer.data, t.w, r);
++    for (e.loop_rects.items) |r| clear(dst, dst_stride, r);
 +    _ = IOSurfaceUnlock(slot.surface, 0, null);
 +
-+    for (e.slots.items, 0..) |*o, i| if (i != at) for (upload) |r| o.stale.add(r);
++    for (e.slots.items, 0..) |*o, i| if (i != at) {
++        for (upload) |r| o.stale.add(r);
++        for (e.loop_rects.items) |r| o.stale.add(r);
++    };
 +    e.newest = at;
 +    e.version = t.version;
 +    e.content.setProperty("contents", slot.surface);
-+    return resized;
++    return result;
++}
++
++/// `r` within a `w` by `h` image, or null if none of it is.
++fn clamp(r: Rect, w: u32, h: u32) ?Rect {
++    if (r.x >= w or r.y >= h) return null;
++    const c: Rect = .{ .x = r.x, .y = r.y, .w = @min(r.w, w - r.x), .h = @min(r.h, h - r.y) };
++    return if (c.w == 0 or c.h == 0) null else c;
++}
++
++/// Rect `r` of `dst` transparent.
++fn clear(dst: [*]u8, dst_stride: usize, r: Rect) void {
++    for (0..r.h) |dy| @memset(dst[(@as(usize, r.y) + dy) * dst_stride + @as(usize, r.x) * 4 ..][0 .. @as(usize, r.w) * 4], 0);
++}
++
++/// Makes `loops`' sublayers of `e.content`, playing from where each is in
++/// its period now. A key's image is shared by every key that shows it.
++fn play(self: *HottyLayers, e: *Entry, loops: *const Loops, scale: f64) void {
++    _ = self;
++    const colorspace = graphics.ColorSpace.createNamed(.sRGB) catch return;
++    defer colorspace.release();
++    var images: std.ArrayListUnmanaged(*anyopaque) = .empty;
++    defer images.deinit(alloc);
++    for (loops.items) |*l| {
++        defer {
++            for (images.items) |img| mc.CFRelease(img);
++            images.clearRetainingCapacity();
++        }
++        for (l.images) |px| images.append(alloc, cgImage(colorspace, px, l.rect) orelse return) catch return;
++        if (l.fade) {
++            const low = loopLayer(e, l.rect, scale) orelse return;
++            low.setProperty("contents", images.items[0]);
++            const high = loopLayer(e, l.rect, scale) orelse return;
++            high.setProperty("contents", images.items[1]);
++            high.setProperty("opacity", l.weight[0]);
++            var values: std.ArrayListUnmanaged(*anyopaque) = .empty;
++            defer {
++                for (values.items) |v| mc.CFRelease(v);
++                values.deinit(alloc);
++            }
++            for (l.weight) |w| values.append(alloc, number(w)) catch return;
++            animate(high, "opacity", macos.animation.kCAAnimationLinear, l, values.items);
++        } else {
++            const layer = loopLayer(e, l.rect, scale) orelse return;
++            layer.setProperty("contents", images.items[l.index[0]]);
++            var values: std.ArrayListUnmanaged(*anyopaque) = .empty;
++            defer values.deinit(alloc);
++            for (l.index) |k| values.append(alloc, images.items[k]) catch return;
++            animate(layer, "contents", macos.animation.kCAAnimationDiscrete, l, values.items);
++        }
++    }
++    e.layoutLoops();
++}
++
++/// A sublayer of `e.content` over `rect`, with no implicit animations.
++fn loopLayer(e: *Entry, rect: Rect, scale: f64) ?objc.Object {
++    const layer = (IOSurfaceLayer.init() catch return null).layer;
++    e.loop_layers.append(alloc, .{ .layer = layer, .rect = rect }) catch {
++        layer.release();
++        return null;
++    };
++    layer.setProperty("contentsGravity", macos.animation.kCAGravityResize);
++    layer.setProperty("magnificationFilter", macos.animation.kCAFilterNearest);
++    layer.setProperty("minificationFilter", macos.animation.kCAFilterNearest);
++    layer.setProperty("contentsScale", scale);
++    e.content.msgSend(void, objc.sel("addSublayer:"), .{layer.value});
++    return layer;
++}
++
++/// Plays `values` on `layer`'s `key` at loop `l`'s keys, repeating every
++/// period from where it is in its period now. Discrete keyframes take one
++/// key time more than values, the last at 1 (CAKeyframeAnimation's
++/// `keyTimes`): the last value shows until the period ends.
++fn animate(layer: objc.Object, key: []const u8, mode: *anyopaque, l: *const Loops.Loop, values: []const *anyopaque) void {
++    const discrete = mode == macos.animation.kCAAnimationDiscrete;
++    var times: std.ArrayListUnmanaged(*anyopaque) = .empty;
++    defer {
++        for (times.items) |v| mc.CFRelease(v);
++        times.deinit(alloc);
++    }
++    for (l.at, 0..) |at, i| {
++        const last = !discrete and i == l.at.len - 1;
++        times.append(alloc, number(if (last) 1 else @min(at / l.period, 1))) catch return;
++    }
++    if (discrete) times.append(alloc, number(1)) catch return;
++
++    const path = macos.foundation.String.createWithBytes(key, .utf8, false) catch return;
++    defer path.release();
++    const anim = objc.getClass("CAKeyframeAnimation").?.msgSend(objc.Object, objc.sel("animationWithKeyPath:"), .{path});
++    const value_array = array(values);
++    defer value_array.release();
++    const time_array = array(times.items);
++    defer time_array.release();
++    anim.setProperty("values", value_array);
++    anim.setProperty("keyTimes", time_array);
++    anim.setProperty("calculationMode", mode);
++    anim.setProperty("duration", l.period);
++    anim.setProperty("repeatCount", std.math.inf(f32));
++    anim.setProperty("removedOnCompletion", false);
++    // Begun as many seconds ago as the loop is into its period now, in
++    // the layer's time.
++    const now = layer.msgSend(f64, objc.sel("convertTime:fromLayer:"), .{ CACurrentMediaTime(), @as(objc.c.id, null) });
++    anim.setProperty("beginTime", now - @mod(hotty_layers.clock() - l.start, l.period));
++    layer.msgSend(void, objc.sel("addAnimation:forKey:"), .{ anim.value, path });
++}
++
++/// An NSArray of `items`, retained; release it.
++fn array(items: []const *anyopaque) objc.Object {
++    const a = objc.getClass("NSArray").?.msgSend(objc.Object, objc.sel("alloc"), .{});
++    return a.msgSend(objc.Object, objc.sel("initWithObjects:count:"), .{ items.ptr, items.len });
++}
++
++/// An NSNumber, retained; release it.
++fn number(v: f64) *anyopaque {
++    const n = objc.getClass("NSNumber").?.msgSend(objc.Object, objc.sel("alloc"), .{});
++    return n.msgSend(*anyopaque, objc.sel("initWithDouble:"), .{v});
++}
++
++/// A CGImage of premultiplied RGBA `px`, `rect`'s size; release it.
++fn cgImage(colorspace: *graphics.ColorSpace, px: []const u8, rect: Rect) ?*anyopaque {
++    const data = mc.CFDataCreate(null, px.ptr, @intCast(px.len)) orelse return null;
++    defer mc.CFRelease(data);
++    const provider = mc.CGDataProviderCreateWithCFData(data) orelse return null;
++    defer mc.CGDataProviderRelease(provider);
++    const img = mc.CGImageCreate(
++        rect.w,
++        rect.h,
++        8,
++        32,
++        @as(usize, rect.w) * 4,
++        @ptrCast(colorspace),
++        mc.kCGImageAlphaPremultipliedLast | mc.kCGBitmapByteOrderDefault,
++        provider,
++        null,
++        false,
++        mc.kCGRenderingIntentDefault,
++    ) orelse return null;
++    return @ptrCast(img);
 +}
 +
 +/// Rect `r` of premultiplied RGBA `src` (`w` pixels a row) into BGRA `dst`.
@@ -491,6 +730,8 @@ index 000000000..21ac7d716
 +extern "c" fn IOSurfaceGetBaseAddress(surface: *IOSurface) *anyopaque;
 +extern "c" fn IOSurfaceGetBytesPerRow(surface: *IOSurface) usize;
 +extern "c" fn IOSurfaceIsInUse(surface: *IOSurface) bool;
++extern "c" fn CACurrentMediaTime() f64;
++const mc = macos.c;
 +extern "c" fn dispatch_async_f(queue: *anyopaque, ctx: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
 diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfaceLayer.zig
 index 8a11a3590..1e5a90659 100644

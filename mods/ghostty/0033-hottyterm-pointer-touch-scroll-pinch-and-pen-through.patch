@@ -316,7 +316,7 @@ index 01b9a8960..522e0716c 100644
  
          // Give the render surface a pointer to the core surface so it
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 3bb362370..6748ce3d5 100644
+index 77cc5b518..7e6eff2d1 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -676,9 +676,108 @@ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
@@ -429,7 +429,7 @@ index 3bb362370..6748ce3d5 100644
  /// (ctx, surface, w, h, premultiplied rgba of the whole frame, stride, damaged
  /// rects, count, full): only the rects changed; copy just those.
  const FrameFn = *const fn (?*anyopaque, [*:0]const u8, u32, u32, [*]const u8, usize, [*]const Rect, usize, bool) callconv(.c) void;
-@@ -697,16 +796,14 @@ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+@@ -719,16 +818,14 @@ extern fn hotty_host_set_loops(h: *Host, cb: ?LoopsFn) void;
  extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
  extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
  extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
@@ -450,7 +450,7 @@ index 3bb362370..6748ce3d5 100644
  extern fn hotty_host_blur(h: *Host, surface: [*:0]const u8, fx: *const Effects) void;
  extern fn hotty_host_focused(h: *Host) ?[*:0]const u8;
  extern fn hotty_host_cursor(h: *Host, surface: [*:0]const u8) ?[*:0]const u8;
-@@ -847,12 +944,9 @@ test cssPx {
+@@ -869,12 +966,9 @@ test cssPx {
      try t.expectApproxEqAbs(@as(f32, 2), cssPx(.{ .points = 28, .xdpi = 144, .ydpi = 144 }, 14, 72, 1).scale, 0.0001);
  }
  
@@ -466,7 +466,7 @@ index 3bb362370..6748ce3d5 100644
  
  /// Whose a touch is after one of its phases (SPEC §9.1, §9.6), for the
  /// apprt.
-@@ -877,6 +971,35 @@ pub const Touch = enum {
+@@ -899,6 +993,35 @@ pub const Touch = enum {
      }
  };
  
@@ -502,7 +502,7 @@ index 3bb362370..6748ce3d5 100644
  /// A kitty display command (`a=p`): the graphics module does not export it.
  const KittyDisplay = @FieldType(kitty.graphics.Command.Control, "display");
  
-@@ -968,28 +1091,58 @@ pub const Hotty = struct {
+@@ -990,28 +1113,58 @@ pub const Hotty = struct {
      /// Buttons swallowed locally because Blitz already saw their DOM number
      /// or because only such a button was left holding the surface.
      local_buttons: MouseButtons = .{},
@@ -577,7 +577,7 @@ index 3bb362370..6748ce3d5 100644
      wheel_took: bool = false,
      wheel_at: i96 = 0,
      /// The paint thread is handing pending input over: it paints next.
-@@ -1417,6 +1570,7 @@ pub const Hotty = struct {
+@@ -1442,6 +1595,7 @@ pub const Hotty = struct {
          else
              null;
          const css = cssPx(self.font_size, self.original_points, font.face.default_dpi, override);
@@ -585,7 +585,7 @@ index 3bb362370..6748ce3d5 100644
          return .{
              .cell_w = cell_w,
              .cell_h = cell_h,
-@@ -1445,6 +1599,7 @@ pub const Hotty = struct {
+@@ -1471,6 +1625,7 @@ pub const Hotty = struct {
              // kitty z below the backgrounds' line (`stackZ`).
              hotty_host_set_backdrops(h, true);
              hotty_host_set_reduced_motion(h, self.reduced_motion);
@@ -593,7 +593,7 @@ index 3bb362370..6748ce3d5 100644
              hotty_host_set_refresh_rate(h, self.refresh_mhz);
              log.info("host refresh rate {d} mHz", .{self.refresh_mhz});
              hotty_host_set_network(h, self.settings.net.ptr);
-@@ -1545,7 +1700,8 @@ pub const Hotty = struct {
+@@ -1571,7 +1726,8 @@ pub const Hotty = struct {
          self.placed.clearRetainingCapacity();
          self.hover_len = 0;
          self.capture_len = 0;
@@ -603,7 +603,7 @@ index 3bb362370..6748ce3d5 100644
          self.setLink(null);
          // RIS drops the commands taken on both screens (SPEC §10.6), and
          // the menu with its image.
-@@ -2982,12 +3138,12 @@ pub const Hotty = struct {
+@@ -3059,12 +3215,12 @@ pub const Hotty = struct {
      }
  
      /// A left press's or release's count in its run of clicks (SPEC §9),
@@ -618,7 +618,7 @@ index 3bb362370..6748ce3d5 100644
          switch (kind) {
              .up => return if (self.last_press) |p| p.count else 1,
              .down => {},
-@@ -3055,13 +3211,12 @@ pub const Hotty = struct {
+@@ -3132,13 +3288,12 @@ pub const Hotty = struct {
          if (self.captureIsLocal()) return true;
          if (self.placed.count() == 0) return captured;
          const target = if (captured) self.capturedTarget(t, px, py) else self.hit(t, px, py);
@@ -633,7 +633,7 @@ index 3bb362370..6748ce3d5 100644
              self.hover_len = 0;
          }
          if (target) |tg| {
-@@ -3071,7 +3226,7 @@ pub const Hotty = struct {
+@@ -3148,7 +3303,7 @@ pub const Hotty = struct {
                  @memcpy(self.hover[0..tg.name.len], tg.name);
                  self.hover_len = tg.name.len;
              }
@@ -642,7 +642,7 @@ index 3bb362370..6748ce3d5 100644
              if (!captured or took or self.link_press) {
                  const css = hotty_host_cursor(h, name.ptr);
                  self.shape = if (css) |c| terminal.MouseShape.fromString(std.mem.span(c)) orelse .default else .default;
-@@ -3088,19 +3243,35 @@ pub const Hotty = struct {
+@@ -3165,19 +3320,35 @@ pub const Hotty = struct {
          return captured or target != null;
      }
  
@@ -686,7 +686,7 @@ index 3bb362370..6748ce3d5 100644
      }
  
      /// The pointer left the terminal's window: the surface it was over is
-@@ -3110,10 +3281,9 @@ pub const Hotty = struct {
+@@ -3187,10 +3358,9 @@ pub const Hotty = struct {
      fn leaveWindow(self: *Hotty, t: *terminal.Terminal, mods: u32) void {
          if (!self.captured_buttons.empty() or self.program_hold or self.hover_len == 0) return;
          const h = self.hostReady() orelse return;
@@ -698,7 +698,7 @@ index 3bb362370..6748ce3d5 100644
          self.hover_len = 0;
          self.shape = null;
          self.setLink(null);
-@@ -3146,28 +3316,39 @@ pub const Hotty = struct {
+@@ -3223,28 +3393,39 @@ pub const Hotty = struct {
          return consumed;
      }
  
@@ -753,7 +753,7 @@ index 3bb362370..6748ce3d5 100644
          }
          const h = self.hostReady() orelse return false;
          const fx = self.effects();
-@@ -3177,9 +3358,10 @@ pub const Hotty = struct {
+@@ -3254,9 +3435,10 @@ pub const Hotty = struct {
              (std.mem.printSentinel(&name_buf, "{s}", .{tg.name}, 0) catch return false).ptr
          else
              null;
@@ -767,7 +767,7 @@ index 3bb362370..6748ce3d5 100644
          self.wheel_took = took;
          self.inputPaint(t, h);
          // Scrollbars show as it scrolls, and fade.
-@@ -3187,6 +3369,91 @@ pub const Hotty = struct {
+@@ -3264,6 +3446,91 @@ pub const Hotty = struct {
          return took;
      }
  
@@ -859,7 +859,7 @@ index 3bb362370..6748ce3d5 100644
      /// How soon a scroll comes after the last for it to be the same
      /// gesture's, whose surface takes it while a paint is under way.
      const wheel_gesture_ms = 100;
-@@ -3219,14 +3486,17 @@ pub const Hotty = struct {
+@@ -3296,14 +3563,17 @@ pub const Hotty = struct {
          self.host_cond.broadcast(global.io());
      }
  
@@ -879,7 +879,7 @@ index 3bb362370..6748ce3d5 100644
          if (self.taking) return;
          const t = self.streamHandler().terminal;
          self.taking = true;
-@@ -3235,71 +3505,114 @@ pub const Hotty = struct {
+@@ -3312,71 +3582,114 @@ pub const Hotty = struct {
              self.pending_hover = null;
              _ = self.pointer(t, m.px, m.py, m.mods);
          }
@@ -1032,7 +1032,7 @@ index 3bb362370..6748ce3d5 100644
          if (phase == .move) self.inputPaint(t, h) else if (self.render(t)) self.drew = true;
          // A drag that scrolls shows scrollbars, which fade.
          if (!self.taking) self.schedule(t);
-@@ -3314,18 +3627,31 @@ pub const Hotty = struct {
+@@ -3391,18 +3704,31 @@ pub const Hotty = struct {
      /// hotty-blitz decides whether it is the program's mouse, where it
      /// began in an area the program named (`a=touch`) while the program
      /// `reports` the mouse's buttons and the viewport shows the screen,
@@ -1073,7 +1073,7 @@ index 3bb362370..6748ce3d5 100644
          return switch (r) {
              1 => .hold,
              2 => .taken,
-@@ -3333,6 +3659,25 @@ pub const Hotty = struct {
+@@ -3410,6 +3736,25 @@ pub const Hotty = struct {
          };
      }
  
@@ -1099,7 +1099,7 @@ index 3bb362370..6748ce3d5 100644
      fn setLink(self: *Hotty, url: ?[]const u8) void {
          if (self.link) |old| {
              if (url != null and std.mem.eql(u8, old, url.?)) return;
-@@ -3709,6 +4054,70 @@ pub fn surfaceReducedMotion(s: *Surface, reduce: bool) void {
+@@ -3786,6 +4131,70 @@ pub fn surfaceReducedMotion(s: *Surface, reduce: bool) void {
      }
  }
  
@@ -1170,7 +1170,7 @@ index 3bb362370..6748ce3d5 100644
  /// GTK owns its settings; the connection lasts exactly as long as the core
  /// surface, and is disconnected before its terminal and host are freed.
  pub fn gtkWatchMotion(s: *Surface) void {
-@@ -3978,16 +4387,29 @@ pub const MouseButtons = struct {
+@@ -4055,16 +4464,29 @@ pub const MouseButtons = struct {
  /// GestureClick counts the first press. A capture-phase controller
  /// intercepts a chord press before GTK cancels that gesture, and delivers
  /// physical releases even if GTK has already stopped tracking the click.
@@ -1200,7 +1200,7 @@ index 3bb362370..6748ce3d5 100644
      if (kind != .button_press and kind != .button_release) return 0;
      const button_event: *@import("gdk").ButtonEvent = @ptrCast(event);
      const button = translate(button_event.getButton());
-@@ -4165,7 +4587,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+@@ -4242,7 +4664,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
              break :took captured;
          }
  
@@ -1209,7 +1209,7 @@ index 3bb362370..6748ce3d5 100644
          const count = if (button == .left)
              hs.clickCount(kind, pos, s.config.mouse_interval, @floatFromInt(s.size.cell.width))
          else
-@@ -4174,12 +4596,11 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+@@ -4251,12 +4673,11 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
          var owned = if (action == .press) captured else was_taken;
          if (!options.local_button) if (dom) |number| {
              if (button == .middle and action == .press) hotty_host_set_middle_paste(h, paste != null);
@@ -1224,7 +1224,7 @@ index 3bb362370..6748ce3d5 100644
          };
  
          if (action == .press and !owned and !hs.program_hold and !captured and hs.hover_len > 0) {
-@@ -4187,8 +4608,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+@@ -4264,8 +4685,7 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
              // Blitz cannot represent. Clear the preceding document hover.
              var name_buf: [73]u8 = undefined;
              const name = std.mem.printSentinel(&name_buf, "{s}", .{hs.hover[0..hs.hover_len]}, 0) catch "";
@@ -1234,7 +1234,7 @@ index 3bb362370..6748ce3d5 100644
              hs.hover_len = 0;
          }
          if (action == .press and owned) {
-@@ -4376,7 +4796,7 @@ pub fn menuPress(s: *Surface, button: input.MouseButton, action: input.MouseButt
+@@ -4453,7 +4873,7 @@ pub fn menuPress(s: *Surface, button: input.MouseButton, action: input.MouseButt
      if (!locked) lockState(s, @src());
      defer if (!locked) s.renderer_state.mutex.unlock(global.io());
      const hs = &s.io.terminal_stream.handler.hotty;
@@ -1243,7 +1243,7 @@ index 3bb362370..6748ce3d5 100644
      hs.program_hold = menuTakesRelease(&s.mouse.click_state, hs.program_hold);
  }
  
-@@ -4412,11 +4832,11 @@ test "menuTakesRelease" {
+@@ -4489,11 +4909,11 @@ test "menuTakesRelease" {
      try t.expect(!menuTakesRelease(&states, false));
  }
  
@@ -1260,7 +1260,7 @@ index 3bb362370..6748ce3d5 100644
  }
  
  /// The apprt's count of the press it is about to hand over in a run of
-@@ -4458,25 +4878,22 @@ fn windowLeft(s: *Surface, mods: input.Mods) void {
+@@ -4535,25 +4955,22 @@ fn windowLeft(s: *Surface, mods: input.Mods) void {
  /// a surface whose document scrolls (SPEC §5.3) is the surface's while it
  /// can move that way, and otherwise does what it does over the cells. True
  /// if a surface took it. Ghostty's offsets are positive towards the top and
@@ -1293,7 +1293,7 @@ index 3bb362370..6748ce3d5 100644
          drew = hs.drew;
          hs.drew = false;
          break :took took;
-@@ -4485,14 +4902,140 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+@@ -4562,14 +4979,140 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
      return took;
  }
  
@@ -1442,7 +1442,7 @@ index 3bb362370..6748ce3d5 100644
      const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
      const tp = coord.convert(.terminal, s.size).terminal;
      var drew = false;
-@@ -4501,14 +5044,14 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+@@ -4578,14 +5121,14 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
          defer s.renderer_state.mutex.unlock(global.io());
          const hs = &s.io.terminal_stream.handler.hotty;
          // A touch that only focuses the split, as a click then does
@@ -1461,7 +1461,7 @@ index 3bb362370..6748ce3d5 100644
          touchMouse(s, hs);
          drew = hs.drew;
          hs.drew = false;
-@@ -4518,6 +5061,182 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
+@@ -4595,6 +5138,182 @@ pub fn surfaceTouch(s: *Surface, phase: TouchPhase, pos: apprt.CursorPos, mods:
      return r;
  }
  
