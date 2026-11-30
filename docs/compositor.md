@@ -98,6 +98,56 @@ surface). The spec does not.
 
 ## Stage 2a: the loops run in the compositor (weeks)
 
+Landed on macOS: hotty-blitz 0.10.2 and patches 0030 and 0032
+(`mods/ghostty/layers*.md`). Once its loop cache has seen a surface's
+infinite animations whole, hotty-blitz offers them through
+`hotty_host_set_loops`, after the surface's frame: regions of that frame,
+each a flipbook (images and discrete keys) or a fade (an opaque high image
+over a low one at a linearly keyed opacity), with its period and where it
+is in it. What was built:
+
+- A layer takes the offer into the store beside its pixels, and the main
+  thread gets both in one take. A surface that is no layer (a backdrop,
+  under the text, on the other screen) declines it, and hotty-blitz goes
+  on drawing that surface. Once a surface's loops are taken, hotty-blitz
+  draws no frames of it and asks for none.
+- Each loop is a sublayer of the surface's content layer. A flipbook is a
+  discrete `CAKeyframeAnimation` on `contents`: CGImages shared by the keys
+  that show them, with key times at each key and a last one at 1, as
+  Apple's docs ask for discrete mode. A fade is two sublayers, the high
+  image's opacity keyframed linearly. Each one's `beginTime` is set as far
+  back as the loop is into its period, on Core Animation's clock.
+- The loop images are the rect's whole pixels, not something drawn over
+  the frame: the IOSurface shows each loop's rectangle cleared while it
+  plays.
+- Taken off (`n == 0`, or a redeliver), the loops leave the store with the
+  frame that follows, under its lock. The main thread removes the
+  sublayers and writes the pixels back in the same transaction.
+- A surface that is removed, hidden or unplaced loses its sublayers with
+  its layer. GTK registers no callback, so Linux draws as before.
+
+Measured with the idle probe (`scripts/probe-macos-idle.sh`) on the probe
+runner (a virtual M1, 3 CPUs), hottyterm's CPU over 10 s, in two runs of
+stage 2a:
+
+| | stage 1 | stage 2a |
+| --- | --- | --- |
+| static surfaces | 1.5% | 0.5%, 1.1% |
+| one pulsing dot | 4.9% | 0.3%, 0.4% |
+| plx page | 5.6% | 0.4%, 0.3% |
+| plx page, minimized | 0.0% | 0.0%, 0.1% |
+
+With the loops handed over, no thread of hottyterm's is above 0.1%, and
+the dot's `sample` finds every thread waiting. The probe's check matches
+each animated element of a strip (the dot, a fade, a square turning in
+steps, a colour swapping) between the two builds. Every shot of each
+element has an exact match on the other side, both ways.
+
+Linux is as before. Its GL compositor could play the same loops per vsync
+from a texture array, as planned below.
+
+The plan, as proposed:
+
 hotty-blitz's loop cache already holds, checked pixel for pixel against a
 full paint, what a compositor needs:
 
