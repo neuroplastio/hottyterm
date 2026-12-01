@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 15/35] gtk: the same toast is not queued again while it is up
+Subject: [PATCH 15/36] gtk: the same toast is not queued again while it is up
 
 Each clipboard write toasted "Copied to clipboard", and AdwToastOverlay
 shows toasts one at a time, so a program that wrote the clipboard many

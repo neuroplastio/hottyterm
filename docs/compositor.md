@@ -204,7 +204,8 @@ buffer's release off the socket, which wakes it anyway.
   (`xdg_toplevel`'s suspended state, which GTK reports) plays nothing: the
   terminal counts as hidden and its surfaces ask for no frames. One hidden
   without being suspended has its layers committed at the paint thread's
-  pace, as they were drawn before.
+  pace, as they were drawn before. (Loops handed over in stage 2a wait for
+  their frame callbacks.)
 
 **What it saves**, on the same headless sway at 2560×1440 and 144 Hz, one
 30×2-cell surface, per thread over 10 s (two rounds each, which agreed to
@@ -263,7 +264,7 @@ is in it. What was built:
   frame that follows, under its lock. The main thread removes the
   sublayers and writes the pixels back in the same transaction.
 - A surface that is removed, hidden or unplaced loses its sublayers with
-  its layer. GTK registers no callback, so Linux draws as before.
+  its layer. On Linux, see "Stage 2a on Wayland" below.
 
 Measured with the idle probe (`scripts/probe-macos-idle.sh`) on the probe
 runner (a virtual M1, 3 CPUs), hottyterm's CPU over 10 s, in two runs of
@@ -282,8 +283,56 @@ each animated element of a strip (the dot, a fade, a square turning in
 steps, a colour swapping) between the two builds. Every shot of each
 element has an exact match on the other side, both ways.
 
-Linux is as before. Its GL compositor could play the same loops per vsync
-from a texture array, as planned below.
+### Stage 2a on Wayland
+
+Landed as patch 0036 (`mods/ghostty/layers-wayland-loops.md`), on the
+subsurfaces of stage 1. X11, and a layer GTK draws, are as before.
+
+- A layer's loops play in subsurfaces of its own, over its pixels, which
+  are cleared where they play. A flipbook is one shm buffer per image,
+  attached as its keys come, on one GLib timer for the window. A fade is
+  its two images, the high one at the curve's opacity through
+  `wp_alpha_modifier_v1` (sway 1.12, Hyprland 0.57), set at each frame
+  callback. A compositor without it gets no fades: they are refused, and
+  hotty-blitz paints them.
+- Each commit of a loop waits for its frame callback before the next, so
+  a hidden window, which gets none, plays nothing until it shows.
+- Each subsurface is padded to whole surface units, as the layer is at a
+  fractional scale, so each image pixel lands on one device pixel.
+- A layer plays loops only while it is a subsurface. One GTK draws (an
+  overlay over it) gives them back: the store asks the terminal's thread
+  for a redeliver, and hotty-blitz paints them again. Once the layer is a
+  subsurface again, the offer it refused meanwhile is asked for again. The
+  one frame GTK draws every layer in because an overlay came or went keeps
+  them, showing the loop as it was at the handover; the next frame
+  decides.
+
+hotty-blitz keeps a loop as frames while they fit 8 MB a surface, and
+only past that as a fade: a small pulsing dot is a flipbook of a frame
+per vsync. Measured on the headless sway of stage 1 (2560×1440, 144 Hz),
+per thread over 10 s, 30×2 cells (the panel 80×20), at load under 8:
+
+| page | stage 1 (subsurfaces) | stage 2a |
+|---|---|---|
+| pulsing dot (flipbook, 174 keys) | 0.015 cores: paint 0.007, io 0.004, main 0.003 | 0.007: main |
+| spinner (flipbook) | 0.014 | 0.010: main 0.008, renderer 0.002 |
+| three dots (one flipbook) | 0.014 | 0.007 |
+| pulsing 600×300 panel (fade) | 0.060: paint 0.048 | 0.005 |
+| still surface | 0.000 | 0.000 |
+
+An earlier round, at load 5, agreed within 0.006. hotty-blitz's threads
+are idle in 2a; what is left is the main thread attaching a flipbook's
+145 keys a second, or setting a fade's opacity once a frame. The pixels
+are the same: each shot of the dot is the flipbook image due at its time
+(within 2 per channel), and within 6 of a stage-1 shot; every shot of
+the panel is within 1 of a stage-1 shot, both ways; the spinner's ink and
+centre over 200 shots are the same as stage 1's. With the search bar
+opened and closed over the dot, its loops went back to hotty-blitz when
+the bar covered it and were handed over again when it closed.
+
+Not verified: a hidden window (the headless sway suspends nothing),
+Hyprland, and fractional scales on a real display (a unit test checks the
+padding at 1.6).
 
 The plan, as proposed:
 
