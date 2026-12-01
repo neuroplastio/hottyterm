@@ -9,7 +9,10 @@ single event and keeps the rest in its history, while a button is down or
 for a pen. The motion handler now passes each merged motion first, with its
 own event time and pressure, then the event itself. The hotty side takes
 every pointer input's device time and pressure from them
-(`hotty_input.time`, `.pressure`).
+(`hotty_input.time`, `.pressure`). After a press over a surface, until the
+release, moves skip the hover path that keeps only the latest move before
+the next paint, so the host sees every step even when the surface did not
+capture the button.
 
 **Why we carry it:** hotty 0.11's precise drags (V11-01, provisional) send a
 brush every step the device made, timed by the device. Without the history

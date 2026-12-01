@@ -11,11 +11,11 @@ event's: a hotty surface asking for a drag's precise path gets every step
 the device made, timed by the device.
 ---
  src/apprt/gtk/class/surface.zig | 32 ++++++++++++++++++++++++++++++++
- src/termio/hotty.zig            | 20 +++++++++++++++++++-
- 2 files changed, 51 insertions(+), 1 deletion(-)
+ src/termio/hotty.zig            | 28 ++++++++++++++++++++++++++--
+ 2 files changed, 58 insertions(+), 2 deletions(-)
 
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index a40aaf3c..3c0c8eec 100644
+index a40aaf3c2..3c0c8eec7 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -3117,6 +3117,38 @@ pub const Surface = extern struct {
@@ -58,7 +58,7 @@ index a40aaf3c..3c0c8eec 100644
  
          const scaled = self.scaledCoordinates(x, y);
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 7e6eff2d..509f3a75 100644
+index 7e6eff2d1..29371ea75 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -703,8 +703,18 @@ pub const Input = extern struct {
@@ -97,3 +97,32 @@ index 7e6eff2d..509f3a75 100644
  extern fn hotty_host_scroll(h: *Host, surface: ?[*:0]const u8, scroll: *const Scroll, fx: *const Effects) bool;
  extern fn hotty_host_pinch(h: *Host, surface: [*:0]const u8, pinch: *const Pinch, fx: *const Effects) bool;
  extern fn hotty_host_set_pointers(h: *Host, primary: u32, mouse: bool, pen: bool, touch: bool) void;
+@@ -1110,6 +1128,10 @@ pub const Hotty = struct {
+     capture: [72]u8 = undefined,
+     capture_len: usize = 0,
+     captured_buttons: MouseButtons = .{},
++    /// A button went down over a surface and is not up yet, whether or
++    /// not the surface took it: its moves are a drag the surface may start,
++    /// so each one reaches the host, none merged into the next paint's.
++    pressed_on_surface: bool = false,
+     /// Buttons swallowed locally because Blitz already saw their DOM number
+     /// or because only such a button was left holding the surface.
+     local_buttons: MouseButtons = .{},
+@@ -3273,7 +3295,7 @@ pub const Hotty = struct {
+         // the latest move over before its next paint (`takePending`). The
+         // pointer counts as over the surface it was last over.
+         if (self.painting and self.paint_thread != null and !self.taking and
+-            self.captured_buttons.empty() and !self.program_hold)
++            self.captured_buttons.empty() and !self.pressed_on_surface and !self.program_hold)
+         {
+             self.pending_hover = .{ .px = px, .py = py, .mods = mods };
+             self.paint_wanted = true;
+@@ -4646,6 +4668,8 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+             hs.hit(t, tp.x, tp.y);
+         if (options.alt_over) |over| over.* = mods.alt and target != null and !captured;
+         hs.wheel_took = false;
++        if (action == .press and target != null) hs.pressed_on_surface = true;
++        if (action == .release) hs.pressed_on_surface = false;
+ 
+         // OSC 8 links retain their existing press and release gesture.
+         if (!captured and action == .press and osc8 and !mods.alt and target != null and hs.link != null) {
