@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 33/36] hottyterm: pointer, touch, scroll, pinch and pen
+Subject: [PATCH 33/37] hottyterm: pointer, touch, scroll, pinch and pen
  through hotty-blitz 0.10
 
 This is, in order:

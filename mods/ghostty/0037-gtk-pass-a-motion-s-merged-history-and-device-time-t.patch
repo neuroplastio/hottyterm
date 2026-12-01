@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 17:47:52 +0100
+Subject: [PATCH 37/37] gtk: pass a motion's merged history and device time to
+ hotty
+
+GTK merges the pointer motions of a frame into one event, keeping the
+others in its history while a button is down or for a pen. Pass each
+merged motion first, with its own event time and pressure, then the
+event's: a hotty surface asking for a drag's precise path gets every step
+the device made, timed by the device.
+---
+ src/apprt/gtk/class/surface.zig | 32 ++++++++++++++++++++++++++++++++
+ src/termio/hotty.zig            | 28 ++++++++++++++++++++++++++--
+ 2 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index a40aaf3c2..3c0c8eec7 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3117,6 +3117,38 @@ pub const Surface = extern struct {
+         self: *Self,
+     ) callconv(.c) void {
+         const event = ec.as(gtk.EventController).getCurrentEvent() orelse return;
++        // hottyterm: the motions GTK merged into this one go first, each
++        // with its own time and pressure, so a drag sees every step the
++        // device made. GTK keeps them while a button is down or for a pen,
++        // in the surface's coordinates.
++        var n: c_uint = 0;
++        if (event.getHistory(&n)) |history| {
++            defer glib.free(@ptrCast(history));
++            var ex: f64 = 0;
++            var ey: f64 = 0;
++            if (event.getPosition(&ex, &ey) != 0) for (history[0..n]) |c| {
++                hotty.motion = .{
++                    .time = c.f_time,
++                    .pressure = if (c.f_flags.pressure) @floatCast(c.f_axes[@intFromEnum(gdk.AxisUse.pressure)]) else -1,
++                };
++                self.motionAt(
++                    event,
++                    c.f_axes[@intFromEnum(gdk.AxisUse.x)] + (x - ex),
++                    c.f_axes[@intFromEnum(gdk.AxisUse.y)] + (y - ey),
++                );
++            };
++        }
++        var pressure: f64 = -1;
++        hotty.motion = .{
++            .time = event.getTime(),
++            .pressure = if (event.getAxis(.pressure, &pressure) != 0) @floatCast(pressure) else -1,
++        };
++        defer hotty.motion = .{};
++        self.motionAt(event, x, y);
++    }
++
++    /// The pointer moved to widget point (`x`, `y`), in `event`.
++    fn motionAt(self: *Self, event: *gdk.Event, x: f64, y: f64) void {
+         const priv = self.private();
+ 
+         const scaled = self.scaledCoordinates(x, y);
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 5a8bcdb1e..83801b567 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -703,8 +703,18 @@ pub const Input = extern struct {
+     mods: u32 = 0,
+     count: u32 = 0,
+     flags: u32 = 0,
++    /// The platform's event time in ms; 0 when unknown. `motion`'s when not set.
++    time: u32 = 0,
++    /// A pen's pressure, 0 to 1; negative when unknown. `motion`'s when not set.
++    pressure: f32 = -1,
+ };
+ 
++/// The device's time and pressure of the pointer input the apprt is passing
++/// on, which every hotty_host_input made for it carries: a precise drag's
++/// steps are timed by them. The apprt thread's alone.
++pub const Motion = struct { time: u32 = 0, pressure: f32 = -1 };
++pub var motion: Motion = .{};
++
+ /// hotty_scroll.unit and .phase.
+ pub const ScrollUnit = enum(u32) { pixels = 0, lines = 1, pages = 2 };
+ pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4 };
+@@ -818,7 +828,15 @@ extern fn hotty_host_set_loops(h: *Host, cb: ?LoopsFn) void;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+-extern fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
++const hotty_host_input_c = @extern(*const fn (h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) callconv(.c) u32, .{ .name = "hotty_host_input" });
++
++/// hotty_host_input, with `motion`'s time and pressure where the input has none.
++fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, pointer: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32 {
++    var in = pointer.*;
++    if (in.time == 0) in.time = motion.time;
++    if (in.pressure < 0) in.pressure = motion.pressure;
++    return hotty_host_input_c(h, surface, &in, mouse, nmouse, fx);
++}
+ extern fn hotty_host_scroll(h: *Host, surface: ?[*:0]const u8, scroll: *const Scroll, fx: *const Effects) bool;
+ extern fn hotty_host_pinch(h: *Host, surface: [*:0]const u8, pinch: *const Pinch, fx: *const Effects) bool;
+ extern fn hotty_host_set_pointers(h: *Host, primary: u32, mouse: bool, pen: bool, touch: bool) void;
+@@ -1110,6 +1128,10 @@ pub const Hotty = struct {
+     capture: [72]u8 = undefined,
+     capture_len: usize = 0,
+     captured_buttons: MouseButtons = .{},
++    /// A button went down over a surface and is not up yet, whether or
++    /// not the surface took it: its moves are a drag the surface may start,
++    /// so each one reaches the host, none merged into the next paint's.
++    pressed_on_surface: bool = false,
+     /// Buttons swallowed locally because Blitz already saw their DOM number
+     /// or because only such a button was left holding the surface.
+     local_buttons: MouseButtons = .{},
+@@ -3289,7 +3311,7 @@ pub const Hotty = struct {
+         // the latest move over before its next paint (`takePending`). The
+         // pointer counts as over the surface it was last over.
+         if (self.painting and self.paint_thread != null and !self.taking and
+-            self.captured_buttons.empty() and !self.program_hold)
++            self.captured_buttons.empty() and !self.pressed_on_surface and !self.program_hold)
+         {
+             self.pending_hover = .{ .px = px, .py = py, .mods = mods };
+             self.paint_wanted = true;
+@@ -4662,6 +4684,8 @@ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButt
+             hs.hit(t, tp.x, tp.y);
+         if (options.alt_over) |over| over.* = mods.alt and target != null and !captured;
+         hs.wheel_took = false;
++        if (action == .press and target != null) hs.pressed_on_surface = true;
++        if (action == .release) hs.pressed_on_surface = false;
+ 
+         // OSC 8 links retain their existing press and release gesture.
+         if (!captured and action == .press and osc8 and !mods.alt and target != null and hs.link != null) {
