@@ -29,12 +29,12 @@ SharedDeps.zig (5, viewporter's protocol) and gtk.zig (1, its tests):
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/apprt/gtk.zig                          |   1 +
- src/apprt/gtk/class/render_surface.zig     |  29 +-
- src/apprt/gtk/hotty_subsurfaces.zig        | 929 +++++++++++++++++++++
- src/apprt/gtk/winproto/wayland/Globals.zig |   8 +
- src/build/SharedDeps.zig                   |   5 +
- 5 files changed, 968 insertions(+), 4 deletions(-)
+ src/apprt/gtk.zig                          |    1 +
+ src/apprt/gtk/class/render_surface.zig     |   29 +-
+ src/apprt/gtk/hotty_subsurfaces.zig        | 1025 ++++++++++++++++++++
+ src/apprt/gtk/winproto/wayland/Globals.zig |    8 +
+ src/build/SharedDeps.zig                   |    5 +
+ 5 files changed, 1064 insertions(+), 4 deletions(-)
  create mode 100644 src/apprt/gtk/hotty_subsurfaces.zig
 
 diff --git a/src/apprt/gtk.zig b/src/apprt/gtk.zig
@@ -157,10 +157,10 @@ index 1cca4bc97..b1be1b043 100644
  
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
 new file mode 100644
-index 000000000..37bd63360
+index 000000000..4e6fce3bc
 --- /dev/null
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,1025 @@
 +//! hottyterm: hotty layers (renderer/hotty_layers.zig) as Wayland
 +//! subsurfaces of the window's surface, which the compositor composites.
 +//! The thread that painted a layer commits its pixels (`notify`), and GTK
@@ -880,18 +880,66 @@ index 000000000..37bd63360
 +    return b;
 +}
 +
++/// A widget `cover` reads, or the window when it floats, where it is laid
++/// out in the render surface's coordinates.
++pub const Outline = struct {
++    widget: usize,
++    x: f32,
++    y: f32,
++    w: f32,
++    h: f32,
++
++    fn of(w: *gtk.Widget, r: graphene.Rect) Outline {
++        return .{ .widget = @intFromPtr(w), .x = r.f_origin.f_x, .y = r.f_origin.f_y, .w = r.f_size.f_width, .h = r.f_size.f_height };
++    }
++
++    pub fn eql(a: []const Outline, b: []const Outline) bool {
++        if (a.len != b.len) return false;
++        for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
++        return true;
++    }
++};
++
++/// Where the widgets `cover` reads are laid out, and the window when it
++/// floats. Known before GTK paints them, where `cover` knows what they
++/// drew only after: a widget that appears, moves or goes changes it in
++/// the frame that shows it. Main thread.
++pub fn outline(rs: *gtk.Widget, out: *std.ArrayListUnmanaged(Outline)) void {
++    out.clearRetainingCapacity();
++    var child = rs;
++    while (child.getParent()) |parent| : (child = parent) {
++        var next = child.getNextSibling();
++        while (next) |w| : (next = w.getNextSibling()) {
++            if (w.getMapped() == 0) continue;
++            if (gobject.ext.cast(gtk.Native, w) != null) continue;
++            var b: graphene.Rect = undefined;
++            if (w.computeBounds(rs, &b) == 0) continue;
++            out.append(alloc, .of(w, b)) catch return;
++        }
++        if (gobject.ext.cast(gtk.Native, parent) != null) break;
++    }
++    if (floating(rs)) |f| out.append(alloc, .of(f.win, f.bounds)) catch return;
++}
++
 +/// libadwaita's window radius (`--window-radius`), in CSS pixels.
 +const window_radius = 15;
 +
-+fn corners(rs: *gtk.Widget, dx: f64, dy: f64, scale: f64, out: *std.ArrayListUnmanaged(Box)) void {
-+    const native = rs.getNative() orelse return;
-+    const surface = native.getSurface() orelse return;
-+    const toplevel = gobject.ext.cast(gdk.Toplevel, surface) orelse return;
++/// `rs`'s window, and its bounds in `rs`'s coordinates, unless it is
++/// fullscreen, maximized or tiled.
++fn floating(rs: *gtk.Widget) ?struct { win: *gtk.Widget, bounds: graphene.Rect } {
++    const native = rs.getNative() orelse return null;
++    const surface = native.getSurface() orelse return null;
++    const toplevel = gobject.ext.cast(gdk.Toplevel, surface) orelse return null;
 +    const state = toplevel.getState();
-+    if (state.fullscreen or state.maximized or state.tiled) return;
-+    const win = gobject.ext.cast(gtk.Widget, native) orelse return;
++    if (state.fullscreen or state.maximized or state.tiled) return null;
++    const win = gobject.ext.cast(gtk.Widget, native) orelse return null;
 +    var b: graphene.Rect = undefined;
-+    if (win.computeBounds(rs, &b) == 0) return;
++    if (win.computeBounds(rs, &b) == 0) return null;
++    return .{ .win = win, .bounds = b };
++}
++
++fn corners(rs: *gtk.Widget, dx: f64, dy: f64, scale: f64, out: *std.ArrayListUnmanaged(Box)) void {
++    const b = (floating(rs) orelse return).bounds;
 +    const r: f32 = window_radius;
 +    const x0 = b.f_origin.f_x;
 +    const y0 = b.f_origin.f_y;
@@ -930,6 +978,16 @@ index 000000000..37bd63360
 +    /// What GTK draws over the frame, as of its last paint (`cover`).
 +    cover: std.ArrayListUnmanaged(Box) = .empty,
 +    cover_next: std.ArrayListUnmanaged(Box) = .empty,
++    /// `cover` was read with the widgets where `outline` says.
++    cover_read: bool = false,
++    /// Where the widgets `cover` reads were laid out at the last paint, and
++    /// are in the frame under way (`outline`).
++    outline: std.ArrayListUnmanaged(Outline) = .empty,
++    outline_next: std.ArrayListUnmanaged(Outline) = .empty,
++    /// GTK drew every layer in the frame under way: a widget over the
++    /// frame appeared, moved or went, and what it draws is known only once
++    /// GTK has painted it.
++    unsure: bool = false,
 +    /// Where the frame was placed on the window's surface.
 +    origin: [2]i32 = .{ 0, 0 },
 +    /// Whether the terminal's offload is off.
@@ -961,6 +1019,8 @@ index 000000000..37bd63360
 +        self.gtk_draws.clearAndFree(alloc);
 +        self.cover.clearAndFree(alloc);
 +        self.cover_next.clearAndFree(alloc);
++        self.outline.clearAndFree(alloc);
++        self.outline_next.clearAndFree(alloc);
 +    }
 +
 +    /// An unmapped surface shows no layers.
@@ -974,11 +1034,18 @@ index 000000000..37bd63360
 +        if (self.subs) |s| s.destroy();
 +        self.subs = null;
 +        self.failed = false;
-+        self.cover.clearRetainingCapacity();
++        self.forget();
 +        if (self.offload_off) {
 +            if (self.graphicsOffload()) |o| o.setEnabled(.enabled);
 +            self.offload_off = false;
 +        }
++    }
++
++    /// What GTK draws over the frame is to be read again.
++    fn forget(self: *Host) void {
++        self.cover.clearRetainingCapacity();
++        self.cover_read = false;
++        self.outline.clearRetainingCapacity();
 +    }
 +
 +    /// Whether GTK draws layer `i` of the frame.
@@ -1001,6 +1068,17 @@ index 000000000..37bd63360
 +        const y: i32 = @intFromFloat(@round(layout.origin.y * layout.scale));
 +        self.origin = .{ x, y };
 +        if (self.gtk_draws.items.len != geometry.len) return;
++        // A widget over the frame appeared, moved or went since the last
++        // paint: GTK draws every layer until it has painted the widget,
++        // and `cover` can read what it drew.
++        outline(widget, &self.outline_next);
++        self.unsure = !Outline.eql(self.outline.items, self.outline_next.items);
++        if (!self.unsure and !self.cover_read) {
++            // Nothing moved since the last paint, which drew every widget.
++            Subsurfaces.cover(widget, ox, oy, layout.scale, &self.cover);
++            self.cover_read = true;
++        }
++        const everything = [_]Box{.{ .x0 = std.math.minInt(i32), .y0 = std.math.minInt(i32), .x1 = std.math.maxInt(i32), .y1 = std.math.maxInt(i32) }};
 +        _ = subs.place(geometry, .{
 +            .w = w,
 +            .h = h,
@@ -1008,7 +1086,7 @@ index 000000000..37bd63360
 +            .y = y,
 +            .scale120 = @intFromFloat(@round(layout.scale * 120)),
 +            .clip = clip(widget, ox, oy, layout.scale),
-+            .cover = self.cover.items,
++            .cover = if (self.unsure) &everything else self.cover.items,
 +        }, self.offload_off, self.gtk_draws.items);
 +    }
 +
@@ -1035,8 +1113,11 @@ index 000000000..37bd63360
 +        return gobject.ext.cast(gtk.GraphicsOffload, parent);
 +    }
 +
-+    /// Laid out: if the frame moved on the window's surface without a new
-+    /// one (a split dragged), the layers move with it in this paint.
++    /// Laid out, after GTK's layout: if the frame moved on the window's
++    /// surface without a new one (a split dragged), the layers move with it
++    /// in this paint; and if a widget over the frame appeared, moved or
++    /// went (the search bar opened), GTK draws them in this paint, though
++    /// the terminal did not change (`snapshot`).
 +    fn onClockLayout(_: *gdk.FrameClock, self: *Host) callconv(.c) void {
 +        if (self.subs == null) return;
 +        const widget = self.widget orelse return;
@@ -1044,13 +1125,17 @@ index 000000000..37bd63360
 +        const layout = scale_util.widgetLayout(widget);
 +        const x: i32 = @intFromFloat(@round(layout.origin.x * layout.scale));
 +        const y: i32 = @intFromFloat(@round(layout.origin.y * layout.scale));
-+        if (x != self.origin[0] or y != self.origin[1]) widget.queueDraw();
++        if (x != self.origin[0] or y != self.origin[1]) return widget.queueDraw();
++        if (self.gtk_draws.items.len == 0) return;
++        outline(widget, &self.outline_next);
++        if (!Outline.eql(self.outline.items, self.outline_next.items)) widget.queueDraw();
 +    }
 +
 +    /// GTK committed its frame: the subsurfaces go back to desync; the
 +    /// terminal's offload is off while there are layers, so no subsurface
 +    /// of GTK's sits above theirs; and what GTK draws over the frame is
-+    /// read again, and the frame drawn again when it changed.
++    /// read again, and the frame drawn again when it changed or GTK drew
++    /// every layer for want of it (`unsure`).
 +    fn onClockAfterPaint(_: *gdk.FrameClock, self: *Host) callconv(.c) void {
 +        const subs = self.subs orelse return;
 +        const widget = self.widget orelse return;
@@ -1063,18 +1148,29 @@ index 000000000..37bd63360
 +            self.offload_off = layers;
 +            if (layers) widget.queueDraw();
 +        }
-+        if (!layers or widget.getMapped() == 0) {
++        if (widget.getMapped() == 0) {
++            self.forget();
++            return;
++        }
++        // Where the widgets are, for the next frame to see what moved.
++        outline(widget, &self.outline);
++        if (!layers) {
++            // Read in the snapshot that next has layers.
 +            self.cover.clearRetainingCapacity();
++            self.cover_read = false;
 +            return;
 +        }
 +        const layout = scale_util.widgetLayout(widget);
 +        const d = layout.snapOrigin();
 +        Subsurfaces.cover(widget, d.x, d.y, layout.scale, &self.cover_next);
++        self.cover_read = true;
++        const unsure = self.unsure;
++        self.unsure = false;
 +        const a = std.mem.sliceAsBytes(self.cover.items);
 +        const b = std.mem.sliceAsBytes(self.cover_next.items);
-+        if (std.mem.eql(u8, a, b)) return;
-+        std.mem.swap(std.ArrayListUnmanaged(Box), &self.cover, &self.cover_next);
-+        widget.queueDraw();
++        const same = std.mem.eql(u8, a, b);
++        if (!same) std.mem.swap(std.ArrayListUnmanaged(Box), &self.cover, &self.cover_next);
++        if (!same or unsure) widget.queueDraw();
 +    }
 +};
 +

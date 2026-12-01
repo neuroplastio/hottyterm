@@ -154,9 +154,16 @@ buffer's release off the socket, which wakes it anyway.
   surface and of each widget around it, up to the window, less popovers),
   the bounds of its last render node. A widget that draws nothing (an
   unrevealed revealer, the idle drop target, a faded scrollbar) has none.
-  A floating window's rounded corners count as drawn over. Something that
-  appears over a layer shows under it for one refresh; when it goes, the
-  switch back is in step.
+  A floating window's rounded corners count as drawn over. A widget's
+  render node exists only once GTK has painted it, so what is new is caught
+  from where the widgets are laid out, which is known before: the frame
+  clock's layout phase compares it with the last paint's, and if a widget
+  appeared, moved or went (the search bar opened, a toast came), the
+  terminal's snapshot runs in that frame, though the terminal didn't
+  change, and GTK draws every layer for that one frame. After it paints,
+  the render nodes are read and the layers it doesn't cover are
+  subsurfaces again. So something that appears is never under a layer,
+  and when it goes, the switch back is in step.
 - **GTK's own offload of the terminal is off while a layer is a
   subsurface.** GTK restacks its subsurface only when its stacking changes,
   so one it made after ours would sit above the layers. Off is what the
@@ -193,8 +200,11 @@ buffer's release off the socket, which wakes it anyway.
   placement and the paint thread's commits apart.
 - **Without subsurfaces** (X11, or no `wl_subcompositor` or
   `wp_viewporter`) a layer is the GL texture it is today.
-- **Not done:** frame callbacks. A hidden window's layers are committed at
-  the paint thread's pace, as they were drawn before.
+- **Not done:** frame callbacks. A window the compositor suspends
+  (`xdg_toplevel`'s suspended state, which GTK reports) plays nothing: the
+  terminal counts as hidden and its surfaces ask for no frames. One hidden
+  without being suspended has its layers committed at the paint thread's
+  pace, as they were drawn before.
 
 **What it saves**, on the same headless sway at 2560×1440 and 144 Hz, one
 30×2-cell surface, per thread over 10 s (two rounds each, which agreed to
