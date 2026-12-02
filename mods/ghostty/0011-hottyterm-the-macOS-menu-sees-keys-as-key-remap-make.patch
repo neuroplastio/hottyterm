@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 11/36] hottyterm: the macOS menu sees keys as key-remap makes
+Subject: [PATCH 11/37] hottyterm: the macOS menu sees keys as key-remap makes
  them; no Mac keys for quit, close or full screen
 
 The maintainer, 2026-10-10: kill Cmd+Q, Cmd+W and Ctrl+Cmd+F on the Mac
