@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 2 Dec 2026 16:05:38 +0100
+Subject: [PATCH 39/39] termio: a paced surface's answer releases its events
+ during a paint
+
+While the paint thread has the host, the stream thread hands each OSC
+body to the inlet. An answer to a paced surface releases what the
+surface held there (hotty_inlet_replies), and the released events go to
+the program at once rather than after the paint.
+
+Upstream files: none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index a9e3bf0d..d5504494 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -823,6 +823,7 @@ extern fn hotty_host_osc(h: *Host, body: ?[*]const u8, len: usize, fx: *const Ef
+ extern fn hotty_host_inlet(h: *const Host) ?*Inlet;
+ extern fn hotty_inlet_free(i: *Inlet) void;
+ extern fn hotty_inlet_osc(i: *const Inlet, body: [*]const u8, len: usize) bool;
++extern fn hotty_inlet_replies(i: *const Inlet, fx: *const Effects) void;
+ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+@@ -1703,11 +1704,17 @@ pub const Hotty = struct {
+         const t: *terminal.Terminal = handler.terminal;
+         const body = value.content[osc_prefix.len..];
+         if (asksPace(body)) self.paced.store(true, .release);
+-        // While a paint has the host, a chunk, or a delta for a surface
+-        // rendering away, goes in without it; a command it holds waits.
++        // While a paint has the host, a chunk, an answer, or a delta for a
++        // surface rendering away, goes in without it; a command it holds
++        // waits. What an answer released of paced surfaces' events goes
++        // to the program now, not after the paint.
+         var held = false;
+         if (self.painting) if (self.inlet) |i| {
+-            if (hotty_inlet_osc(i, body.ptr, body.len)) return;
++            const taken = hotty_inlet_osc(i, body.ptr, body.len);
++            const fx = self.effects();
++            hotty_inlet_replies(i, &fx);
++            try self.sendTaken(handler);
++            if (taken) return;
+             held = true;
+         };
+         const h = self.ensureHost(t) orelse return;
+@@ -1724,6 +1731,11 @@ pub const Hotty = struct {
+         // (the mailbox was full), so a draw may run in between: then the
+         // rest of the parse needs another. (A wait for a paint lets it go
+         // too: `hostReady` queues that one.)
++        try self.sendTaken(handler);
++    }
++
++    /// Sends what is collected for the program from the stream thread.
++    fn sendTaken(self: *Hotty, handler: anytype) !void {
+         if (try self.takeReplies()) |msg| {
+             // What the handler's (private) messageWriter does.
+             handler.termio_mailbox.send(msg, handler.renderer_state.mutex);

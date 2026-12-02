@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 21/36] hottyterm: surfaces paint off the terminal's lock,
+Subject: [PATCH 21/39] hottyterm: surfaces paint off the terminal's lock,
  straight into their image
 
 This is, in order:
@@ -90,7 +90,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 785 insertions(+), 101 deletions(-)
 
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 118422147..88990ef9d 100644
+index 11842214..88990ef9 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -33,6 +33,12 @@ preedit: ?Preedit = null,
@@ -107,7 +107,7 @@ index 118422147..88990ef9d 100644
  /// `lockDemand`. This is not protected by the mutex; it is read by
  /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index c81981ed4..7dda82a5e 100644
+index c81981ed..7dda82a5 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -1425,7 +1425,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -121,7 +121,7 @@ index c81981ed4..7dda82a5e 100644
                      return;
                  }
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 3a7c1f62a..17f31be4f 100644
+index 3a7c1f62..17f31be4 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -432,6 +432,7 @@ pub fn threadEnter(
@@ -147,7 +147,7 @@ index 3a7c1f62a..17f31be4f 100644
                  &self.terminal,
                  buf[i .. i + 1],
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 593125ecd..493acc5b3 100644
+index 593125ec..493acc5b 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -928,6 +928,20 @@ pub const Hotty = struct {
@@ -1358,7 +1358,7 @@ index 593125ecd..493acc5b3 100644
      return hs.takes(&s.io.terminal, std.mem.span(c));
  }
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 633bf5309..0330e1750 100644
+index 633bf530..0330e175 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -760,7 +760,7 @@ pub const StreamHandler = struct {

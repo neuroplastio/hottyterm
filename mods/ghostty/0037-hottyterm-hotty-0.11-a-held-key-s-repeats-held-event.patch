@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 2 Dec 2026 16:00:12 +0100
+Subject: [PATCH 37/39] hottyterm: hotty 0.11: a held key's repeats, held
+ events before typed bytes, modifiers for move
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+hotty-blitz 0.11 paces a surface's frequent events, and a held key's
+repeated edit command, by the program's answers (SPEC §9.10). A key's
+repeats reach hotty_host_command as repeats; a write to the pty (a key's
+bytes, a paste, a mouse report) flushes what the host holds first, once
+the program has asked for pacing; a change of the modifier keys alone
+reaches hotty_host_modifiers, for move (SPEC §9.4); and each pointer input
+carries a time and a pressure, unknown for now.
+
+Upstream files: one line in src/Surface.zig (queueIo).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/Surface.zig      |  1 +
+ src/termio/hotty.zig | 93 ++++++++++++++++++++++++++++++++++++++------
+ 2 files changed, 83 insertions(+), 11 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 7e0554b4..2c8f4f5e 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -923,6 +923,7 @@ fn queueIo(
+         }
+     }
+ 
++    hotty.beforeWrite(self, msg, mutex); // hottyterm: held hotty events go first
+     self.io.queueMessage(msg, mutex);
+ }
+ 
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 5a8bcdb1..0cc06090 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -703,6 +703,10 @@ pub const Input = extern struct {
+     mods: u32 = 0,
+     count: u32 = 0,
+     flags: u32 = 0,
++    /// The platform's event time in ms, on a clock of its own; 0 when unknown.
++    time: u32 = 0,
++    /// A pen's pressure, 0 to 1; negative when unknown.
++    pressure: f32 = -1,
+ };
+ 
+ /// hotty_scroll.unit and .phase.
+@@ -845,7 +849,9 @@ extern fn hotty_host_set_network(h: *Host, policy: ?[*:0]const u8) void;
+ extern fn hotty_host_set_keys(h: *Host, mod_super: bool, edit: ?[*:0]const u8, commands: bool, menus: bool, fx: ?*const Effects) void;
+ extern fn hotty_host_edit_command(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) ?[*:0]const u8;
+ extern fn hotty_host_command_key_sent(h: *Host, key: [*]const u8, len: usize) void;
+-extern fn hotty_host_command(name: [*:0]const u8, key: ?[*]const u8, key_len: usize, text: ?[*]const u8, text_len: usize, fx: ?*const Effects) void;
++extern fn hotty_host_command(h: *Host, name: [*:0]const u8, key: ?[*]const u8, key_len: usize, text: ?[*]const u8, text_len: usize, repeat: bool, fx: ?*const Effects) void;
++extern fn hotty_host_flush(h: *Host, fx: ?*const Effects) void;
++extern fn hotty_host_modifiers(h: *Host, mods: u32, fx: ?*const Effects) void;
+ extern fn hotty_host_cells_key(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) void;
+ extern fn hotty_host_set_scroll_modes(h: *Host, alt_screen: bool, mouse_tracking: bool) void;
+ extern fn hotty_host_set_screen(h: *Host, alt: bool) void;
+@@ -1055,6 +1061,12 @@ pub const Hotty = struct {
+     /// The host's inlet: a command from the stream while a paint has the
+     /// host goes in through it, and waits for the host only if it must.
+     inlet: ?*Inlet = null,
++    /// The program asked for pacing (`pace=1`, SPEC §9.10) at least once:
++    /// from then on a write to the pty flushes what the host holds first
++    /// (`beforeWrite`). Set on the stream thread, read without the lock.
++    paced: std.atomic.Value(bool) = .init(false),
++    /// The modifier keys last told the host with no move (`surfaceMods`).
++    mods_told: u32 = 0,
+     /// Surface name (owned) → its image.
+     placed: std.StringHashMapUnmanaged(Placed) = .empty,
+     /// The view's top left at the renderer's last frame (`viewMoved`).
+@@ -1681,6 +1693,7 @@ pub const Hotty = struct {
+         }
+         const t: *terminal.Terminal = handler.terminal;
+         const body = value.content[osc_prefix.len..];
++        if (asksPace(body)) self.paced.store(true, .release);
+         // While a paint has the host, a chunk, or a delta for a surface
+         // rendering away, goes in without it; a command it holds waits.
+         var held = false;
+@@ -3341,7 +3354,13 @@ pub const Hotty = struct {
+     /// surface's.
+     fn send(self: *Hotty, h: *Host, name: ?[*:0]const u8, in: Input) u32 {
+         const fx = self.effects();
+-        return hotty_host_input(h, name, &in, null, null, &fx);
++        return self.hostInput(h, name, in, null, null, &fx);
++    }
++
++    /// hotty_host_input, which also tells the host the modifier keys.
++    fn hostInput(self: *Hotty, h: *Host, name: ?[*:0]const u8, in: Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: *const Effects) u32 {
++        self.mods_told = in.mods;
++        return hotty_host_input(h, name, &in, mouse, nmouse, fx);
+     }
+ 
+     /// A button's press or release by its DOM number (SPEC §9), the
+@@ -3694,7 +3713,7 @@ pub const Hotty = struct {
+         const p = self.at(t, own, px, py);
+         const fx = self.effects();
+         const ph: TouchPhase = if (p == null) .cancel else phase;
+-        const r = hotty_host_input(h, name.ptr, &.{
++        const r = self.hostInput(h, name.ptr, .{
+             .kind = .touch,
+             .id = f.id,
+             .phase = ph,
+@@ -3730,7 +3749,7 @@ pub const Hotty = struct {
+         var flags: u32 = 0;
+         if (reports) flags |= input_reports;
+         if (t.screens.active.viewportIsBottom()) flags |= input_at_screen;
+-        const r = hotty_host_input(h, null, &.{
++        const r = self.hostInput(h, null, .{
+             .kind = .touch,
+             .id = f.id,
+             .phase = phase,
+@@ -4394,15 +4413,26 @@ pub fn surfaceMods(s: *Surface) void {
+     var shape: ?terminal.MouseShape = null;
+     var preview: ?[:0]u8 = null;
+     defer if (preview) |p| s.alloc.free(p);
++    var told = false;
+     {
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
+         if (hs.hover_len == 0) return; // not over a surface: the cells' business
++        // A `move` with the new keys, over an element that hears it (SPEC §9.4).
++        const mods = hostMods(s.mouse.mods);
++        if (mods != hs.mods_told) if (hs.hostReady()) |h| {
++            hs.mods_told = mods;
++            const fx = hs.effects();
++            hotty_host_modifiers(h, mods, &fx);
++            hs.schedule(&s.io.terminal);
++            told = true;
++        };
+         shape = hs.shapeChange(s.io.terminal.mouse_shape, osc8, true);
+         if (hs.previewChange(osc8 and s.config.link_previews != .false, true)) |p| preview = s.alloc.dupeSentinel(u8, p, 0) catch null;
+     }
+     apply(s, shape, preview);
++    if (told) deliver(s, false);
+ }
+ 
+ /// Whether the program holds the pointer after a button event: the first
+@@ -5363,6 +5393,42 @@ fn touchMouse(s: *Surface, hs: *Hotty) void {
+     }
+ }
+ 
++/// Whether an OSC 7279 body's control has `pace=1` (SPEC §9.10).
++fn asksPace(body: []const u8) bool {
++    const control = body[0 .. std.mem.indexOfScalar(u8, body, ';') orelse body.len];
++    var it = std.mem.splitScalar(u8, control, ':');
++    while (it.next()) |kv| if (std.mem.eql(u8, kv, "pace=1")) return true;
++    return false;
++}
++
++test asksPace {
++    try std.testing.expect(asksPace("a=place:s=a:pace=1;"));
++    try std.testing.expect(asksPace("pace=1:a=edit"));
++    try std.testing.expect(!asksPace("a=place:s=a:pace=0;pace=1"));
++    try std.testing.expect(!asksPace("a=place:s=space=1"));
++}
++
++/// Surface.queueIo, before it queues a write to the pty (a key's bytes, a
++/// paste, a mouse report): what paced surfaces and the terminal's stream
++/// hold goes to the program first, so it reads them in the order they came
++/// (SPEC §9.10). Nothing is held where the program never asked for pacing.
++pub fn beforeWrite(s: *Surface, msg: termio.Message, mutex: termio.Termio.MutexState) void {
++    switch (msg) {
++        .write_small, .write_stable, .write_alloc => {},
++        else => return,
++    }
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (!hs.paced.load(.acquire)) return;
++    if (mutex == .unlocked) lockState(s, @src());
++    defer if (mutex == .unlocked) s.renderer_state.mutex.unlock(global.io());
++    if (hs.host == null) return;
++    const h = hs.hostReady() orelse return;
++    const fx = hs.effects();
++    hotty_host_flush(h, &fx);
++    const m = (hs.takeReplies() catch return) orelse return;
++    s.io.queueMessage(m, .locked);
++}
++
+ /// The keys `hostMods` wrote.
+ fn modsOf(bits: u32) input.Mods {
+     return .{ .shift = bits & 1 != 0, .ctrl = bits & 2 != 0, .alt = bits & 4 != 0, .super = bits & 8 != 0 };
+@@ -5463,9 +5529,12 @@ fn editCommand(s: *Surface, event: input.KeyEvent, p: *const Press) bool {
+     {
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+-        const fx = hs.effects();
+-        hotty_host_command(command, name.ptr, name.len, null, 0, &fx);
+-        if (hs.hostReady()) |h| hotty_host_command_key_sent(h, name.ptr, name.len);
++        if (hs.hostReady()) |h| {
++            const fx = hs.effects();
++            hotty_host_command(h, command, name.ptr, name.len, null, 0, event.action == .repeat, &fx);
++            hotty_host_command_key_sent(h, name.ptr, name.len);
++            hs.schedule(&s.io.terminal);
++        }
+     }
+     deliver(s, false);
+     return true;
+@@ -5488,10 +5557,12 @@ pub fn commandPaste(s: *Surface, data: []const u8) bool {
+         }
+         if (!hs.paste_pending) return false;
+         hs.paste_pending = false;
+-        const fx = hs.effects();
+-        const text: ?[*]const u8 = if (data.len > 0) data.ptr else null;
+-        hotty_host_command("paste", &hs.paste_key, hs.paste_key_len, text, data.len, &fx);
+-        if (hs.hostReady()) |h| hotty_host_command_key_sent(h, &hs.paste_key, hs.paste_key_len);
++        if (hs.hostReady()) |h| {
++            const fx = hs.effects();
++            const text: ?[*]const u8 = if (data.len > 0) data.ptr else null;
++            hotty_host_command(h, "paste", &hs.paste_key, hs.paste_key_len, text, data.len, false, &fx);
++            hotty_host_command_key_sent(h, &hs.paste_key, hs.paste_key_len);
++        }
+     }
+     deliver(s, false);
+     releaseHeld(s);

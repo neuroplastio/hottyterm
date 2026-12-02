@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 10/36] hottyterm: windows not tabs, its version, its font, and
+Subject: [PATCH 10/39] hottyterm: windows not tabs, its version, its font, and
  a relocatable build
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -88,7 +88,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  17 files changed, 140 insertions(+), 136 deletions(-)
 
 diff --git a/build.zig.zon b/build.zig.zon
-index 049444a95..1bdc7caab 100644
+index 049444a9..1bdc7caa 100644
 --- a/build.zig.zon
 +++ b/build.zig.zon
 @@ -173,6 +173,11 @@
@@ -104,7 +104,7 @@ index 049444a95..1bdc7caab 100644
              .url = "https://deps.files.ghostty.org/NerdFontsSymbolsOnly-3.4.0.tar.gz",
              .hash = "N-V-__8AAMVLTABmYkLqhZPLXnMl-KyN38R8UVYqGrxqO26s",
 diff --git a/deps/packages.txt b/deps/packages.txt
-index 4d8a15bd1..146b60787 100644
+index 4d8a15bd..146b6078 100644
 --- a/deps/packages.txt
 +++ b/deps/packages.txt
 @@ -4,6 +4,7 @@ https://deps.files.ghostty.org/N-V-__8AAEbOfQBnvcFcCX2W5z7tDaN8vaNZGamEQtNOe0UI.
@@ -116,7 +116,7 @@ index 4d8a15bd1..146b60787 100644
  https://deps.files.ghostty.org/breakpad-b99f444ba5f6b98cac261cbb391d8766b34a5918.tar.gz
  https://deps.files.ghostty.org/freetype-1220b81f6ecfb3fd222f76cf9106fecfa6554ab07ec7fdc4124b9bb063ae2adf969d.tar.gz
 diff --git a/macos/Sources/App/AppDelegate.swift b/macos/Sources/App/AppDelegate.swift
-index 2ea098a51..07cc9e14b 100644
+index 2ea098a5..07cc9e14 100644
 --- a/macos/Sources/App/AppDelegate.swift
 +++ b/macos/Sources/App/AppDelegate.swift
 @@ -211,6 +211,8 @@ class AppDelegate: NSObject,
@@ -139,7 +139,7 @@ index 2ea098a51..07cc9e14b 100644
          syncMenuShortcut(config, action: "close_all_windows", menuItem: self.menuCloseAllWindows)
          syncMenuShortcut(config, action: "new_split:right", menuItem: self.menuSplitRight)
 diff --git a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift
-index e2f0ca39d..5204fd6b4 100644
+index e2f0ca39..5204fd6b 100644
 --- a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
 +++ b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
 @@ -95,13 +95,10 @@ class TerminalWindow: NSWindow {
@@ -161,7 +161,7 @@ index e2f0ca39d..5204fd6b4 100644
          // All new windows are based on the app config at the time of creation.
          guard let appDelegate = NSApp.delegate as? AppDelegate else { return }
 diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
-index dfc349b3e..876b80e4e 100644
+index dfc349b3..876b80e4 100644
 --- a/src/apprt/gtk/class/application.zig
 +++ b/src/apprt/gtk/class/application.zig
 @@ -2559,24 +2559,14 @@ const Action = struct {
@@ -195,7 +195,7 @@ index dfc349b3e..876b80e4e 100644
              },
          }
 diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
-index bdd612c2e..8823f731c 100644
+index bdd612c2..8823f731 100644
 --- a/src/apprt/gtk/class/window.zig
 +++ b/src/apprt/gtk/class/window.zig
 @@ -2046,7 +2046,7 @@ pub const Window = extern struct {
@@ -208,7 +208,7 @@ index bdd612c2e..8823f731c 100644
              "https://github.com/ghostty-org/ghostty/issues",
              "website",
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index abab95d3e..991c5bb6d 100644
+index abab95d3..991c5bb6 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
 @@ -388,26 +388,6 @@ menu context_menu_model {
@@ -239,7 +239,7 @@ index abab95d3e..991c5bb6d 100644
        label: _("Window");
  
 diff --git a/src/apprt/gtk/ui/1.4/window.blp b/src/apprt/gtk/ui/1.4/window.blp
-index aa049ebcb..413464e3b 100644
+index aa049ebc..413464e3 100644
 --- a/src/apprt/gtk/ui/1.4/window.blp
 +++ b/src/apprt/gtk/ui/1.4/window.blp
 @@ -24,7 +24,7 @@ template $GhosttyWindow: Adw.ApplicationWindow {
@@ -315,7 +315,7 @@ index aa049ebcb..413464e3b 100644
      submenu {
        label: _("Split");
 diff --git a/src/build/Config.zig b/src/build/Config.zig
-index 8c2dbb84c..c3537c246 100644
+index 8c2dbb84..c3537c24 100644
 --- a/src/build/Config.zig
 +++ b/src/build/Config.zig
 @@ -827,6 +827,8 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
@@ -328,7 +328,7 @@ index 8c2dbb84c..c3537c246 100644
      step.addOption(std.SemanticVersion, "lib_version", self.lib_version);
      step.addOption([:0]const u8, "lib_version_string", try std.mem.printSentinel(
 diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
-index a23226a2f..698a6c951 100644
+index a23226a2..698a6c95 100644
 --- a/src/build/GhosttyExe.zig
 +++ b/src/build/GhosttyExe.zig
 @@ -42,6 +42,8 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
@@ -341,7 +341,7 @@ index a23226a2f..698a6c951 100644
  
      // Check for possible issues
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index f0a789b95..8ff48eb4b 100644
+index f0a789b9..8ff48eb4 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -652,6 +652,26 @@ pub fn add(
@@ -372,7 +372,7 @@ index f0a789b95..8ff48eb4b 100644
          if (b.lazyDependency("nerd_fonts_symbols_only", .{})) |nf_symbols| {
              step.root_module.addAnonymousImport(
 diff --git a/src/cli/version.zig b/src/cli/version.zig
-index 29076b944..16dac65ad 100644
+index 29076b94..16dac65a 100644
 --- a/src/cli/version.zig
 +++ b/src/cli/version.zig
 @@ -32,7 +32,7 @@ pub fn run(alloc: Allocator) !u8 {
@@ -385,7 +385,7 @@ index 29076b944..16dac65ad 100644
  
      try stdout.print("Version\n", .{});
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 851ee4775..ff837bfc7 100644
+index 851ee477..ff837bfc 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -7478,6 +7478,49 @@ pub const Keybinds = struct {
@@ -439,7 +439,7 @@ index 851ee4775..ff837bfc7 100644
  
      pub fn parseCLI(self: *Keybinds, alloc: Allocator, input: ?[]const u8) !void {
 diff --git a/src/font/SharedGridSet.zig b/src/font/SharedGridSet.zig
-index 93451a01e..af5da0a26 100644
+index 93451a01..af5da0a2 100644
 --- a/src/font/SharedGridSet.zig
 +++ b/src/font/SharedGridSet.zig
 @@ -258,64 +258,26 @@ fn collection(
@@ -528,7 +528,7 @@ index 93451a01e..af5da0a26 100644
      // Nerd-font symbols fallback.
      _ = try c.add(
 diff --git a/src/font/embedded.zig b/src/font/embedded.zig
-index 8e0ae33b8..bd8e51be9 100644
+index 8e0ae33b..bd8e51be 100644
 --- a/src/font/embedded.zig
 +++ b/src/font/embedded.zig
 @@ -5,7 +5,14 @@
@@ -548,7 +548,7 @@ index 8e0ae33b8..bd8e51be9 100644
  pub const variable_italic = @embedFile("jetbrains_mono_variable_italic");
  
 diff --git a/src/inspector/Inspector.zig b/src/inspector/Inspector.zig
-index d1dc04f17..e1d55796e 100644
+index d1dc04f1..e1d55796 100644
 --- a/src/inspector/Inspector.zig
 +++ b/src/inspector/Inspector.zig
 @@ -46,8 +46,8 @@ pub fn setup() void {
@@ -563,7 +563,7 @@ index d1dc04f17..e1d55796e 100644
              &font_config,
              null,
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index deb153e04..6e1d0d84e 100644
+index deb153e0..6e1d0d84 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -30,6 +30,8 @@

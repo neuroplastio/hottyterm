@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 27/36] renderer: draw a frame's image quads from one buffer
+Subject: [PATCH 27/39] renderer: draw a frame's image quads from one buffer
 
 Every image placement created a GPU buffer for its one quad on every
 frame and released it after the draw: with a few dozen placements at a
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 162 insertions(+), 94 deletions(-)
 
 diff --git a/pkg/opengl/draw.zig b/pkg/opengl/draw.zig
-index 40e718fb4..df0298b36 100644
+index 40e718fb..df0298b3 100644
 --- a/pkg/opengl/draw.zig
 +++ b/pkg/opengl/draw.zig
 @@ -33,6 +33,23 @@ pub fn drawArraysInstanced(
@@ -54,7 +54,7 @@ index 40e718fb4..df0298b36 100644
      const offsetPtr = if (offset == 0) null else @as(*const anyopaque, @ptrFromInt(offset));
      glad.context.DrawElements.?(mode, count, typ, offsetPtr);
 diff --git a/pkg/opengl/main.zig b/pkg/opengl/main.zig
-index 6ee8c5d05..f07f4802c 100644
+index 6ee8c5d0..f07f4802 100644
 --- a/pkg/opengl/main.zig
 +++ b/pkg/opengl/main.zig
 @@ -34,6 +34,7 @@ pub const clear = draw.clear;
@@ -66,7 +66,7 @@ index 6ee8c5d05..f07f4802c 100644
  pub const drawElementsInstanced = draw.drawElementsInstanced;
  pub const enable = draw.enable;
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index a0fd93d4b..685a04308 100644
+index a0fd93d4..685a0430 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -388,10 +388,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -159,7 +159,7 @@ index a0fd93d4b..685a04308 100644
                      &pass,
                      .overlay,
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index 621d92b1c..362d67b22 100644
+index 621d92b1..362d67b2 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -48,6 +48,15 @@ pub const State = struct {
@@ -393,7 +393,7 @@ index 621d92b1c..362d67b22 100644
  
      /// hottyterm: the quads a backdrop bleeds in (Bleed): past each edge of
 diff --git a/src/renderer/metal/RenderPass.zig b/src/renderer/metal/RenderPass.zig
-index 69f5d9c5d..5016e72b7 100644
+index 69f5d9c5..5016e72b 100644
 --- a/src/renderer/metal/RenderPass.zig
 +++ b/src/renderer/metal/RenderPass.zig
 @@ -48,6 +48,9 @@ pub const Step = struct {
@@ -422,7 +422,7 @@ index 69f5d9c5d..5016e72b7 100644
      );
  }
 diff --git a/src/renderer/opengl/RenderPass.zig b/src/renderer/opengl/RenderPass.zig
-index 180664942..5a2646f27 100644
+index 18066494..5a2646f2 100644
 --- a/src/renderer/opengl/RenderPass.zig
 +++ b/src/renderer/opengl/RenderPass.zig
 @@ -40,6 +40,9 @@ pub const Step = struct {

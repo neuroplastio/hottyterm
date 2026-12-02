@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 04/36] hottyterm: a plain click opens a link
+Subject: [PATCH 04/39] hottyterm: a plain click opens a link
  (hotty-link-click)
 
 `hotty-link-click = plain`, the default, opens a link with a click and no
@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 37 insertions(+), 5 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 8bab74e8e..bfc9c7c86 100644
+index 8bab74e8..bfc9c7c8 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -346,6 +346,7 @@ const DerivedConfig = struct {
@@ -61,7 +61,7 @@ index 8bab74e8e..bfc9c7c86 100644
      // are preserved.
      if (self.io.terminal.flags.mouse_event == .none) return mods;
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 63ebfd5b3..6bda70198 100644
+index 63ebfd5b..6bda7019 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -3961,6 +3961,17 @@ term: []const u8 = "xterm-ghostty",
@@ -93,7 +93,7 @@ index 63ebfd5b3..6bda70198 100644
      false,
      true,
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index febd0191f..7f4908ef0 100644
+index febd0191..7f4908ef 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -1260,14 +1260,28 @@ fn pointerAt(s: *Surface, kind: PointerKind, pos: apprt.CursorPos, mods: input.M

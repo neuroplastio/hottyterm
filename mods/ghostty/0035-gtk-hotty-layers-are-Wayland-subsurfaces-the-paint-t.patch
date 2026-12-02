@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 11:46:13 +0100
-Subject: [PATCH 35/36] gtk: hotty layers are Wayland subsurfaces the paint
+Subject: [PATCH 35/39] gtk: hotty layers are Wayland subsurfaces the paint
  thread commits
 
 On Wayland each hotty layer is a wl_subsurface of the window's surface,
@@ -38,7 +38,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/apprt/gtk/hotty_subsurfaces.zig
 
 diff --git a/src/apprt/gtk.zig b/src/apprt/gtk.zig
-index 9e07186e9..015ecb252 100644
+index 9e07186e..015ecb25 100644
 --- a/src/apprt/gtk.zig
 +++ b/src/apprt/gtk.zig
 @@ -19,4 +19,5 @@ test {
@@ -48,7 +48,7 @@ index 9e07186e9..015ecb252 100644
 +    if (@import("build_options").wayland) _ = @import("gtk/hotty_subsurfaces.zig"); // hottyterm
  }
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 1cca4bc97..b1be1b043 100644
+index 1cca4bc9..b1be1b04 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -1,4 +1,5 @@
@@ -157,7 +157,7 @@ index 1cca4bc97..b1be1b043 100644
  
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
 new file mode 100644
-index 000000000..4e6fce3bc
+index 00000000..4e6fce3b
 --- /dev/null
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
 @@ -0,0 +1,1025 @@
@@ -1187,7 +1187,7 @@ index 000000000..4e6fce3bc
 +    for (dst) |v| try std.testing.expectEqual(@as(u32, 0x80102040), v);
 +}
 diff --git a/src/apprt/gtk/winproto/wayland/Globals.zig b/src/apprt/gtk/winproto/wayland/Globals.zig
-index f02b1307a..13158d773 100644
+index f02b1307..13158d77 100644
 --- a/src/apprt/gtk/winproto/wayland/Globals.zig
 +++ b/src/apprt/gtk/winproto/wayland/Globals.zig
 @@ -9,6 +9,7 @@ const ext = wayland.client.ext;
@@ -1220,7 +1220,7 @@ index f02b1307a..13158d773 100644
      }
  };
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index da081f077..bce8cc585 100644
+index da081f07..bce8cc58 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -848,6 +848,7 @@ fn addGtk(

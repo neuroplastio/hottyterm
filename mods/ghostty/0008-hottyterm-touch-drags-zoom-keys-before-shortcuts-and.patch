@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 08/36] hottyterm: touch drags, zoom, keys before shortcuts and
+Subject: [PATCH 08/39] hottyterm: touch drags, zoom, keys before shortcuts and
  click counts
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -97,7 +97,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 467 insertions(+), 43 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index bf6f57b27..43931f322 100644
+index bf6f57b2..43931f32 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -2793,7 +2793,7 @@ pub fn keyEventIsBinding(
@@ -130,7 +130,7 @@ index bf6f57b27..43931f322 100644
  
      // If this input event has text, then we hide the mouse if configured.
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index d4eea3d29..628ef5656 100644
+index d4eea3d2..628ef565 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -44,6 +44,7 @@ const gtk_version = @import("../gtk_version.zig");
@@ -257,7 +257,7 @@ index d4eea3d29..628ef5656 100644
  
      fn ecMouseScrollVertical(
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 7f4908ef0..deb153e04 100644
+index 7f4908ef..deb153e0 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -88,15 +88,19 @@ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;

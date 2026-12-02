@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 13/36] hottyterm: copy, edit commands, menus, secondary
+Subject: [PATCH 13/39] hottyterm: copy, edit commands, menus, secondary
  presses and touch on the cells
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -209,7 +209,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 981 insertions(+), 135 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 43931f322..94acd83bd 100644
+index 43931f32..94acd83b 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1097,6 +1097,9 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
@@ -295,7 +295,7 @@ index 43931f322..94acd83bd 100644
      const encode_opts: input.paste.Options = encode_opts: {
          self.renderer_state.mutex.lockUncancelable(global.io());
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 628ef5656..bf71df075 100644
+index 628ef565..bf71df07 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -697,8 +697,8 @@ pub const Surface = extern struct {
@@ -394,7 +394,7 @@ index 628ef5656..bf71df075 100644
              class.bindTemplateCallback("render_surface_realize", &renderSurfaceRealize);
              class.bindTemplateCallback("render_surface_unrealize", &renderSurfaceUnrealize);
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index 991c5bb6d..2f9d94db2 100644
+index 991c5bb6..2f9d94db 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
 @@ -86,6 +86,12 @@ Overlay terminal_page {
@@ -411,7 +411,7 @@ index 991c5bb6d..2f9d94db2 100644
  
    [overlay]
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index d969b9159..f23a71eb1 100644
+index d969b915..f23a71eb 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -6761,6 +6761,19 @@ pub const Keybinds = struct {
@@ -435,7 +435,7 @@ index d969b9159..f23a71eb1 100644
              // ctrl+c is to kill the process.
              const mods: inputpkg.Mods = if (builtin.target.os.tag.isDarwin())
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 6e1d0d84e..6a30b0bc7 100644
+index 6e1d0d84..6a30b0bc 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -29,6 +29,7 @@
@@ -1789,7 +1789,7 @@ index 6e1d0d84e..6a30b0bc7 100644
  }
  
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 4a323a040..633bf5309 100644
+index 4a323a04..633bf530 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -713,14 +713,17 @@ pub const StreamHandler = struct {

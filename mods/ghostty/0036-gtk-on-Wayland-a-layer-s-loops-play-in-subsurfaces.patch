@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Tue, 1 Dec 2026 17:43:17 +0100
-Subject: [PATCH 36/36] gtk: on Wayland a layer's loops play in subsurfaces
+Subject: [PATCH 36/39] gtk: on Wayland a layer's loops play in subsurfaces
 
 The infinite animations hotty-blitz hands over (hotty_host_set_loops)
 play in subsurfaces of the layer's own, over its pixels, which are
@@ -37,7 +37,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 642 insertions(+), 11 deletions(-)
 
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
-index 4e6fce3bc..83e88f980 100644
+index 4e6fce3b..83e88f98 100644
 --- a/src/apprt/gtk/hotty_subsurfaces.zig
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
 @@ -10,11 +10,24 @@
@@ -686,7 +686,7 @@ index 4e6fce3bc..83e88f980 100644
 +    try std.testing.expect(spot(layout, .{ .x = 58, .y = 0, .w = 4, .h = 4 }, 64, 32) == null);
 +}
 diff --git a/src/apprt/gtk/winproto/wayland/Globals.zig b/src/apprt/gtk/winproto/wayland/Globals.zig
-index 13158d773..329149b0f 100644
+index 13158d77..329149b0 100644
 --- a/src/apprt/gtk/winproto/wayland/Globals.zig
 +++ b/src/apprt/gtk/winproto/wayland/Globals.zig
 @@ -40,6 +40,7 @@ pub const Tag = enum {
@@ -706,7 +706,7 @@ index 13158d773..329149b0f 100644
      }
  };
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index bce8cc585..c502de2cb 100644
+index bce8cc58..c502de2c 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -849,6 +849,7 @@ fn addGtk(
@@ -726,7 +726,7 @@ index bce8cc585..c502de2cb 100644
          step.root_module.addImport("wayland", b.createModule(.{
              .root_source_file = scanner.result,
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
-index 5fbb5f391..514dd164f 100644
+index 5fbb5f39..514dd164 100644
 --- a/src/renderer/hotty_layers.zig
 +++ b/src/renderer/hotty_layers.zig
 @@ -205,6 +205,11 @@ const Layer = struct {
@@ -924,7 +924,7 @@ index 5fbb5f391..514dd164f 100644
      var ls: Layers = .{};
      defer ls.deinit();
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 7e6eff2d1..5a8bcdb1e 100644
+index 7e6eff2d..5a8bcdb1 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -1315,6 +1315,8 @@ pub const Hotty = struct {

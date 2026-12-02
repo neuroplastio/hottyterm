@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 25/36] hottyterm: motion follows reduced motion and the
+Subject: [PATCH 25/39] hottyterm: motion follows reduced motion and the
  refresh rate, and plays only in view
 
 This is, in order:
@@ -59,7 +59,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  8 files changed, 312 insertions(+), 1 deletion(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 2a1796494..49fe08b33 100644
+index 2a179649..49fe08b3 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
 @@ -1219,6 +1219,8 @@ GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t)
@@ -72,7 +72,7 @@ index 2a1796494..49fe08b33 100644
                                                       ghostty_color_scheme_e);
  GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,
 diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
-index fa514bda5..9d700ff61 100644
+index fa514bda..9d700ff6 100644
 --- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 +++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 @@ -393,6 +393,13 @@ extension Ghostty {
@@ -137,7 +137,7 @@ index fa514bda5..9d700ff61 100644
              // The Core Animation compositing engine uses the layer's contentsScale property
              // to determine whether to scale its contents during compositing. When the window
 diff --git a/src/Surface.zig b/src/Surface.zig
-index a69577083..891cce6f5 100644
+index a6957708..891cce6f 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -3526,6 +3526,8 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
@@ -150,7 +150,7 @@ index a69577083..891cce6f5 100644
          self.queueIo(.{ .visibility_report = .{
              .visible = visible,
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 1fe60d5e1..5197f7fe6 100644
+index 1fe60d5e..5197f7fe 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
 @@ -2033,6 +2033,14 @@ pub const CAPI = struct {
@@ -169,7 +169,7 @@ index 1fe60d5e1..5197f7fe6 100644
      export fn ghostty_surface_set_content_scale(surface: *Surface, x: f64, y: f64) void {
          surface.updateContentScale(x, y);
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index f58abd6e8..6c862079b 100644
+index f58abd6e..6c862079 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -2000,6 +2000,8 @@ pub const Surface = extern struct {
@@ -191,7 +191,7 @@ index f58abd6e8..6c862079b 100644
  
          // Give the render surface a pointer to the core surface so it
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 88990ef9d..1c72b4ed1 100644
+index 88990ef9..1c72b4ed 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -39,6 +39,10 @@ mouse: Mouse = .{},
@@ -206,7 +206,7 @@ index 88990ef9d..1c72b4ed1 100644
  /// `lockDemand`. This is not protected by the mutex; it is read by
  /// hot lock/unlock loops (the IO parse thread) in `yieldToDemand` to
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 6738f4661..a0fd93d4b 100644
+index 6738f466..a0fd93d4 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -1423,6 +1423,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -219,7 +219,7 @@ index 6738f4661..a0fd93d4b 100644
                  // If we're in a synchronized output state, we pause all rendering.
                  // hottyterm: and while its end waits for hotty surfaces.
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index c8f957e99..f4fb1d87c 100644
+index c8f957e9..f4fb1d87 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -712,6 +712,9 @@ extern fn hotty_host_selected_text(h: *Host) ?[*:0]const u8;

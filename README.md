@@ -94,15 +94,14 @@ The hooks:
 - **The protocol is hotty-blitz's,** at the commit in
   [`hotty-blitz-ref`](hotty-blitz-ref), which a release's notes name too.
   hotty-blitz takes the hotty version's MAJOR.MINOR (gov P-5 rule 6): its
-  0.10.x speaks hotty 0.10 and 0.9 too (HOST.md §5 in hotty), and a program
-  talks to it with an SDK of 0.10.x, or of 0.9.x. Its capabilities name it
-  (`"host": "hotty-blitz"`, `"version": "0.10.0"`). A 0.9-only query gets
-  0.9; a query listing both gets 0.10; an 0.8 program gets `EVERSION` and
-  falls back to its cells. The 0.10 host adds the kind of pointer, a drag
-  per finger, two fingers' gestures, a touchpad's pinch and the wheel for
-  an element that asks (below); a 0.9 session hears none of them, and a
-  second finger ends its drag. The surfaces' `pointer` and `hover` media
-  features follow the device in both.
+  0.11.x speaks hotty 0.11 and 0.10 too (HOST.md §5 in hotty), and a program
+  talks to it with an SDK of 0.11.x, or of 0.10.x. Its capabilities name it
+  (`"host": "hotty-blitz"`, `"version": "0.11.0"`). A 0.10-only query gets
+  0.10; a query listing both gets 0.11; a 0.9 program gets `EVERSION` and
+  falls back to its cells. The 0.11 host adds pacing, `move`, steps on
+  clicks and a drag's every point (below); a 0.10 session hears none of
+  them. The surfaces' `pointer` and `hover` media features follow the
+  device in both.
 - **Native, not the polyfill.** A program sends hottyterm OSC 7279 and
   nothing else, and the linked hotty-blitz lays out and renders every
   surface. No kitty graphics crosses the pty: turning surfaces into kitty
@@ -134,6 +133,23 @@ The hooks:
   hotty-blitz finds it from the moves and leaves it already gets for
   `:hover`; hotty.zig also leaves the surface when the pointer leaves the
   window (the apprts' move to -1, -1), unless a press holds the pointer.
+- **`move`** (SPEC §9.4): an element with `move` in its `data-on` hears
+  where the pointer is over it, at most once a frame, and the modifier
+  keys when only they change (`hotty_host_modifiers`).
+- **Pacing** (SPEC §9.10): a surface placed with `pace=1` gets its frequent
+  events as the program's answers (`ack`) allow, merged and nothing lost,
+  and a held key's repeated edit command goes as one with `times` where
+  the screen's `a=edit` asked for `pace=1`. hottyterm passes a key's
+  repeats as repeats; once a program has asked for pacing, every write to
+  the pty (a key's bytes, a paste, a mouse report) first lets go of what
+  hotty-blitz holds; and an answer that comes while a paint has the host
+  releases its events at once. How many rounds a surface keeps out is
+  hotty-blitz's (HOST.md §6). `HOTTY_TRACE` stamps `blitz.pace.window`,
+  `blitz.pace.answer` and `blitz.pace.flush`.
+- **A drag's every point** (SPEC §9.1): an element with `path` hears each
+  move the device made, timed from the press on the device's clock (GTK's
+  event times, AppKit's timestamps) with a pen's pressure. On GTK, the
+  motions it merged into one event (its history) go first.
 - **Scrolling** (SPEC §5.3): a document that asks to scroll (`a=doc
   scroll=1`, `2` or `3`) takes the wheel, a touchpad's scroll or a touch drag
   while something in it can move that way; where nothing can, the gesture
@@ -145,7 +161,7 @@ The hooks:
   (SPEC §5.3 leaves both to the host); on macOS, AppKit's momentum after a
   trackpad's fling scrolls on as it comes.
 - **The kind of pointer** (SPEC §8, §9): presses and moves carry the device
-  they came from, a mouse, a pen or a touch, and hotty-blitz tells a 0.10
+  they came from, a mouse, a pen or a touch, and hotty-blitz tells the
   program when the kind changes. A touchpad is a mouse, as in a browser.
   On GTK, a pen is known by its tool; on macOS, by the tablet saying its
   pen is near. The media features follow the device: on GTK, the seat's

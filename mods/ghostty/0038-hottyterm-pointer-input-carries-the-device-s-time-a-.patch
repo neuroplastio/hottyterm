@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 2 Dec 2026 16:05:38 +0100
+Subject: [PATCH 38/39] hottyterm: pointer input carries the device's time, a
+ pen's pressure and GTK's merged motions
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A precise drag's points are timed on the device's clock and carry a
+pen's pressure (SPEC §9.1). Each pointer input handed hotty-blitz takes
+them from the event under way: on GTK from the capture-phase controller
+that sees every press, release, motion and touch; on macOS from
+NSApp.currentEvent. GTK merges a frame's motions into one event while a
+button is down or for a pen, and keeps the rest in its history: those
+now go first, each with its own time and pressure.
+
+Upstream files: five lines in src/apprt/gtk/class/surface.zig (the
+motion handler calls the history, then itself as motionAt).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/surface.zig |  5 ++
+ src/termio/hotty.zig            | 84 ++++++++++++++++++++++++++++++++-
+ 2 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index a40aaf3c..130ab45e 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3117,6 +3117,11 @@ pub const Surface = extern struct {
+         self: *Self,
+     ) callconv(.c) void {
+         const event = ec.as(gtk.EventController).getCurrentEvent() orelse return;
++        hotty.gtkMotionHistory(self, event, x, y, motionAt); // hottyterm: the motions GTK merged first
++        self.motionAt(event, x, y);
++    }
++
++    fn motionAt(self: *Self, event: *gdk.Event, x: f64, y: f64) void { // hottyterm: one motion
+         const priv = self.private();
+ 
+         const scaled = self.scaledCoordinates(x, y);
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 0cc06090..a9e3bf0d 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -709,6 +709,15 @@ pub const Input = extern struct {
+     pressure: f32 = -1,
+ };
+ 
++/// The device's time and pressure of a pointer event (hotty_input.time and
++/// .pressure): a precise drag's points are timed by them (SPEC §9.1).
++pub const Stamp = struct { time: u32 = 0, pressure: f32 = -1 };
++
++/// The stamp of the pointer event the apprt is handling on this thread, set
++/// as the event arrives (`gtkStamp`, `appKitStamp`). Every pointer input
++/// handed the host carries it. Other threads have none.
++pub threadlocal var stamp: Stamp = .{};
++
+ /// hotty_scroll.unit and .phase.
+ pub const ScrollUnit = enum(u32) { pixels = 0, lines = 1, pages = 2 };
+ pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4 };
+@@ -3357,10 +3366,15 @@ pub const Hotty = struct {
+         return self.hostInput(h, name, in, null, null, &fx);
+     }
+ 
+-    /// hotty_host_input, which also tells the host the modifier keys.
++    /// hotty_host_input, which also tells the host the modifier keys, and
++    /// the device's time and pressure of the event this thread is handling
++    /// (`stamp`).
+     fn hostInput(self: *Hotty, h: *Host, name: ?[*:0]const u8, in: Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: *const Effects) u32 {
+         self.mods_told = in.mods;
+-        return hotty_host_input(h, name, &in, mouse, nmouse, fx);
++        var stamped = in;
++        if (stamped.time == 0) stamped.time = stamp.time;
++        if (stamped.pressure < 0) stamped.pressure = stamp.pressure;
++        return hotty_host_input(h, name, &stamped, mouse, nmouse, fx);
+     }
+ 
+     /// A button's press or release by its DOM number (SPEC §9), the
+@@ -3873,6 +3887,7 @@ fn deliver(s: *Surface, redraw: bool) void {
+ }
+ 
+ fn pointerAt(s: *Surface, pos: apprt.CursorPos, mods: input.Mods) bool {
++    appKitStamp();
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+     const tp = coord.convert(.terminal, s.size).terminal;
+     const osc8 = osc8Gesture(s, mods);
+@@ -4523,6 +4538,10 @@ pub fn gtkMouseButton(
+     comptime up: anytype,
+ ) c_int {
+     const kind = event.getEventType();
++    switch (kind) {
++        .button_press, .button_release, .motion_notify, .touch_begin, .touch_update, .touch_end, .touch_cancel => stamp = gtkStamp(event),
++        else => {},
++    }
+     switch (kind) {
+         .touch_begin, .touch_update, .touch_end, .touch_cancel => {
+             if (core) |s| gtkTouch(s, event, render_widget);
+@@ -4658,6 +4677,7 @@ const ButtonOptions = struct {
+ };
+ 
+ fn buttonAt(s: *Surface, action: input.MouseButtonState, button: input.MouseButton, pos: apprt.CursorPos, mods: input.Mods, options: ButtonOptions) bool {
++    appKitStamp();
+     const hs = &s.io.terminal_stream.handler.hotty;
+     const t = &s.io.terminal;
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+@@ -5338,6 +5358,66 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+     return took and !stop;
+ }
+ 
++/// A GDK pointer event's time and its pen's pressure.
++fn gtkStamp(event: *@import("gdk").Event) Stamp {
++    var pressure: f64 = -1;
++    return .{
++        .time = event.getTime(),
++        .pressure = if (event.getAxis(.pressure, &pressure) != 0) @floatCast(pressure) else -1,
++    };
++}
++
++/// The GTK motion controller's motion handler, before it handles `event`
++/// at widget point (`x`, `y`): the motions GTK merged into the event, which
++/// it keeps while a button is down or for a pen, go first through `at`,
++/// each with its own time and pressure, so a drag sees every step the
++/// device made (SPEC §9.1). The history is in the GDK surface's
++/// coordinates, as the event's own position is.
++pub fn gtkMotionHistory(widget: anytype, event: *@import("gdk").Event, x: f64, y: f64, comptime at: anytype) void {
++    const gdk = @import("gdk");
++    var n: c_uint = 0;
++    const history = event.getHistory(&n) orelse return;
++    defer @import("glib").free(@ptrCast(history));
++    var ex: f64 = 0;
++    var ey: f64 = 0;
++    if (event.getPosition(&ex, &ey) == 0) return;
++    const own = stamp;
++    defer stamp = own;
++    for (history[0..n]) |c| {
++        stamp = .{
++            .time = c.f_time,
++            .pressure = if (c.f_flags.pressure) @floatCast(c.f_axes[@backingInt(gdk.AxisUse.pressure)]) else -1,
++        };
++        at(widget, event, c.f_axes[@backingInt(gdk.AxisUse.x)] + (x - ex), c.f_axes[@backingInt(gdk.AxisUse.y)] + (y - ey));
++    }
++}
++
++/// AppKit's event under way (NSApp.currentEvent), as the pointer's stamp:
++/// its timestamp, and the pressure of a mouse or tablet event. Elsewhere
++/// the apprt sets the stamp itself.
++fn appKitStamp() void {
++    if (comptime !(apprt.runtime == apprt.embedded and builtin.os.tag.isDarwin())) return;
++    const objc = @import("objc");
++    const NSApplication = objc.getClass("NSApplication") orelse return;
++    const app = NSApplication.msgSend(objc.Object, objc.sel("sharedApplication"), .{});
++    const id = app.msgSend(?*anyopaque, objc.sel("currentEvent"), .{}) orelse {
++        stamp = .{};
++        return;
++    };
++    const event = objc.Object.fromId(id);
++    const seconds = event.msgSend(f64, objc.sel("timestamp"), .{});
++    // NSEventType: the mouse's downs, ups, moves and drags, and a tablet's
++    // points, carry a pressure; asking any other event raises.
++    const kind = event.msgSend(u64, objc.sel("type"), .{});
++    stamp = .{
++        .time = @truncate(@as(u64, @intFromFloat(@max(seconds, 0) * 1000))),
++        .pressure = switch (kind) {
++            1...7, 23, 25...27 => event.msgSend(f32, objc.sel("pressure"), .{}),
++            else => -1,
++        },
++    };
++}
++
+ /// What a GDK press or move comes from (SPEC §9: pointer), set before the
+ /// controllers that hand it on see it: a pen by its tool or its device, a
+ /// touchpad where the platform tells it from a mouse (X11 does, Wayland

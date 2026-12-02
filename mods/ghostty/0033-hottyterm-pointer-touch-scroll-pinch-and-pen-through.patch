@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 33/36] hottyterm: pointer, touch, scroll, pinch and pen
+Subject: [PATCH 33/39] hottyterm: pointer, touch, scroll, pinch and pen
  through hotty-blitz 0.10
 
 This is, in order:
@@ -129,7 +129,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 922 insertions(+), 177 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 46fe2cf68..d5cd609ba 100644
+index 46fe2cf6..d5cd609b 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
 @@ -1239,6 +1239,10 @@ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
@@ -144,7 +144,7 @@ index 46fe2cf68..d5cd609ba 100644
                                                  ghostty_input_mouse_state_e,
                                                  double, double, ghostty_input_mods_e);
 diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
-index ed64cab3f..eb8591a51 100644
+index ed64cab3..eb8591a5 100644
 --- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 +++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 @@ -1142,6 +1142,8 @@ extension Ghostty {
@@ -189,7 +189,7 @@ index ed64cab3f..eb8591a51 100644
              guard let surface else { return false }
              let pos = convert(event.locationInWindow, from: nil)
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 0b326d1cf..fdbf44ec6 100644
+index 0b326d1c..fdbf44ec 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
 @@ -2185,6 +2185,19 @@ pub const CAPI = struct {
@@ -213,7 +213,7 @@ index 0b326d1cf..fdbf44ec6 100644
          const pos = surface.cursorPosToPixels(.{ .x = @floatCast(x), .y = @floatCast(y) }) catch return false;
          surface.cursor_pos = pos;
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 01b9a8960..522e0716c 100644
+index 01b9a896..522e0716 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -2007,6 +2007,7 @@ pub const Surface = extern struct {
@@ -316,7 +316,7 @@ index 01b9a8960..522e0716c 100644
  
          // Give the render surface a pointer to the core surface so it
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 77cc5b518..7e6eff2d1 100644
+index 77cc5b51..7e6eff2d 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -676,9 +676,108 @@ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
