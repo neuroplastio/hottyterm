@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 2 Dec 2026 10:04:17 +0100
+Subject: [PATCH 38/38] termio: a pty write is up to a page, not 64 bytes
+
+A send of more than 64 bytes went to the pty as 64-byte writes, one
+after another, so a program could read the start of it alone. A
+program that answers each read, as one paced by hotty does, then
+answered one round twice. Writes are up to a page now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/Exec.zig | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index 238c20cb0..12ec9ceb8 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -504,8 +504,10 @@ pub const ThreadData = struct {
+         /// The libxev write request.
+         req: xev.WriteRequest,
+ 
+-        /// The buffer for the data being written.
+-        buf: [64]u8,
++        /// The buffer for the data being written: a page, so that one
++        /// send, such as a round of hotty events, reaches the program in
++        /// one write, and its read sees it whole.
++        buf: [4096]u8,
+     };
+ 
+     /// Process start time and boolean of whether its already exited.

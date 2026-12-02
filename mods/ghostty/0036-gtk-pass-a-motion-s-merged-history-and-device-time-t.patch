@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 17:47:52 +0100
-Subject: [PATCH 36/37] gtk: pass a motion's merged history and device time to
+Subject: [PATCH 36/38] gtk: pass a motion's merged history and device time to
  hotty
 
 GTK merges the pointer motions of a frame into one event, keeping the

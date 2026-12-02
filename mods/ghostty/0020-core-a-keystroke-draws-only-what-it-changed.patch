@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 20/37] core: a keystroke draws only what it changed
+Subject: [PATCH 20/38] core: a keystroke draws only what it changed
 
 Every key that writes to the pty drew a frame twice over: the surface
 queued a render to show the selection it clears and the viewport it
