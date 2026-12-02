@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 30/38] hottyterm: hotty surfaces are layers the apprt
+Subject: [PATCH 30/39] hottyterm: hotty surfaces are layers the apprt
  composites
 
 This is, in order:

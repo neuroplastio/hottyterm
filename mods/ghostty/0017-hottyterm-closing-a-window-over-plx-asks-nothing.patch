@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 17/38] hottyterm: closing a window over plx asks nothing
+Subject: [PATCH 17/39] hottyterm: closing a window over plx asks nothing
 
 plx keeps its panes, tabs and running jobs in its daemon when its
 terminal closes, and plain `plx` brings them back. Ghostty's close
