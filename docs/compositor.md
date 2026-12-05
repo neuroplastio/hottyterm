@@ -355,20 +355,249 @@ On Linux the GL compositor plays them per vsync from a texture array, with
 an index or weight uniform: no hotty-blitz work and no upload, only the
 composite.
 
-## Stage 2b: true layers (months, only if needed)
+## Stage 2b: feedback layers
 
-hotty-blitz promotes elements whose animations move only transform and
-opacity into layers of their own, as Chrome and Safari do. That covers
-transitions and non-repeating animations, which 2a doesn't. It has the hard
-parts browsers have:
-- overlap and squashing;
-- ancestors' clips and rounded corners;
-- text on transparent layers;
-- hit testing mid-animation;
-- keeping CA's clock and the document's in step.
+**Design for review, 2026-12-06.** A touchpad pan in hotty-draw is the
+first measured case. The reported trace showed 6–15 frames/s,
+about 9.5 ms median `term.render`, terminal-lock contention and about
+21 MB of pixels per frame at 3440×1440. A tightly packed RGBA image at
+that size alone is 19,814,400 bytes. A held pan changes where the world
+shows. Its tiles and the toolbar can stay in their textures. The same
+layer should carry a pinch, rotation, coast, CSS transition or keyframe
+animation whenever the pixels and their stacking permit it. The target is
+the display's cadence, including on high-refresh displays.
 
-Worth it only if a measured case needs it: transitions are short, and
-loops are what runs all day.
+### What we can reuse
+
+| Component inspected | What it provides | What stage 2b needs |
+| --- | --- | --- |
+| hottyterm `main` at `7e2be15`, patches 0029–0032 | An above-text placement on the active screen can bypass the terminal draw. `hotty_layers.Geometry` carries a frame's placement and source rectangle. `Layers.take` returns the versioned pixels, damage and loops for an image. | A tree *within* that placement, with independent content and geometry versions. A move must reach the presenter even when there are no new pixels or terminal frame. |
+| GTK patches 0031, 0035–0036 and macOS patch 0032 | Reusable GL textures, Wayland subsurfaces and IOSurface-backed CA layers. Stage 2a already hands repeating flipbooks and fades to CA and eligible Wayland surfaces. | Clip, transform and fade child layers. GTK needs playback of retained content when it draws the layers itself. |
+| hotty-blitz `pan-shift` at `db9be40` | `Feedback` composes held parts. `show_feedback` writes host properties and marks damage. After resolve, `Surface::pan_plan` checks styles, clip and paint above, then shifts integral pixels and repaints exposed strips. | Prove which paint commands move **before** admitting transform-only updates. Its current `inner/outer/over` bounds describe CPU damage. They cannot reconstruct translucent foreground or hidden background from a flattened frame. |
+| Blitz and Stylo | The painter already orders hoisted stacking contexts, clips and effect groups. Stylo owns transition endpoints, reversal and keyframe timing. Blitz exposes animated nodes and the next time their output changes. | A painter entry point that can retain an ordered group, and a typed export of resolved animation tracks that a presenter can sample independently. |
+
+### Promotion and the layer split
+
+The hold identifies a *candidate*. In the canvas used by hotty-draw,
+the host writes on the viewport, while a zero-size `.canvas-world`
+inherits the feedback properties and combines them with camera position
+and zoom. Its visible ink comes from descendants. Promoting the viewport
+would move its clip and toolbar. Allocating from the world's border box
+would produce an empty texture.
+
+1. At promotion, resolve once and locate the actual transform consumer.
+   Record a binding from the composed host values to the resolved CSS
+   transform, including the reference box, pivot, base camera, CSS-to-device
+   scale and translation rounding. Obtain dependencies from the cascade
+   and parsed values, including custom-property inheritance and fallbacks.
+   Start with the arithmetic used by the real canvas. Verify that every
+   affected consumer can be represented. For example, a descendant using
+   the same variable for width requires layout. Two samples with coincident
+   pixels or transforms cannot establish eligibility for future values.
+2. Split the real paint traversal at the moving stacking group. Record the
+   commands before it, its own commands and those after it. Raster the
+   **below**, **moving** and **above** content separately, using transparent
+   premultiplied surfaces and the existing colour space. The below image
+   must include what the mover previously obscured. The above image includes
+   stationary overlapping paint, including root scrollbars where applicable.
+   Empty runs need no allocation. Retain the painter's ordering for hoisted
+   children, pseudo-elements, text and overlays. Apply group opacity once
+   to the assembled group.
+3. Keep the viewport, ancestor and terminal placement clips in their own
+   coordinate spaces. Apply clips inside the mover to its content. Apply
+   the fixed viewport clip after its transform. Use a mask for a rounded
+   or irregular stationary clip when its coverage can be represented
+   faithfully. Decline a split through an inseparable effect group, a
+   backdrop-dependent blend/filter or unsupported text blending.
+4. On an accepted move, update the authoritative hold values, derive the
+   matrix and wake the presenter with the latest absolute state. Reuse
+   the buffers. The compositor-only path bypasses DOM restyle, layout,
+   raster, full-frame delivery and the terminal renderer. Keep pacing,
+   acknowledgements, wheel history and input replies in their existing
+   order. Only redundant visual poses may coalesce.
+
+Hit testing needs an explicit bridge once style resolve is skipped.
+Visit the stationary foreground first, inverse-map the point through the
+moving group within its clip, then consider the background. Reuse Blitz's
+hit rules, including pointer-events, transformed ancestors and pointer
+capture. Sample the same motion and clock for hit, hover, local coordinates
+and visual geometry. Synchronize pending host properties before a semantic
+read or style-dependent change. A hover rule that changes paint invalidates
+the affected content. A non-invertible matrix uses the document path.
+
+### Paint ahead and recover from damage
+
+Keep the moving raster in local coordinates. Inverse-map the visible clip
+at the requested pose, round outward and include the sampling footprint.
+Paint ahead on all sides, biasing extra space towards motion. The paint
+traversal must admit descendants outside the *current* viewport while
+respecting their own clips. Keep incremental strips or tiles with a guard
+band to avoid seams. Size the margin from measured raster latency, recent
+velocity, device scale and a per-window memory budget. At this resolution
+three full RGBA images already approach 60 MB before overscan or buffering.
+Measure peak resident bytes, count in-flight buffers, bound queued refills
+and release hidden or retired content after its final reader.
+
+Start a refill before the sampled footprint reaches the available edge.
+Raster from an immutable scene snapshot off the terminal lock. Install
+only the matching document, placement and raster generation. On a jump,
+zoom-out or missed refill, present a complete CPU frame for the requested
+pose as soon as ready. Until then keep the last complete presentation.
+Never clamp the logical input, stretch an uncovered edge or reveal an
+unpainted tile. During a scale or rotation the existing image may resample.
+At rest, raster at the final scale and position. Track damage to each run
+independently so a changed toolbar can update while a pan continues.
+
+### One presented frame for an answer
+
+Use an opt-in hotty-blitz C ABI callback for coherent surface updates.
+The host can accept or decline promotion. One update names the placement
+incarnation, document revision, scene generation and sequence, with the
+ordered groups, local raster bounds, clips, transforms, opacity, optional
+tracks and any newly required pixels. Pixel references must survive the
+callback through explicit retention or an owned copy. A pose-only update
+references an accepted scene and carries zero pixel payload. Publish an
+immutable snapshot under the store lock, then notify outside it. A reader
+that missed updates takes the latest *complete* state. Keep the placement
+geometry associated with its terminal frame, as stage 1 does today.
+
+| Event | Visible result |
+| --- | --- |
+| Promotion prepared | Keep the flat frame visible until all required backing is ready. Replace it with the complete split in one presentation. |
+| Release or wheelend sent | Apply the release policy and attribute changes. The matching held contribution survives until its answer. A release transition may start now. |
+| Answer applied | Apply the program's delta or ready and update exactly the parts its round answers. Build the new flat frame or revised scene at that same document time. Present its pixels, removal or rebasing of the old transform, and any continuing tracks together. |
+| Late refill, old pose or second answer | Reject stale generations and sequences. An older work item cannot resurrect a retired texture or overwrite a newer placement with the same name. |
+
+Receiving an ack at the stream inlet can release paced events before an
+away paint finishes. That receipt is too early to reset a visible layer.
+The barrier belongs at publication of the frame that **applies** the answer.
+A coast can receive the program's committed rest while still moving.
+Rebase the remaining displacement in that transaction and keep it playing.
+At release, export the coast's start time, velocity, decay and rest from
+the existing feedback calculation. The presenter can evaluate that motion
+between inputs. Blitz only needs to sample it for a hit, interruption,
+answer or scheduled semantic deadline. Apply the same rule to a timed
+bounce. Verify the sampled positions against the existing hold clock.
+An ordinary wheel can be answered round by round. A held pan can wait for
+wheelend. Cancellation, target replacement, unplacement, resize, screen
+switch and a switch to kitty rendering need the same ownership discipline.
+Buffer exhaustion delays the whole visible swap.
+
+### Animations use the same layers
+
+Give CSS transitions and finite or infinite keyframe animations on
+transform and opacity the same promotion path from their **first frame**.
+Export resolved per-property segments from Stylo through Blitz, including
+transform function order, reference boxes, origin, easing per segment,
+delay, iteration count, direction, fill, pause and document start time.
+The compositor evaluates the accepted interpolations. Blind interpolation
+of six matrix coefficients would, for example, shrink a rotating square.
+Use Stylo's transform interpolation and decomposition rules as the oracle.
+The existing stage 2a pixel loops remain valuable for repeatable content
+whose appearance changes in ways a transform or opacity cannot express.
+
+Map the document clock to presentation time once per handoff. On retarget,
+reverse, pause, resize, reduced-motion change or interruption by a gesture,
+sample the old effect at the handoff time and install its replacement in
+the same transaction. Let Stylo determine the new transition, including
+reversal shortening and the final filled or underlying style. Track the
+effects that the presenter accepted individually. Suppress their document
+frame wakes while preserving other animations, wheel deadlines, carets,
+resource changes and semantic completion. Hidden surfaces resume at the
+phase the document clock requires. A held move yielding to a CSS release
+transition must keep its position through both handoffs.
+
+Generalize the initial three runs into an ordered tree of promoted groups
+and intervening static runs. This supports concurrent siblings and nested
+transform/opacity animations, clips and opacity inherited from a group.
+Keep a changing paint-only or layout-dependent effect on Blitz and update
+its damaged backing while eligible siblings continue in the compositor.
+For recurring raster content reuse stage 2a's flipbooks and fades on all
+presenters that can represent them. Animated image frames can replace a
+retained texture when due. They still require decoding and fresh pixels
+when the next frame is new. Independently blinking carets and scrollbar
+fades are candidates for the same timed content or opacity path after
+checking their paint order and damage. Preserve terminal text, backdrop
+and kitty z-order. Extending native layers below text requires the
+background/text split described in stage 1, with its own parity tests.
+
+### Presentation and fallback
+
+| Path | Steady motion and atomic update |
+| --- | --- |
+| GTK, including X11 and Wayland's GTK-drawn surfaces | In `RenderSurface.snapshotLayers`, compose retained textures with GSK transform, opacity and clip nodes. Keep the pixel-aligned plain-texture path at identity. A frame-clock tick samples active tracks. Queue a widget snapshot independently of a terminal draw. Build the whole group from one scene snapshot, including the answer frame. |
+| Native Wayland | Put synchronized children under the surface's own parent. For representable translations and axis-aligned crops/scales, keep shm buffers attached and update the subsurface position and viewport source/destination. Clip by selecting the visible source explicitly; a parent surface does not clip children. Use the existing fractional-scale padding and verify exact placement. Commit synchronized siblings through their common parent once. When the outer placement or GTK overlays change, synchronize that parent to GDK's window commit too. Use frame callbacks for timing and the alpha protocol for opacity when present. Arbitrary rotation, unrepresentable fractional placement, masks, or missing protocol support move the group to GTK composition atomically. |
+| macOS | Extend `metal/HottyLayers.zig` with clip containers and content CALayers. Reuse IOSurfaces across pose changes. Apply position, affine transform, anchor and opacity in one main-thread CATransaction with implicit actions disabled. Install explicit CA animations for representable tracks, with matching clock, keys and model-layer final values. Use display-linked property updates for supported compositions CA cannot time exactly. Join placement changes to the existing terminal IOSurface presentation. |
+| Browser host | Inspect promotion and paint in browser tooling on the actual moving child and on release transitions. The addon already writes host properties to the DOM. Only add a scoped promotion hint if it improves traces and preserves stacking and containing-block semantics. |
+
+Keep the CPU renderer and `pan.rs` reachable for declined scenes, lost
+contexts, incompatible placement, allocation failure and missing assets.
+When changing presenters, first obtain a complete representation at the
+same pose and time. Retire the old one in the same frame. Give back any
+stage 2a loops whose pixels the new owner needs. A software presenter can
+always request a full redelivery.
+
+### Delivery order and acceptance
+
+1. **Capture and instrument.** Pin the app, scene, hotty-blitz, host,
+   refresh, scale and input sequence. Use `pan-shift` as the CPU reference
+   and run both sides with the same wheel-hold and motion-coalescing
+   changes. Include the release and the first answered frame. Instrument
+   scene generation, pose, actual presentation, fallback reason, raster
+   work and bytes copied at each backend. Existing `term.upload` times the
+   terminal renderer and misses independent layer traffic.
+2. **Prove the split headlessly.** Implement the painter and binding in
+   new hotty-blitz modules with small coordinated hooks. Compare flattened
+   output, hits and reported host values against a separate full repaint
+   at controlled poses and times. Cover the real zero-size world, transparent
+   ink, opaque and translucent toolbars, clipped descendants, overscan
+   misses, CSS variables affecting layout, scale factors 1/1.6/2, pinch and
+   rotation. Require exact final pixels against the normal renderer at rest.
+3. **Deliver the first vertical slice on GTK/GL.** Add the optional ABI,
+   versioned layer store, wake path and a full-answer transaction together.
+   Capture every frame across promotion, release, ack and demotion. Use a
+   scene whose old and new camera and overlay are distinguishable. Delay
+   refills, answer during an away paint, and force a busy buffer. Each
+   displayed frame must be a complete legal state, including on fallback.
+4. **Bring up CA and native Wayland.** Run the same fixtures through real
+   presenters. Exercise clipping, sibling order, overlay appearance, split
+   resize, tab hiding, re-placement, fractional scale, reduced motion and
+   presenter changes during a gesture. Compare input targets and screenshots
+   against the CPU path, accounting separately for backend colour rounding.
+5. **Hand off animation tracks.** Start with a fading dot, rotating spinner
+   and one-shot release transition. Add reversal mid-flight, negative delay,
+   steps, pause/resume, alternate iterations, fill, nested opacity and a
+   held pan alongside unrelated motion. Compare fixed-time frames and hit
+   tests to Stylo. Verify that a fully handed-off animation wakes no Blitz
+   render loop, that mixed effects repaint only the affected backing, and
+   that a finite animation stops requesting frames when it finishes.
+   Then exercise retained flipbooks on GTK, timed image replacement, caret
+   blink and scrollbar fades in a scene with simultaneous text changes.
+   For placements under text, split the terminal background and glyph
+   passes around the existing kitty z bands before enabling handoff
+   there. Compare text, selections, cursor, transparent cells and crossing
+   placements against the ordinary terminal frame at each z boundary.
+6. **Measure and integrate.** Replay hotty-draw's same sustained touchpad
+   pan at 3440×1440 in alternating CPU/compositor rounds. Count distinct
+   *displayed* poses/s using presentation feedback or timestamped output
+   captures. Report p50/p95 frame intervals, per-presented-frame
+   `term.render` time (including zero-work frames), render-call counts,
+   `term.lock` waits, and actual pixel bytes per frame. Separate GL uploads,
+   CPU/shm/IOSurface writes and store copies. Record promotion, steady
+   motion, refill and release separately. In covered steady motion the
+   acceptance target is **zero** style/layout/raster passes, zero pixel
+   bytes delivered or uploaded and zero terminal draws attributable to the
+   move. With input at least as fast as the display, target one distinct
+   pose per refresh and account for missed refreshes. Repeat for pinch,
+   coast and the animation fixtures. Compare idle cost and memory before
+   and after repeated promotions using the existing performance probes.
+
+Use isolated worktrees and run builds, performance rounds and platform
+probes through rx. Coordinate edits with the owner of the in-flight
+`touchpad-pan` hooks before changing shared feedback or input files.
+Export Ghostty changes as P-7 patches with one companion note each and
+run `make mods` and `make check`; record the actual platform and probe
+results alongside this design as each path lands.
 
 ## Expected
 
