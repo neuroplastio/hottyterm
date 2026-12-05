@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 32/39] macos: hotty layers are Core Animation layers over the
+Subject: [PATCH 32/40] macos: hotty layers are Core Animation layers over the
  terminal's
 
 Each hotty layer is a CALayer, clipped to its placement, whose contents

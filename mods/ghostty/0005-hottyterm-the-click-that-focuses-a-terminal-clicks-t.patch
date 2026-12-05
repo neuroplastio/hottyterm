@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 05/39] hottyterm: the click that focuses a terminal clicks too
+Subject: [PATCH 05/40] hottyterm: the click that focuses a terminal clicks too
  (hotty-focus-click)
 
 Ghostty drops the click that gives a terminal focus: on macOS the view

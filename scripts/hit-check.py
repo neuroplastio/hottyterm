@@ -49,7 +49,7 @@ def main(out, mode):
         cases = [v for v in vectors['vectors'] if all(
             step.get('send', {}).get('a') == 'q' for step in v['steps']) and (
                 'highest version' in v['name'] or 'EVERSION' in v['name'] or
-                'speaks-0.7' in v.get('requires', []))]
+                'speaks-0.11' in v.get('requires', []))]
         assert len(cases) == 3, 'review new version vectors before running this probe'
     else:
         assert mode == 'hit', mode

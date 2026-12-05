@@ -94,14 +94,13 @@ The hooks:
 - **The protocol is hotty-blitz's,** at the commit in
   [`hotty-blitz-ref`](hotty-blitz-ref), which a release's notes name too.
   hotty-blitz takes the hotty version's MAJOR.MINOR (gov P-5 rule 6): its
-  0.11.x speaks hotty 0.11 and 0.10 too (HOST.md §5 in hotty), and a program
-  talks to it with an SDK of 0.11.x, or of 0.10.x. Its capabilities name it
-  (`"host": "hotty-blitz"`, `"version": "0.11.0"`). A 0.10-only query gets
-  0.10; a query listing both gets 0.11; a 0.9 program gets `EVERSION` and
-  falls back to its cells. The 0.11 host adds pacing, `move`, steps on
-  clicks and a drag's every point (below); a 0.10 session hears none of
-  them. The surfaces' `pointer` and `hover` media features follow the
-  device in both.
+  0.12.x speaks hotty 0.12 and 0.11 too (HOST.md §5 in hotty), and a program
+  talks to it with an SDK of 0.12.x, or of 0.11.x. Its capabilities name it
+  (`"host": "hotty-blitz"`, `"version": "0.12.0"`). A 0.11-only query gets
+  0.11; a query listing both gets 0.12; a 0.10 program gets `EVERSION` and
+  falls back to its cells. The 0.12 host adds local feedback (below); a 0.11
+  session has none of it. The surfaces' `pointer` and `hover` media features
+  follow the device in both.
 - **Native, not the polyfill.** A program sends hottyterm OSC 7279 and
   nothing else, and the linked hotty-blitz lays out and renders every
   surface. No kitty graphics crosses the pty: turning surfaces into kitty
@@ -146,6 +145,11 @@ The hooks:
   releases its events at once. How many rounds a surface keeps out is
   hotty-blitz's (HOST.md §6). `HOTTY_TRACE` stamps `blitz.pace.window`,
   `blitz.pace.answer` and `blitz.pace.flush`.
+- **Local feedback** (SPEC §9.11): on a paced surface hotty-blitz shows a
+  drag, a gesture, a coast and the wheel's moves itself until the program's
+  answer. hottyterm draws the frames it asks for, as for an animation
+  (`hotty_host_next_frame`), and on GTK gives a touchpad pinch's end the
+  scale the fingers left it at.
 - **A drag's every point** (SPEC §9.1): an element with `path` hears each
   move the device made, timed from the press on the device's clock (GTK's
   event times, AppKit's timestamps) with a pen's pressure. On GTK, the

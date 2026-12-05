@@ -1,7 +1,7 @@
-The unchanged hotty conformance vectors from `neuroplastio/hotty` tag
-`v0.11.0`, commit `60249c53929aebab4b1fc875784ec3093411d0f0`.
+The unchanged hotty conformance vectors from `neuroplastio/hotty` branch
+`hotty-0.12`, commit `11e87a5`, not yet tagged.
 They are licensed under [Apache-2.0](LICENSE-APACHE), as the spec states.
-The format is described by that tag's `conformance/README.md`.
+The format is described by that commit's `conformance/README.md`.
 
 The protocol, layout, input and wire conformance suite runs in hotty-blitz,
 which hottyterm embeds through its C ABI. `scripts/hit-check.sh` additionally
@@ -9,7 +9,7 @@ runs both hit vectors from this snapshot through a real hottyterm PTY,
 including quiet suppression, request numbers and replies. It needs HOTTY_DIR
 for the Python wire client. With an output directory and `versions` as
 its second argument, it runs the three query negotiation vectors instead,
-including 0.10 compatibility and EVERSION.
+including 0.11 compatibility and EVERSION.
 
 `scripts/reduced-motion-check.sh` tests the GTK preference and idle repaint; `probe-macos.yml`'s `reduced_motion` mode tests
 the macOS preference on its disposable runner.

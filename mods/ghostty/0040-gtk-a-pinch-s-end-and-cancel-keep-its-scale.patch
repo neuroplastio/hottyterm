@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Fri, 4 Dec 2026 21:47:37 +0100
+Subject: [PATCH 40/40] gtk: a pinch's end and cancel keep its scale
+
+GDK's Wayland backend puts scale 1 and angle 0 on a touchpad pinch's end
+and cancel events: the protocol sends neither with them. Passed through,
+the gesture ends at scale 1, and what a zoom showed springs back as the
+fingers lift. Keep the last update's scale. The angle is summed from the
+deltas, which are 0 there.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index d5504494..96fa07ed 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1171,6 +1171,8 @@ pub const Hotty = struct {
+     pinch_name: [72]u8 = undefined,
+     pinch_len: usize = 0,
+     pinch_angle: f64 = 0,
++    /// The scale of GDK's last pinch event before its end (`gtkPinch`).
++    gtk_pinch_scale: f64 = 1,
+     /// AppKit's magnify and rotate gestures under way, which hotty-blitz
+     /// hears as one pinch (`appKitGesture`), and its scale since the begin.
+     mac_magnify: bool = false,
+@@ -5264,6 +5266,26 @@ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("
+     _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
+ }
+ 
++/// A GDK pinch event's scale since the begin. GDK on Wayland, whose
++/// protocol sends none with a pinch's end or cancel, puts 1 on those: the
++/// gesture's is then the last it said (`last`), or a zoom would spring
++/// back as the fingers lift.
++fn pinchScale(last: *f64, phase: u32, said: f64) f64 {
++    if (phase < 2) last.* = said;
++    return last.*;
++}
++
++test pinchScale {
++    const t = std.testing;
++    var last: f64 = 1;
++    try t.expectEqual(1, pinchScale(&last, 0, 1));
++    try t.expectEqual(0.5, pinchScale(&last, 1, 0.5));
++    try t.expectEqual(0.5, pinchScale(&last, 2, 1));
++    // The next gesture begins anew.
++    try t.expectEqual(1, pinchScale(&last, 0, 1));
++    try t.expectEqual(1, pinchScale(&last, 3, 1));
++}
++
+ /// A touchpad's pinch from GDK (SPEC §9.8), at the pointer, with how far
+ /// the fingers' centre moved and turned since the last event. True if a
+ /// surface takes it as a gesture.
+@@ -5284,7 +5306,7 @@ fn gtkPinch(s: *Surface, event: *@import("gdk").TouchpadEvent, render_widget: *@
+     var dx: f64 = 0;
+     var dy: f64 = 0;
+     event.getDeltas(&dx, &dy);
+-    const p: Pinch = .{
++    var p: Pinch = .{
+         .phase = phase,
+         .scale = event.getPinchScale(),
+         .dx = @floatCast(dx * k),
+@@ -5296,6 +5318,7 @@ fn gtkPinch(s: *Surface, event: *@import("gdk").TouchpadEvent, render_widget: *@
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
++        p.scale = pinchScale(&hs.gtk_pinch_scale, phase, p.scale);
+         const took = hs.pinch(&s.io.terminal, tp.x, tp.y, p, event.getPinchAngleDelta() * 180 / std.math.pi);
+         drew = hs.drew;
+         hs.drew = false;
