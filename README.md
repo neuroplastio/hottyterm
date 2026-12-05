@@ -145,9 +145,13 @@ The hooks:
   releases its events at once. How many rounds a surface keeps out is
   hotty-blitz's (HOST.md §6). `HOTTY_TRACE` stamps `blitz.pace.window`,
   `blitz.pace.answer` and `blitz.pace.flush`.
-- **Local feedback** (SPEC §9.11): on a paced surface hotty-blitz shows a
-  drag, a gesture, a coast and the wheel's moves itself until the program's
-  answer. hottyterm draws the frames it asks for, as for an animation
+- **Local feedback**
+  ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
+  on a paced surface hotty-blitz moves what is dragged, pinched or scrolled
+  (`data-wheel`), settles, coasts and bounds it as `data-release` and
+  `data-zoom` say, and draws `data-ink`, until the program's answer; CSS
+  styles it with the `--hotty-*` properties, `data-hotty-moving` and
+  `aria-busy`. hottyterm draws the frames it asks for, as for an animation
   (`hotty_host_next_frame`), and on GTK gives a touchpad pinch's end the
   scale the fingers left it at.
 - **A drag's every point** (SPEC §9.1): an element with `path` hears each
@@ -518,8 +522,8 @@ commit's UTC date, then the short commit, e.g. `26.09.29-dev.1e81d70`. The tag i
 the version; the notes name the Ghostty and hotty-blitz commits the build used.
 The hotty version it speaks goes beside the name, never in it (gov P-5 rule 6):
 in the release's title and its notes' first line (`26.12.01-dev.1e81d70 — hotty
-0.10`), in `--version` and the About window (`hottyterm 26.12.01-dev.1e81d70 ·
-hotty 0.10 (hotty-blitz 0.10.0)`), and in the cask's and the AUR package's
+0.12`), in `--version` and the About window (`hottyterm 26.12.01-dev.1e81d70 ·
+hotty 0.12 (hotty-blitz 0.12.0)`), and in the cask's and the AUR package's
 descriptions. `scripts/versions.sh` says all of it from a hotty-blitz checkout. A
 docs-only push builds on Linux but makes no release; run the workflow by hand for
 one. A change in hotty-blitz reaches a release when `hotty-blitz-ref` moves to it,
