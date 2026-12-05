@@ -1,7 +1,7 @@
-The unchanged hotty conformance vectors from `neuroplastio/hotty` branch
-`hotty-0.12`, commit `11e87a5`, not yet tagged.
+The unchanged hotty conformance vectors from `neuroplastio/hotty` at tag
+`v0.12.0`.
 They are licensed under [Apache-2.0](LICENSE-APACHE), as the spec states.
-The format is described by that commit's `conformance/README.md`.
+The format is described by that tag's `conformance/README.md`.
 
 The protocol, layout, input and wire conformance suite runs in hotty-blitz,
 which hottyterm embeds through its C ABI. `scripts/hit-check.sh` additionally
