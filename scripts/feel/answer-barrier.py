@@ -44,8 +44,10 @@ def document(state):
     toolbar = "#b8651bd3" if state == "answer" else "#2c7098c4"
     chart = ""
     background = "linear-gradient(90deg,#203f61,#51394a)"
+    pointer_events = "auto"
     if OVERLAY:
         background = "#203f61"
+        pointer_events = "none"
         updated = state in ("held-b-updated", "held-c", "answer")
         chart = (
             '<svg width="20" height="16" style="position:absolute;left:8px;top:6px">'
@@ -66,7 +68,7 @@ def document(state):
     #world i{{position:absolute;width:72px;height:73px;top:50px;border-radius:7px}}
     #marker{{position:absolute;left:1px;top:1px;width:6px;height:6px;background:#31dd69}}
     #toolbar{{position:absolute;left:{left}px;top:{top}px;width:{width}px;height:{height}px;
-              z-index:2;border-radius:{radius}px}}
+              z-index:2;pointer-events:{pointer_events};border-radius:{radius}px}}
     </style><div id=shell><div id=marker></div>
       <div id=board data-on="wheel wheelend" data-wheel="move hold" data-release=stay>
         <div id=world style="--canvas-x:{STATES[state]};--canvas-y:0">
@@ -322,7 +324,7 @@ def verify(out, flat):
                 presented[event["a"]["phase"]] += 1
                 if event["a"]["phase"] == "promote" and promoted_at is None:
                     promoted_at = event["t"]
-            elif event.get("n") == "term.layer.upload" and event["a"]["phase"] == "tiles":
+            elif event.get("n") == "term.layer.upload" and event["a"]["phase"] in ("tiles", "patch-runs"):
                 uploads[event["a"]["run"]] += event["a"]["bytes"]
             elif event.get("n") == "term.layer.upload" and event["a"]["phase"] == "flat":
                 flats.append(event["t"])
