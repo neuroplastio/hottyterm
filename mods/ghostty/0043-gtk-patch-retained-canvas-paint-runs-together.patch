@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 01:54:48 +0100
+Subject: [PATCH] gtk: patch retained canvas paint runs together
+
+---
+ src/apprt/gtk/hotty_gl_layers.zig | 156 ++++++++++-------
+ src/renderer/hotty_layers.zig     | 279 ++++++++++++++++++++++++++----
+ src/termio/hotty.zig              |   2 +-
+ 3 files changed, 344 insertions(+), 93 deletions(-)
+
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+index 511a07d0c..302d2fe18 100644
+--- a/src/apprt/gtk/hotty_gl_layers.zig
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -115,6 +115,8 @@ pub const Presenter = struct {
+     const LayerTexture = struct {
+         texture: ?*gdk.Texture = null,
+         version: u64 = 0,
++        staged: ?*gdk.Texture = null,
++        uploaded_version: u64 = 0,
+         w: u32 = 0,
+         h: u32 = 0,
+         slots: std.ArrayListUnmanaged(*GlSlot) = .empty,
+@@ -122,10 +124,22 @@ pub const Presenter = struct {
+ 
+         fn deinit(self: *LayerTexture) void {
+             if (self.texture) |t| t.as(gobject.Object).unref();
++            self.discardStaged();
+             for (self.slots.items) |slot| slot.drop();
+             self.slots.deinit(std.heap.c_allocator);
+             self.* = .{};
+         }
++
++        fn discardStaged(self: *LayerTexture) void {
++            if (self.staged) |t| t.as(gobject.Object).unref();
++            self.staged = null;
++        }
++
++        fn hasSlot(self: *const LayerTexture, w: u32, h: u32) bool {
++            if (self.w != w or self.h != h or self.slots.items.len < 3) return true;
++            for (self.slots.items) |slot| if (!slot.held()) return true;
++            return false;
++        }
+     };
+ 
+     const LayerTextures = struct {
+@@ -147,12 +161,15 @@ pub const Presenter = struct {
+         attempts: u8 = 0,
+     };
+ 
+-    const Phase = enum { flat, promote, tiles, pose };
++    const Phase = enum { flat, promote, tiles, @"patch-runs", pose };
++    const Install = enum { ready, busy, failed };
+ 
+     const FeedbackTextures = struct {
+         generation: u64,
+         sequence: u64 = 0,
++        complete: u64 = 0,
+         shown: u64 = 0,
++        shown_phase: Phase = .promote,
+         clip: hotty_layers.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+         origin: [2]i32 = .{ 0, 0 },
+         offset: [2]i32 = .{ 0, 0 },
+@@ -333,7 +350,7 @@ pub const Presenter = struct {
+         }
+         // A slot GTK does not hold, else a new one.
+         var slot: ?*GlSlot = null;
+-        for (cur.slots.items) |sl| if (sl != cur.newest and !sl.held()) {
++        for (cur.slots.items) |sl| if (!sl.held()) {
+             slot = sl;
+             break;
+         };
+@@ -369,7 +386,7 @@ pub const Presenter = struct {
+         var upload: []const hotty_layers.Rect = t.changed;
+         var gpu_copy_bytes: u64 = 0;
+         if (cur.newest) |n| {
+-            const copy: []const hotty_layers.Rect = if (s.whole_stale) &whole else s.stale.rects.items;
++            const copy: []const hotty_layers.Rect = if (n == s) &.{} else if (s.whole_stale) &whole else s.stale.rects.items;
+             for (copy) |r| {
+                 c.CopyImageSubData.?(
+                     n.id,
+@@ -416,6 +433,7 @@ pub const Presenter = struct {
+         c.BindTexture.?(gl.c.GL_TEXTURE_2D, 0);
+         if (c.GetError.?() != gl.c.GL_NO_ERROR) {
+             s.whole_stale = true;
++            if (cur.newest == s) cur.newest = null;
+             return null;
+         }
+         for (cur.slots.items) |o| if (o != s) for (upload) |r| o.damaged(r);
+@@ -481,11 +499,18 @@ pub const Presenter = struct {
+                         }
+                     }
+                 }
+-                if (self.installFeedback(cur, t, id)) {
+-                    cur.failure = null;
+-                    return true;
++                switch (self.installFeedback(cur, t, id)) {
++                    .ready => {
++                        cur.failure = null;
++                        return true;
++                    },
++                    .busy => {
++                        // Keep the installed group while GTK holds the slots.
++                        // A newer pose can still arrive before the next retry.
++                        if (self.widget) |widget| widget.queueDraw();
++                    },
++                    .failed => self.retryFeedback(ls, cur, id, t.generation),
+                 }
+-                self.retryFeedback(ls, cur, id, t.generation);
+                 return cur.feedback != null or cur.flat.texture != null;
+             },
+         }
+@@ -507,73 +532,85 @@ pub const Presenter = struct {
+         }
+     }
+ 
+-    fn installFeedback(self: *Presenter, cur: *LayerTextures, t: hotty_layers.FeedbackSnapshot, id: u32) bool {
++    fn installFeedback(self: *Presenter, cur: *LayerTextures, t: hotty_layers.FeedbackSnapshot, id: u32) Install {
+         if (cur.feedback) |*split| if (split.generation == t.generation) {
+-            if (t.sequence == split.sequence) return true;
+-            var dirty: ?usize = null;
+-            const one_run = for (t.runs, &split.runs, 0..) |run, *tex, i| {
++            if (t.sequence == split.complete) return .ready;
++            var dirty: u3 = 0;
++            for (t.runs, &split.runs, 0..) |run, *tex, i| {
+                 if ((if (run) |r| r.version else 0) == tex.version) continue;
+-                if (dirty != null) break false;
+-                dirty = i;
+-            } else true;
+-            if (one_run) {
+-                if (dirty) |i| {
+-                    const ctx = self.layerGl() orelse return false;
+-                    if (!self.installFeedbackRun(ctx, &split.runs[i], &t.runs[i], .{
+-                        .frame = self.layerFrame(),
+-                        .image = id,
+-                        .generation = t.generation,
+-                        .sequence = t.sequence,
+-                        .run = @intCast(i),
+-                        .phase = .tiles,
+-                    })) return false;
++                dirty |= @as(u3, 1) << @intCast(i);
++            }
++            const phase: Phase = if (dirty == 0) .pose else if (t.content_kind == hotty_layers.FeedbackUpdate.patch_runs) .@"patch-runs" else .tiles;
++            if (dirty != 0) {
++                const ctx = self.layerGl() orelse return .failed;
++                const result = self.stageFeedback(ctx, split, t, id, phase);
++                if (result != .ready) {
++                    // A fixed-run edit can wait while the already installed
++                    // moving pixels keep following the pointer.
++                    if (result == .busy and dirty & 0b010 == 0 and
++                        (split.offset[0] != t.dx or split.offset[1] != t.dy)) split.setPose(t, .pose);
++                    return result;
+                 }
+-                split.setPose(t, if (dirty == null) .pose else .tiles);
+-                return true;
+             }
++            split.setPose(t, phase);
++            split.complete = t.sequence;
++            return .ready;
+         };
+ 
+-        const ctx = self.layerGl() orelse return false;
++        const ctx = self.layerGl() orelse return .failed;
+         var next: FeedbackTextures = .{ .generation = t.generation };
+-        for (&t.runs, &next.runs, 0..) |*run, *tex, i| {
+-            if (!self.installFeedbackRun(ctx, tex, run, .{
+-                .frame = self.layerFrame(),
+-                .image = id,
+-                .generation = t.generation,
+-                .sequence = t.sequence,
+-                .run = @intCast(i),
+-                .phase = .promote,
+-            })) {
+-                next.deinit();
+-                return false;
+-            }
++        if (self.stageFeedback(ctx, &next, t, id, .promote) != .ready) {
++            next.deinit();
++            return .failed;
+         }
+         next.setPose(t, .promote);
++        next.complete = t.sequence;
+         if (cur.feedback) |*old| old.deinit();
+         cur.feedback = next;
+         cur.flat.deinit();
+-        return true;
++        return .ready;
+     }
+ 
+-    fn installFeedbackRun(
++    fn stageFeedback(
+         self: *Presenter,
+         ctx: *gdk.GLContext,
+-        tex: *LayerTexture,
+-        run: *const ?hotty_layers.FeedbackRun,
+-        stamp: UploadStamp,
+-    ) bool {
+-        if (run.*) |*r| {
+-            const texture = glLayerTexture(ctx, tex, .{
+-                .buffer = r.buffer,
+-                .w = r.w,
+-                .h = r.h,
+-                .version = r.version,
+-                .changed = r.changedSince(tex.version),
+-                .loops = null,
+-            }, self.layer_gl_limit, stamp) orelse return false;
+-            installTexture(tex, texture, r.version);
+-        } else tex.deinit();
+-        return true;
++        split: *FeedbackTextures,
++        t: hotty_layers.FeedbackSnapshot,
++        id: u32,
++        phase: Phase,
++    ) Install {
++        for (&t.runs, &split.runs, 0..) |*run, *tex, i| {
++            if (run.*) |*r| {
++                if (tex.version == r.version or (tex.staged != null and tex.uploaded_version == r.version)) continue;
++                tex.discardStaged();
++                if (!tex.hasSlot(r.w, r.h)) return .busy;
++                tex.staged = glLayerTexture(ctx, tex, .{
++                    .buffer = r.buffer,
++                    .w = r.w,
++                    .h = r.h,
++                    .version = r.version,
++                    .changed = r.changedSince(tex.uploaded_version),
++                    .loops = null,
++                }, self.layer_gl_limit, .{
++                    .frame = self.layerFrame(),
++                    .image = id,
++                    .generation = t.generation,
++                    .sequence = t.sequence,
++                    .run = @intCast(i),
++                    .phase = phase,
++                }) orelse return .failed;
++                tex.uploaded_version = r.version;
++            } else tex.discardStaged();
++        }
++        // All the textures are ready. Replace the old content as one group.
++        for (t.runs, &split.runs) |run, *tex| {
++            if (run) |r| {
++                if (tex.version == r.version) continue;
++                installTexture(tex, tex.staged.?, r.version);
++                tex.staged = null;
++            } else tex.deinit();
++        }
++        return .ready;
+     }
+ 
+     fn appendFeedback(
+@@ -614,8 +651,9 @@ pub const Presenter = struct {
+             snap.pop();
+         }
+         if (split.runs[2].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
+-        if (split.shown == split.sequence) return;
++        if (split.shown == split.sequence and split.shown_phase == split.phase) return;
+         split.shown = split.sequence;
++        split.shown_phase = split.phase;
+         if (hotty.trace.on()) hotty.trace.emit(
+             "term.layer.pose",
+             hotty.trace.now(),
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index c2ae45ee2..225397e71 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -106,12 +106,13 @@ pub const Buffer = struct {
+     }
+ };
+ 
+-/// Borrowed hotty_feedback_update version 1. Pixel pointers are valid only
++/// The version 1 prefix of hotty_feedback_update. Pixel pointers are valid only
+ /// during the call to Layers.feedback.
+ pub const FeedbackUpdate = extern struct {
+     pub const promote: u32 = 1;
+     pub const pose: u32 = 2;
+     pub const tiles: u32 = 3;
++    pub const patch_runs: u32 = 4;
+ 
+     size: usize = @sizeOf(FeedbackUpdate),
+     generation: u64,
+@@ -145,6 +146,23 @@ pub const FeedbackUpdate = extern struct {
+     };
+ };
+ 
++const FeedbackPatchUpdate = extern struct {
++    base: FeedbackUpdate,
++    changed_runs: u32,
++    run_damage: [3]RunDamage = @splat(.{}),
++
++    const RunDamage = extern struct {
++        damage: ?[*]const Rect = null,
++        nrects: usize = 0,
++
++        fn rects(self: RunDamage) ?[]const Rect {
++            if (self.nrects == 0) return if (self.damage == null) &.{} else null;
++            if (self.nrects > std.math.maxInt(usize) / @sizeOf(Rect)) return null;
++            return (self.damage orelse return null)[0..self.nrects];
++        }
++    };
++};
++
+ // A busy presenter may retain old groups after their store entries go away.
+ // This includes those buffers, not just the current groups in one terminal.
+ const MAX_FEEDBACK_BYTES = 192 << 20;
+@@ -238,6 +256,7 @@ pub const FeedbackSnapshot = struct {
+     origin_y: i32,
+     dx: i32,
+     dy: i32,
++    content_kind: u32,
+     /// The presenter has requested a flat frame for this group.
+     rejected: bool,
+     runs: [3]?FeedbackRun,
+@@ -249,6 +268,7 @@ pub const FeedbackSnapshot = struct {
+ 
+ const FeedbackBacking = struct {
+     const Slot = struct { buffer: *Buffer, stale: Damage = .{} };
++    const Write = struct { target: usize, fresh: ?*Buffer = null };
+ 
+     w: u32,
+     h: u32,
+@@ -283,44 +303,40 @@ const FeedbackBacking = struct {
+         };
+     }
+ 
+-    fn copyTiles(self: *FeedbackBacking, pixels: []const u8, rects: []const Rect, version: u64) ?usize {
+-        const latest = self.slots[self.newest].?.buffer;
++    fn reserveWrite(self: *const FeedbackBacking, len: usize) ?Write {
++        if (self.slots[self.newest].?.buffer.free()) return .{ .target = self.newest };
++        for (self.slots, 0..) |slot, i| {
++            if (slot) |s| if (s.buffer.free()) return .{ .target = i };
++        }
++        for (self.slots, 0..) |slot, i| {
++            if (slot == null) return .{ .target = i, .fresh = allocFeedback(len) orelse return null };
++        }
++        return null;
++    }
++
++    fn copyTiles(self: *FeedbackBacking, write: Write, pixels: []const u8, rects: []const Rect, version: u64) usize {
++        const target = write.target;
+         const stride = @as(usize, self.w) * 4;
+-        var target = self.newest;
+         var copied: usize = 0;
+-        var filled = false;
+-        if (!latest.free()) {
+-            const spare = for (self.slots, 0..) |slot, i| {
+-                if (slot) |s| {
+-                    if (s.buffer.free()) break i;
+-                }
+-            } else null;
+-            if (spare) |i| {
+-                target = i;
+-                const slot = &self.slots[i].?;
++        if (write.fresh) |next| {
++            self.slots[target] = .{ .buffer = next };
++            @memcpy(next.data, pixels);
++            copied = pixels.len;
++        } else {
++            const slot = &self.slots[target].?;
++            if (target != self.newest) {
++                const latest = self.slots[self.newest].?.buffer;
+                 for (slot.stale.items()) |r| {
+                     copy(slot.buffer.data, self.w, latest.data, stride, r);
+                     copied +|= @as(usize, r.w) * r.h * 4;
+                 }
+-            } else {
+-                target = for (self.slots, 0..) |slot, i| {
+-                    if (slot == null) break i;
+-                } else return null;
+-                const next = allocFeedback(pixels.len) orelse return null;
+-                self.slots[target] = .{ .buffer = next };
+-                @memcpy(next.data, pixels);
+-                copied = pixels.len;
+-                filled = true;
+             }
+-        }
+-        const b = &self.slots[target].?;
+-        if (!filled) {
+             for (rects) |r| {
+-                copy(b.buffer.data, self.w, pixels, stride, r);
++                copy(slot.buffer.data, self.w, pixels, stride, r);
+                 copied +|= @as(usize, r.w) * r.h * 4;
+             }
+         }
+-        b.stale.len = 0;
++        self.slots[target].?.stale.len = 0;
+         self.damage.len = 0;
+         for (rects) |r| {
+             self.damage.add(r);
+@@ -344,6 +360,7 @@ const FeedbackScene = struct {
+     origin_y: i32,
+     dx: i32,
+     dy: i32,
++    content_kind: u32 = FeedbackUpdate.promote,
+     taken: u64 = 0,
+     rejected: bool = false,
+     runs: [3]?FeedbackBacking = @splat(null),
+@@ -387,6 +404,7 @@ const FeedbackScene = struct {
+             .origin_y = self.origin_y,
+             .dx = self.dx,
+             .dy = self.dy,
++            .content_kind = self.content_kind,
+             .rejected = self.rejected,
+             .runs = runs,
+         };
+@@ -421,7 +439,8 @@ const FeedbackScene = struct {
+         if (!covers(update, pixels.width, pixels.height)) return null;
+         if (self.runs[1]) |*moving| {
+             if (pixels.width != moving.w or pixels.height != moving.h) return null;
+-            return moving.copyTiles(bytes, rects, version);
++            const write = moving.reserveWrite(bytes.len) orelse return null;
++            return moving.copyTiles(write, bytes, rects, version);
+         }
+         const next = FeedbackBacking.create(pixels, bytes, version) orelse return null;
+         @memcpy(next.slots[0].?.buffer.data, bytes);
+@@ -429,6 +448,74 @@ const FeedbackScene = struct {
+         return bytes.len;
+     }
+ 
++    fn patchRuns(self: *FeedbackScene, patch: *const FeedbackPatchUpdate, w: u32, h: u32, version: u64) error{Declined}!usize {
++        const update = &patch.base;
++        if (update.nrects != 0 or update.damage != null or patch.changed_runs == 0 or patch.changed_runs & ~@as(u32, 0b111) != 0) return error.Declined;
++        const Plan = union(enum) {
++            remove,
++            replace: FeedbackBacking,
++            write: FeedbackBacking.Write,
++        };
++        var plans: [3]?Plan = @splat(null);
++        errdefer for (&plans) |*plan| if (plan.*) |*p| switch (p.*) {
++            .remove => {},
++            .replace => |*backing| backing.deinit(),
++            .write => |write| if (write.fresh) |buffer| buffer.release(),
++        };
++        var sources: [3][]const u8 = undefined;
++        var changes: [3][]const Rect = undefined;
++
++        // Reserve every affected buffer before writing even one visible run.
++        for (update.runs, patch.run_damage, &self.runs, 0..) |pixels, damage, *old, i| {
++            const rects = damage.rects() orelse return error.Declined;
++            const changed = patch.changed_runs & (@as(u32, 1) << @intCast(i)) != 0;
++            if (!changed or pixels.empty()) {
++                if (!pixels.empty() or pixels.rgba != null or rects.len != 0) return error.Declined;
++                if (changed) plans[i] = .remove else if (i == 1) {
++                    if (old.*) |*moving| if (!covers(update, moving.w, moving.h)) return error.Declined;
++                }
++                continue;
++            }
++            const bytes = pixels.bytes() orelse return error.Declined;
++            if (i == 1) {
++                if (!covers(update, pixels.width, pixels.height)) return error.Declined;
++            } else if (pixels.width != w or pixels.height != h) return error.Declined;
++            for (rects) |r| if (r.w == 0 or r.h == 0 or !within(r, pixels.width, pixels.height)) return error.Declined;
++            sources[i] = bytes;
++            changes[i] = rects;
++            if (old.*) |*backing| {
++                if (backing.w == pixels.width and backing.h == pixels.height) {
++                    const write = backing.reserveWrite(bytes.len) orelse return error.Declined;
++                    plans[i] = .{ .write = write };
++                    continue;
++                }
++            }
++            const replacement = FeedbackBacking.create(pixels, bytes, version) orelse return error.Declined;
++            plans[i] = .{ .replace = replacement };
++        }
++
++        var copied: usize = 0;
++        for (&self.runs, plans, 0..) |*run, plan, i| if (plan) |p| switch (p) {
++            .remove => {
++                if (run.*) |*old| old.deinit();
++                run.* = null;
++            },
++            .replace => |next| {
++                if (run.*) |*old| old.deinit();
++                @memcpy(next.slots[0].?.buffer.data, sources[i]);
++                run.* = next;
++                copied += sources[i].len;
++            },
++            .write => |write| {
++                const backing = &run.*.?;
++                const full: [1]Rect = .{.{ .x = 0, .y = 0, .w = backing.w, .h = backing.h }};
++                const rects = if (changes[i].len != 0) changes[i] else &full;
++                copied +|= backing.copyTiles(write, sources[i], rects, version);
++            },
++        };
++        return copied;
++    }
++
+     fn copyBytes(self: *const FeedbackScene) usize {
+         var copied: usize = 0;
+         for (self.runs) |run| if (run) |r| {
+@@ -911,7 +998,7 @@ pub const Layers = struct {
+         return true;
+     }
+ 
+-    /// Installs a complete group or updates its pose and moving tiles. The
++    /// Installs a complete group or updates its pose and run pixels. The
+     /// caller notifies after this returns, without holding the store lock.
+     pub fn feedback(self: *Layers, name: []const u8, update: *const FeedbackUpdate) bool {
+         if (!self.onFeedback() or update.size < @sizeOf(FeedbackUpdate)) return false;
+@@ -958,7 +1045,7 @@ pub const Layers = struct {
+                 l.feedback = scene;
+                 self.stamp = stamp;
+             },
+-            FeedbackUpdate.pose, FeedbackUpdate.tiles => {
++            FeedbackUpdate.pose, FeedbackUpdate.tiles, FeedbackUpdate.patch_runs => {
+                 const scene = if (l.feedback) |*current| current else return false;
+                 if (scene.rejected or !scene.matches(update)) return false;
+                 if (update.kind == FeedbackUpdate.pose) {
+@@ -969,9 +1056,21 @@ pub const Layers = struct {
+                         if (!FeedbackScene.covers(update, moving.w, moving.h)) return false;
+                     }
+                 } else {
+-                    if (update.sequence == scene.sequence or !update.runs[0].empty() or !update.runs[2].empty()) return false;
++                    if (update.sequence == scene.sequence) return false;
+                     const stamp = self.stamp + 1;
+-                    copied = scene.tiles(update, stamp) orelse return false;
++                    copied = switch (update.kind) {
++                        FeedbackUpdate.tiles => copied: {
++                            if (!update.runs[0].empty() or !update.runs[2].empty()) return false;
++                            break :copied scene.tiles(update, stamp) orelse return false;
++                        },
++                        FeedbackUpdate.patch_runs => copied: {
++                            if (update.size < @sizeOf(FeedbackPatchUpdate)) return false;
++                            const patch: *const FeedbackPatchUpdate = @ptrCast(update);
++                            break :copied scene.patchRuns(patch, l.w, l.h, stamp) catch return false;
++                        },
++                        else => unreachable,
++                    };
++                    scene.content_kind = update.kind;
+                     self.stamp = stamp;
+                 }
+                 scene.sequence = update.sequence;
+@@ -1598,6 +1697,120 @@ test "feedback keeps one presentation through a busy tile update and its flat an
+     try std.testing.expect(!ls.feedback("s", &update));
+ }
+ 
++test "feedback patches keep fixed and moving runs atomic through a busy upper run" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    const w = 3;
++    const h = 2;
++    const initial: [w * h * 4]u8 = @splat(1);
++    var above = initial;
++    var below = initial;
++    const moving: [(w + 2) * h * 4]u8 = @splat(2);
++    ls.beginSync();
++    ls.keep("s", 7, w, h, &initial);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++
++    const fixed = FeedbackUpdate.Pixels{ .width = w, .height = h, .rgba = &initial };
++    const promotion: FeedbackUpdate = .{
++        .kind = FeedbackUpdate.promote,
++        .generation = 1,
++        .sequence = 1,
++        .clip = .{ .x = 0, .y = 0, .w = w, .h = h },
++        .origin_x = -1,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = .{ fixed, .{ .width = w + 2, .height = h, .rgba = &moving }, fixed },
++    };
++    try std.testing.expect(ls.feedback("s", &promotion));
++    const first = ls.takePresentation(7, null, &changed).feedback;
++    var held_above: [3]?*Buffer = .{ first.runs[2].?.buffer, null, null };
++    defer for (held_above) |slot| if (slot) |buffer| buffer.release();
++    const held_below = first.runs[0].?.buffer;
++    defer held_below.release();
++    defer first.runs[1].?.buffer.release();
++
++    const tile = [_]Rect{.{ .x = 1, .y = 0, .w = 1, .h = 1 }};
++    var patch: FeedbackPatchUpdate = .{ .base = promotion, .changed_runs = 0b100 };
++    patch.base.kind = FeedbackUpdate.patch_runs;
++    patch.base.runs = .{ .{}, .{}, .{ .width = w, .height = h, .rgba = &above } };
++    patch.run_damage[2] = .{ .damage = &tile, .nrects = tile.len };
++    patch.base.sequence = 2;
++    try std.testing.expect(!ls.feedback("s", &patch.base)); // Version 1 descriptor.
++    patch.base.size = @sizeOf(FeedbackPatchUpdate);
++    for (1..3) |i| {
++        above[4] = @intCast(i + 1);
++        patch.base.sequence = i + 1;
++        try std.testing.expect(ls.feedback("s", &patch.base));
++        const partial = ls.takePresentation(7, null, &changed).feedback;
++        partial.runs[0].?.buffer.release();
++        partial.runs[1].?.buffer.release();
++        held_above[i] = partial.runs[2].?.buffer;
++        try std.testing.expectEqual(first.runs[1].?.version, partial.runs[1].?.version);
++        try std.testing.expectEqual(first.runs[0].?.version, partial.runs[0].?.version);
++        try std.testing.expectEqual(@as(u64, 1), partial.generation);
++    }
++
++    // The below run could reserve another buffer, but the above run is busy.
++    // The patch declines without leaking the reservation or publishing a run.
++    patch.changed_runs = 0b101;
++    patch.base.sequence = 4;
++    patch.base.runs[0] = .{ .width = w, .height = h, .rgba = &below };
++    patch.run_damage[0] = .{ .damage = &tile, .nrects = tile.len };
++    above[4] = 4;
++    below[4] = 8;
++    const resident_before = feedback_resident.load(.acquire);
++    try std.testing.expect(!ls.feedback("s", &patch.base));
++    try std.testing.expectEqual(resident_before, feedback_resident.load(.acquire));
++    var pose = promotion;
++    pose.kind = FeedbackUpdate.pose;
++    pose.runs = @splat(.{});
++    pose.sequence = 4;
++    pose.dx = 1;
++    try std.testing.expect(ls.feedback("s", &pose));
++    const posed = ls.takePresentation(7, null, &changed).feedback;
++    defer posed.release();
++    try std.testing.expectEqual(@as(i32, 1), posed.dx);
++    try std.testing.expectEqual(@as(u8, 1), posed.runs[0].?.buffer.data[4]);
++    try std.testing.expectEqual(@as(u8, 3), posed.runs[2].?.buffer.data[4]);
++
++    held_above[0].?.release();
++    held_above[0] = null;
++    try std.testing.expect(!ls.feedback("s", &patch.base)); // The pose overtook this sequence.
++    patch.base.sequence = 5;
++    patch.base.dx = 1;
++    try std.testing.expect(ls.feedback("s", &patch.base));
++    const patched = ls.takePresentation(7, null, &changed).feedback;
++    defer patched.release();
++    try std.testing.expectEqual(patched.runs[0].?.version, patched.runs[2].?.version);
++    try std.testing.expectEqualSlices(Rect, &tile, patched.runs[2].?.changedSince(posed.runs[2].?.version));
++    try std.testing.expectEqual(@as(u8, 8), patched.runs[0].?.buffer.data[4]);
++    try std.testing.expectEqual(@as(u8, 4), patched.runs[2].?.buffer.data[4]);
++    try std.testing.expectEqual(posed.runs[1].?.buffer, patched.runs[1].?.buffer);
++    try std.testing.expectEqual(posed.runs[1].?.version, patched.runs[1].?.version);
++
++    patch.base.sequence = 6;
++    patch.changed_runs = 0b100;
++    patch.base.runs = @splat(.{});
++    patch.run_damage = @splat(.{});
++    try std.testing.expect(ls.feedback("s", &patch.base));
++    const cleared = ls.takePresentation(7, null, &changed).feedback;
++    defer cleared.release();
++    try std.testing.expect(cleared.runs[2] == null);
++    try std.testing.expectEqual(patched.runs[0].?.version, cleared.runs[0].?.version);
++    patch.base.sequence = 7;
++    patch.base.runs[2] = .{ .width = w, .height = h, .rgba = &above };
++    try std.testing.expect(ls.feedback("s", &patch.base));
++    const restored = ls.takePresentation(7, null, &changed).feedback;
++    defer restored.release();
++    try std.testing.expectEqualSlices(u8, &above, restored.runs[2].?.buffer.data);
++    try std.testing.expectEqual(patched.runs[1].?.version, restored.runs[1].?.version);
++}
++
+ test "feedback rejection wakes once and cannot redeliver a newer group" {
+     var ls: Layers = .{};
+     defer ls.deinit();
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index d44e3fd8b..62553b1f4 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -2492,7 +2492,7 @@ pub const Hotty = struct {
+                         .linkage = .weak,
+                     });
+                     if (register) |set| {
+-                        if (set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
++                        if (set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
+                     }
+                 }
+             }
