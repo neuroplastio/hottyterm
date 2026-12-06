@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sat, 5 Dec 2026 22:13:41 +0100
-Subject: [PATCH 45/45] hottyterm: a held or hovered surface takes a frame's
+Subject: [PATCH 45/47] hottyterm: a held or hovered surface takes a frame's
  merged motions as one
 
 GTK merges a frame's pointer motions into one event and keeps the rest in

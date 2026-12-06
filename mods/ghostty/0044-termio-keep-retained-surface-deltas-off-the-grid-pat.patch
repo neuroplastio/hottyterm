@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 02:07:11 +0100
-Subject: [PATCH 44/45] termio: keep retained surface deltas off the grid path
+Subject: [PATCH 44/47] termio: keep retained surface deltas off the grid path
 
 ---
  src/termio/Termio.zig      |  41 ++++++--------

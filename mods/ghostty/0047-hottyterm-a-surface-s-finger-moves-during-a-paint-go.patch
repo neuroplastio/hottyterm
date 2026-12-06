@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 10:31:13 +0100
+Subject: [PATCH 47/47] hottyterm: a surface's finger moves during a paint go
+ to the paint thread
+
+Only a finger that panned a surface had its moves handed over by the
+paint thread; one a surface took, a drag's or either of a pinch's two,
+called into the host on GTK's main thread for each move, waiting out the
+paint under way first. With moves from two fingers at the touchscreen's
+rate and a paint per move, the main thread was always waiting and the
+frame clock presented nothing until the fingers lifted.
+
+While a paint is under way, the moves of any finger a surface has queue
+in the order they came, every step of a stroke kept, and the paint
+thread hands them over before its next paint. A full queue keeps a
+finger's latest move in place of its last one waiting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 60 ++++++++++++++++++++++++++++++--------------
+ 1 file changed, 41 insertions(+), 19 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index fa31afa60..b59b5fb2b 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1057,10 +1057,11 @@ const Finger = struct {
+     panned: bool = false,
+     /// It lifted, or the platform cancelled it.
+     gone: bool = false,
+-    /// Its latest move while a paint had the host.
+-    pending: ?struct { px: f64, py: f64, mods: u32 } = null,
+ };
+ 
++/// A finger's move that came while a paint had the host (`pending_moves`).
++const PendingMove = struct { seq: usize, px: f64, py: f64, mods: u32 };
++
+ /// A kitty display command (`a=p`): the graphics module does not export it.
+ const KittyDisplay = @FieldType(kitty.graphics.Command.Control, "display");
+ 
+@@ -1167,8 +1168,8 @@ pub const Hotty = struct {
+     finger_ids: u64 = 0,
+     /// Input that came while the paint thread had the host (`painting`),
+     /// for it to hand over before its next paint (`takePending`), rather
+-    /// than the app's thread waiting out the paint: the latest move of
+-    /// each finger that pans (`Finger.pending`), and the scrolls since,
++    /// than the app's thread waiting out the paint: the moves of the
++    /// fingers a surface has (`pending_moves`), and the scrolls since,
+     /// added up. Only once the host has said whose the gesture is: a pan
+     /// (`.scroll`), a scroll a surface took (`wheel_took`).
+     pending_wheel: ?struct { px: f64, py: f64, scroll: Scroll } = null,
+@@ -1176,6 +1177,12 @@ pub const Hotty = struct {
+     /// came while the paint thread had the host waits for it here, rather
+     /// than the app's thread waiting out the paint.
+     pending_hover: ?struct { px: f64, py: f64, mods: u32 } = null,
++    /// The moves of the fingers a surface has (one that pans, drags or
++    /// pinches) that came while the paint thread had the host, in the
++    /// order they came, every step of a stroke kept. Full, a finger's
++    /// latest move replaces its last one waiting.
++    pending_moves: [32]PendingMove = undefined,
++    pending_moves_len: usize = 0,
+     /// A touchpad pinch's updates that came while the paint thread had
+     /// the host, merged: the latest scale and position, the centre's moves
+     /// and the turns since, added up. Only once a surface has the pinch
+@@ -3821,16 +3828,14 @@ pub const Hotty = struct {
+         self.host_cond.broadcast(global.io());
+     }
+ 
+-    /// Hands the host the input that waited for a paint (`Finger.pending`,
++    /// Hands the host the input that waited for a paint (`pending_moves`,
+     /// `pending_wheel`), in the order it came: the paint thread before its
+     /// next paint, and anyone else who waited for the host before they
+     /// call it, so that a lift never goes ahead of the moves before it.
+     /// The caller holds the lock and has the host; what it changed is
+     /// painted next, by the paint thread.
+     fn takePending(self: *Hotty) void {
+-        const moves = for (self.fingers[0..self.nfingers]) |f| {
+-            if (f.pending != null) break true;
+-        } else false;
++        const moves = self.pending_moves_len > 0;
+         if (!moves and self.pending_wheel == null and self.pending_hover == null and self.pending_pinch == null) return;
+         if (self.taking) return;
+         const t = self.streamHandler().terminal;
+@@ -3840,10 +3845,9 @@ pub const Hotty = struct {
+             self.pending_hover = null;
+             _ = self.pointer(t, m.px, m.py, m.mods, &.{});
+         }
+-        for (self.fingers[0..self.nfingers]) |*f| if (f.pending) |m| {
+-            f.pending = null;
+-            _ = self.finger(t, f.seq, .move, m.px, m.py, m.mods, false);
+-        };
++        const n = self.pending_moves_len;
++        self.pending_moves_len = 0;
++        for (self.pending_moves[0..n]) |m| _ = self.finger(t, m.seq, .move, m.px, m.py, m.mods, false);
+         if (self.pending_wheel) |w| {
+             self.pending_wheel = null;
+             _ = self.wheel(t, w.px, w.py, w.scroll);
+@@ -3868,26 +3872,44 @@ pub const Hotty = struct {
+         if (phase == .down) self.addFinger(seq) orelse return .cells;
+         const f = self.fingerOf(seq) orelse return .cells;
+         if (f.gone) return .cells;
+-        // A paint under way, and the finger pans a surface: the paint
+-        // thread hands its latest move over.
+-        if (phase == .move and self.painting and self.paint_thread != null and
+-            f.name_len != 0 and f.last == .scroll)
++        // A paint under way, and the finger is a surface's: the paint
++        // thread hands its moves over, rather than the app's thread
++        // waiting out the paint for each, which kept GTK from presenting
++        // a frame while two fingers pinched.
++        if (phase == .move and self.painting and self.paint_thread != null and !self.taking and
++            f.name_len != 0 and !f.cells and f.last != .cells)
+         {
+-            f.pending = .{ .px = px, .py = py, .mods = mods };
++            self.queueMove(.{ .seq = seq, .px = px, .py = py, .mods = mods });
+             self.paint_wanted = true;
+-            return .scroll;
++            return f.last;
+         }
+         const r = self.fingerHost(t, f, phase, px, py, mods, reports);
+         if (phase == .down) f.owned = r != .cells;
+         f.last = if (phase == .move or phase == .down) r else .cells;
+         if (phase == .up or phase == .cancel) {
+             f.gone = true;
+-            f.pending = null;
+             self.wheel_took = false;
+         }
+         return r;
+     }
+ 
++    /// A finger's move for the paint thread to hand over (`pending_moves`).
++    fn queueMove(self: *Hotty, m: PendingMove) void {
++        if (self.pending_moves_len < self.pending_moves.len) {
++            self.pending_moves[self.pending_moves_len] = m;
++            self.pending_moves_len += 1;
++            return;
++        }
++        var i = self.pending_moves_len;
++        while (i > 0) {
++            i -= 1;
++            if (self.pending_moves[i].seq == m.seq) {
++                self.pending_moves[i] = m;
++                return;
++            }
++        }
++    }
++
+     /// A new finger, `seq`: the first of a touch forgets the fingers that
+     /// lifted. Null when the terminal follows as many as it can.
+     fn addFinger(self: *Hotty, seq: usize) ?void {

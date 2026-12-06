@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 34/45] gtk: a vertical scroll in surface units is precise
+Subject: [PATCH 34/47] gtk: a vertical scroll in surface units is precise
 
 ecMouseScrollVertical took a scroll as precise only between the
 controller's scroll-begin and scroll-end. A scroll whose first events

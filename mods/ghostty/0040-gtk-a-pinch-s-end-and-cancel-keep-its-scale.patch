@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Fri, 4 Dec 2026 21:47:37 +0100
-Subject: [PATCH 40/45] gtk: a pinch's end and cancel keep its scale
+Subject: [PATCH 40/47] gtk: a pinch's end and cancel keep its scale
 
 GDK's Wayland backend puts scale 1 and angle 0 on a touchpad pinch's end
 and cancel events: the protocol sends neither with them. Passed through,

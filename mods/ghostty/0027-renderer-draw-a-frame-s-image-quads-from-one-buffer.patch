@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 27/45] renderer: draw a frame's image quads from one buffer
+Subject: [PATCH 27/47] renderer: draw a frame's image quads from one buffer
 
 Every image placement created a GPU buffer for its one quad on every
 frame and released it after the draw: with a few dozen placements at a

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 14/45] hottyterm: a plain click opens an OSC 8 hyperlink,
+Subject: [PATCH 14/47] hottyterm: a plain click opens an OSC 8 hyperlink,
  though the program reports the mouse
 
 This is, in order:

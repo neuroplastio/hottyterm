@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 09:56:41 +0100
+Subject: [PATCH 46/47] hottyterm: a pinch's updates during a paint go to the
+ paint thread
+
+A touchpad pinch over a surface called into the host on GTK's main
+thread for each update, waiting out the paint under way first. With
+updates every frame and a paint per update, the main thread was always
+waiting and the frame clock presented nothing until the fingers lifted.
+
+While a paint is under way, an update for a pinch a surface has is
+merged into the last one waiting (the latest scale, the centre's moves
+and turns added up) and the paint thread hands it over before its next
+paint, as it does a scroll's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 2c76a59a7..fa31afa60 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1176,6 +1176,11 @@ pub const Hotty = struct {
+     /// came while the paint thread had the host waits for it here, rather
+     /// than the app's thread waiting out the paint.
+     pending_hover: ?struct { px: f64, py: f64, mods: u32 } = null,
++    /// A touchpad pinch's updates that came while the paint thread had
++    /// the host, merged: the latest scale and position, the centre's moves
++    /// and the turns since, added up. Only once a surface has the pinch
++    /// (`pinch_len`); its begin and end go to the host themselves.
++    pending_pinch: ?struct { px: f64, py: f64, p: Pinch, turn: f64 } = null,
+     /// The kind of pointer the mouse's input comes from, as the apprt last
+     /// said: a mouse's, a pen's or a touchpad's (SPEC §9: pointer).
+     pointer_kind: Device = .mouse,
+@@ -3686,6 +3691,25 @@ pub const Hotty = struct {
+     /// pointer at its begin takes gestures: the rest of it is that
+     /// surface's. Otherwise it is the terminal's, which zooms with none.
+     fn pinch(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, p: Pinch, turn: f64) bool {
++        // A paint under way, and a surface has this pinch: the paint thread
++        // hands its update over, as a scroll's, rather than GTK's thread
++        // waiting out the paint, which kept it from presenting any frame
++        // while the fingers moved.
++        if (p.phase == 1 and self.pinch_len != 0 and self.painting and self.paint_thread != null and
++            !self.taking and !self.program_hold)
++        {
++            if (self.pending_pinch) |*w| {
++                w.p.scale = p.scale;
++                w.p.dx += p.dx;
++                w.p.dy += p.dy;
++                w.p.mods = p.mods;
++                w.turn += turn;
++                w.px = px;
++                w.py = py;
++            } else self.pending_pinch = .{ .px = px, .py = py, .p = p, .turn = turn };
++            self.paint_wanted = true;
++            return true;
++        }
+         const h = self.hostReady() orelse return false;
+         if (p.phase == 0) {
+             self.pinch_len = 0;
+@@ -3807,7 +3831,7 @@ pub const Hotty = struct {
+         const moves = for (self.fingers[0..self.nfingers]) |f| {
+             if (f.pending != null) break true;
+         } else false;
+-        if (!moves and self.pending_wheel == null and self.pending_hover == null) return;
++        if (!moves and self.pending_wheel == null and self.pending_hover == null and self.pending_pinch == null) return;
+         if (self.taking) return;
+         const t = self.streamHandler().terminal;
+         self.taking = true;
+@@ -3824,6 +3848,10 @@ pub const Hotty = struct {
+             self.pending_wheel = null;
+             _ = self.wheel(t, w.px, w.py, w.scroll);
+         }
++        if (self.pending_pinch) |w| {
++            self.pending_pinch = null;
++            _ = self.pinch(t, w.px, w.py, w.p, w.turn);
++        }
+         self.paint_wanted = true;
+     }
+ 

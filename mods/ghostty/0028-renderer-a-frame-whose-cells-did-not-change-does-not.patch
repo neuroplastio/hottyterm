@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 28/45] renderer: a frame whose cells did not change does not
+Subject: [PATCH 28/47] renderer: a frame whose cells did not change does not
  sync them
 
 Each frame in flight copied every background and text cell to its GPU
