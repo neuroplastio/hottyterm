@@ -205,8 +205,9 @@ def covered_intervals(events):
     poses = [(presented[v["a"]["frame"]], v["a"]) for v in events.get("term.layer.pose", ())
              if v["a"]["frame"] in presented]
     poses.sort(key=lambda pose: pose[0])
-    barriers = sorted([v["t"] for v in events.get("term.layer.upload", ()) if v["a"]["phase"] != "pose"]
-                      + [v["t"] for v in events.get("blitz.handle", ()) if v["a"]["a"] != "ready"])
+    # Program changes separate the gesture from surrounding document work.
+    # Uploads are measured inside these intervals, including unexpected ones.
+    barriers = sorted(v["t"] for v in events.get("blitz.handle", ()) if v["a"]["a"] != "ready")
     for (before, a), (after, b) in zip(poses, poses[1:]):
         if a["phase"] != "pose" or b["phase"] != "pose" or before >= after:
             continue
