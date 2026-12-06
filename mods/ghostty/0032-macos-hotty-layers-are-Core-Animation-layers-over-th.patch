@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 32/40] macos: hotty layers are Core Animation layers over the
+Subject: [PATCH 32/45] macos: hotty layers are Core Animation layers over the
  terminal's
 
 Each hotty layer is a CALayer, clipped to its placement, whose contents
@@ -35,7 +35,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/renderer/metal/HottyLayers.zig
 
 diff --git a/pkg/macos/animation.zig b/pkg/macos/animation.zig
-index 247f9760..f41d2bc6 100644
+index 247f97605..f41d2bc67 100644
 --- a/pkg/macos/animation.zig
 +++ b/pkg/macos/animation.zig
 @@ -4,6 +4,14 @@ pub const c = @import("animation/c.zig").c;
@@ -54,7 +54,7 @@ index 247f9760..f41d2bc6 100644
  test {
      @import("std").testing.refAllDecls(@This());
 diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
-index f4d9bde9..82f395a2 100644
+index f4d9bde9d..82f395a25 100644
 --- a/src/renderer/Metal.zig
 +++ b/src/renderer/Metal.zig
 @@ -17,6 +17,8 @@ const shadertoy = @import("shadertoy.zig");
@@ -118,7 +118,7 @@ index f4d9bde9..82f395a2 100644
  pub inline fn bufferOptions(self: Metal) bufferpkg.Options {
      return .{
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 81885b5d..70d78620 100644
+index 81885b5d7..70d78620c 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -1565,6 +1565,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -144,7 +144,7 @@ index 81885b5d..70d78620 100644
              defer frame_ctx.complete(sync);
 diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
 new file mode 100644
-index 00000000..0bd01b43
+index 000000000..0bd01b43f
 --- /dev/null
 +++ b/src/renderer/metal/HottyLayers.zig
 @@ -0,0 +1,586 @@
@@ -735,7 +735,7 @@ index 00000000..0bd01b43
 +const mc = macos.c;
 +extern "c" fn dispatch_async_f(queue: *anyopaque, ctx: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
 diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfaceLayer.zig
-index 8a11a359..1e5a9065 100644
+index 8a11a3590..1e5a90659 100644
 --- a/src/renderer/metal/IOSurfaceLayer.zig
 +++ b/src/renderer/metal/IOSurfaceLayer.zig
 @@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
@@ -806,7 +806,7 @@ index 8a11a359..1e5a9065 100644
  }
  
 diff --git a/src/renderer/metal/Target.zig b/src/renderer/metal/Target.zig
-index cac831ed..eb2d25fa 100644
+index cac831ed5..eb2d25fa6 100644
 --- a/src/renderer/metal/Target.zig
 +++ b/src/renderer/metal/Target.zig
 @@ -36,6 +36,10 @@ surface: *IOSurface,

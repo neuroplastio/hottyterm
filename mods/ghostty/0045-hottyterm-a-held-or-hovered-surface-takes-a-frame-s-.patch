@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 5 Dec 2026 22:13:41 +0100
+Subject: [PATCH 45/45] hottyterm: a held or hovered surface takes a frame's
+ merged motions as one
+
+GTK merges a frame's pointer motions into one event and keeps the rest in
+its history while a button is down or for a pen. Each went to hotty-blitz
+on its own, each under the terminal's lock, waiting out any paint under
+way, and each followed by a render: a 1000 Hz mouse dragging a paced
+surface cost about 800 renders a second and dropped frames.
+
+While a surface holds the pointer, or the pointer hovers one, the merged
+motions now wait for the event's own move, which hands them to the host
+with it through hotty_host_input_moves: one hit test, one render and one
+round of events a frame, with every point still in a drag's path, its ink
+and its velocity. The cells still see each merged motion.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/surface.zig |   4 +-
+ src/termio/hotty.zig            | 111 ++++++++++++++++++++++++++++----
+ 2 files changed, 101 insertions(+), 14 deletions(-)
+
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 130ab45eb..87e6e0cc2 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3117,7 +3117,7 @@ pub const Surface = extern struct {
+         self: *Self,
+     ) callconv(.c) void {
+         const event = ec.as(gtk.EventController).getCurrentEvent() orelse return;
+-        hotty.gtkMotionHistory(self, event, x, y, motionAt); // hottyterm: the motions GTK merged first
++        hotty.gtkMotionHistory(self, event, x, y, self.scaledCoordinates(1, 1).x, motionAt); // hottyterm: the motions GTK merged first
+         self.motionAt(event, x, y);
+     }
+ 
+@@ -3141,7 +3141,7 @@ pub const Surface = extern struct {
+         // continue with callback logic if the cursor has actually moved.
+         const is_cursor_still = @abs(priv.cursor_pos.x - pos.x) < 1 and
+             @abs(priv.cursor_pos.y - pos.y) < 1;
+-        if (is_cursor_still) return;
++        if (is_cursor_still and hotty.trail_len == 0) return; // hottyterm: unless a surface's merged motions moved
+ 
+         // If we don't have focus, and we want it, grab it.
+         if (priv.config) |config| {
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index bf387dc90..2c76a59a7 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -719,6 +719,25 @@ pub const Stamp = struct { time: u32 = 0, pressure: f32 = -1 };
+ /// handed the host carries it. Other threads have none.
+ pub threadlocal var stamp: Stamp = .{};
+ 
++/// The most merged motions one motion event hands a surface with it
++/// (`trail`): a frame's from a 1000 Hz mouse is a dozen, and a few frames'
++/// while the app's thread is held up. Older ones go one at a time.
++const trail_max = 128;
++
++/// A motion GTK merged into the motion event under way: surface pixels of
++/// the view, as `apprt.CursorPos` has them, and its stamp.
++pub const Merged = struct { x: f64, y: f64, stamp: Stamp };
++
++/// The motions GTK merged into the motion event under way, oldest first,
++/// while a surface holds the pointer or it hovers one (`gtkMotionHistory`).
++/// The event's own move takes them to the host with it, as one
++/// (`pointerAt`, hotty_host_input_moves): one hit test, one restyle, one
++/// round of events a frame, however fast the device reports, and each
++/// point still in a drag's path, its ink and its velocity (SPEC §9.1,
++/// §9.11).
++pub threadlocal var trail: [trail_max]Merged = undefined;
++pub threadlocal var trail_len: usize = 0;
++
+ /// hotty_scroll.unit and .phase.
+ pub const ScrollUnit = enum(u32) { pixels = 0, lines = 1, pages = 2 };
+ pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4 };
+@@ -836,6 +855,7 @@ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+ extern fn hotty_host_input(h: *Host, surface: ?[*:0]const u8, input: *const Input, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
++extern fn hotty_host_input_moves(h: *Host, surface: ?[*:0]const u8, moves: [*]const Input, n: usize, mouse: ?[*]Mouse, nmouse: ?*usize, fx: ?*const Effects) u32;
+ extern fn hotty_host_scroll(h: *Host, surface: ?[*:0]const u8, scroll: *const Scroll, fx: *const Effects) bool;
+ extern fn hotty_host_pinch(h: *Host, surface: [*:0]const u8, pinch: *const Pinch, fx: *const Effects) bool;
+ extern fn hotty_host_set_pointers(h: *Host, primary: u32, mouse: bool, pen: bool, touch: bool) void;
+@@ -3437,7 +3457,7 @@ pub const Hotty = struct {
+ 
+     /// A captured surface gets moves even outside its placement. With no
+     /// capture, the topmost surface under the pointer gets hover.
+-    fn pointer(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, mods: u32) bool {
++    fn pointer(self: *Hotty, t: *terminal.Terminal, px: f64, py: f64, mods: u32, merged: []const Merged) bool {
+         // A paint under way: hover waits for the paint thread, which hands
+         // the latest move over before its next paint (`takePending`). The
+         // pointer counts as over the surface it was last over.
+@@ -3472,7 +3492,8 @@ pub const Hotty = struct {
+                 @memcpy(self.hover[0..tg.name.len], tg.name);
+                 self.hover_len = tg.name.len;
+             }
+-            const took = self.send(h, name.ptr, .{ .kind = self.pointer_kind, .phase = .move, .x = tg.x, .y = tg.y, .mods = mods }) == 2;
++            const move: Input = .{ .kind = self.pointer_kind, .phase = .move, .x = tg.x, .y = tg.y, .mods = mods };
++            const took = (if (captured) self.sendMoves(h, t, tg.name, name.ptr, merged, move) else self.send(h, name.ptr, move)) == 2;
+             if (!captured or took or self.link_press) {
+                 const css = hotty_host_cursor(h, name.ptr);
+                 self.shape = if (css) |c| terminal.MouseShape.fromString(std.mem.span(c)) orelse .default else .default;
+@@ -3497,6 +3518,35 @@ pub const Hotty = struct {
+         return self.hostInput(h, name, in, null, null, &fx);
+     }
+ 
++    /// A held pointer's move to surface `name`, after the moves GTK merged
++    /// into its event (`merged`, the view's terminal pixels), all as one
++    /// (hotty_host_input_moves): whose the last is.
++    fn sendMoves(self: *Hotty, h: *Host, t: *terminal.Terminal, name: []const u8, name_z: [*:0]const u8, merged: []const Merged, move: Input) u32 {
++        if (merged.len == 0) return self.send(h, name_z, move);
++        var moves: [trail_max + 1]Input = undefined;
++        var n: usize = 0;
++        for (merged) |m| {
++            const tg = self.at(t, name, m.x, m.y) orelse continue;
++            moves[n] = .{
++                .kind = move.kind,
++                .phase = .move,
++                .x = tg.x,
++                .y = tg.y,
++                .mods = move.mods,
++                .time = m.stamp.time,
++                .pressure = m.stamp.pressure,
++            };
++            n += 1;
++        }
++        moves[n] = move;
++        moves[n].time = stamp.time;
++        moves[n].pressure = stamp.pressure;
++        n += 1;
++        self.mods_told = move.mods;
++        const fx = self.effects();
++        return hotty_host_input_moves(h, name_z, &moves, n, null, null, &fx);
++    }
++
+     /// hotty_host_input, which also tells the host the modifier keys, and
+     /// the device's time and pressure of the event this thread is handling
+     /// (`stamp`).
+@@ -3764,7 +3814,7 @@ pub const Hotty = struct {
+         defer self.taking = false;
+         if (self.pending_hover) |m| {
+             self.pending_hover = null;
+-            _ = self.pointer(t, m.px, m.py, m.mods);
++            _ = self.pointer(t, m.px, m.py, m.mods, &.{});
+         }
+         for (self.fingers[0..self.nfingers]) |*f| if (f.pending) |m| {
+             f.pending = null;
+@@ -4025,6 +4075,15 @@ fn pointerAt(s: *Surface, pos: apprt.CursorPos, mods: input.Mods) bool {
+     appKitStamp();
+     const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
+     const tp = coord.convert(.terminal, s.size).terminal;
++    // The motions GTK merged before this one, in the view's terminal pixels.
++    var merged: [trail_max]Merged = undefined;
++    const nmerged = trail_len;
++    trail_len = 0;
++    for (trail[0..nmerged], merged[0..nmerged]) |m, *to| {
++        const c: rendererpkg.Coordinate = .{ .surface = .{ .x = m.x, .y = m.y } };
++        const tm = c.convert(.terminal, s.size).terminal;
++        to.* = .{ .x = tm.x, .y = tm.y, .stamp = m.stamp };
++    }
+     const osc8 = osc8Gesture(s, mods);
+     var shape: ?terminal.MouseShape = null;
+     var preview: ?[:0]u8 = null;
+@@ -4034,7 +4093,7 @@ fn pointerAt(s: *Surface, pos: apprt.CursorPos, mods: input.Mods) bool {
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
+-        const took = hs.pointer(&s.io.terminal, tp.x, tp.y, hostMods(mods));
++        const took = hs.pointer(&s.io.terminal, tp.x, tp.y, hostMods(mods), merged[0..nmerged]);
+         shape = hs.shapeChange(s.io.terminal.mouse_shape, osc8, false);
+         if (hs.previewChange(osc8 and s.config.link_previews != .false, false)) |p| preview = s.alloc.dupeSentinel(u8, p, 0) catch null;
+         const captured_layer = hs.capture_len > 0 and
+@@ -5531,29 +5590,57 @@ fn gtkStamp(event: *@import("gdk").Event) Stamp {
+ 
+ /// The GTK motion controller's motion handler, before it handles `event`
+ /// at widget point (`x`, `y`): the motions GTK merged into the event, which
+-/// it keeps while a button is down or for a pen, go first through `at`,
+-/// each with its own time and pressure, so a drag sees every step the
+-/// device made (SPEC §9.1). The history is in the GDK surface's
+-/// coordinates, as the event's own position is.
+-pub fn gtkMotionHistory(widget: anytype, event: *@import("gdk").Event, x: f64, y: f64, comptime at: anytype) void {
++/// it keeps while a button is down or for a pen, each with its own time and
++/// pressure, so a drag sees every step the device made (SPEC §9.1). While a
++/// surface holds the pointer, or it hovers one, they wait in `trail` for the
++/// event's own move, which hands them to the host with it, as one: GTK
++/// merges a frame's motions, so the host's work is once a frame. Otherwise
++/// each goes through `at` first, as the cells see every step. The history
++/// is in the GDK surface's coordinates, as the event's own position is;
++/// `scale` takes a widget point to the surface pixels of `apprt.CursorPos`.
++pub fn gtkMotionHistory(widget: anytype, event: *@import("gdk").Event, x: f64, y: f64, scale: f64, comptime at: anytype) void {
+     const gdk = @import("gdk");
++    trail_len = 0;
+     var n: c_uint = 0;
+     const history = event.getHistory(&n) orelse return;
+     defer @import("glib").free(@ptrCast(history));
++    if (n == 0) return;
+     var ex: f64 = 0;
+     var ey: f64 = 0;
+     if (event.getPosition(&ex, &ey) == 0) return;
++    const merge = if (widget.core()) |s| motionMerges(s) else false;
++    const each = if (merge) n -| trail_max else n;
+     const own = stamp;
+     defer stamp = own;
+-    for (history[0..n]) |c| {
+-        stamp = .{
++    for (history[0..n], 0..) |c, i| {
++        const st: Stamp = .{
+             .time = c.f_time,
+             .pressure = if (c.f_flags.pressure) @floatCast(c.f_axes[@backingInt(gdk.AxisUse.pressure)]) else -1,
+         };
+-        at(widget, event, c.f_axes[@backingInt(gdk.AxisUse.x)] + (x - ex), c.f_axes[@backingInt(gdk.AxisUse.y)] + (y - ey));
++        const hx = c.f_axes[@backingInt(gdk.AxisUse.x)] + (x - ex);
++        const hy = c.f_axes[@backingInt(gdk.AxisUse.y)] + (y - ey);
++        if (i < each) {
++            stamp = st;
++            at(widget, event, hx, hy);
++        } else {
++            trail[trail_len] = .{ .x = hx * scale, .y = hy * scale, .stamp = st };
++            trail_len += 1;
++        }
+     }
+ }
+ 
++/// Whether a surface takes the pointer's motions now, the cells none of
++/// them: it holds the pointer (a press it took), or it is hovered and
++/// nothing holds the pointer for the program.
++fn motionMerges(s: *Surface) bool {
++    lockState(s, @src());
++    defer s.renderer_state.mutex.unlock(global.io());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.program_hold) return false;
++    if (!hs.captured_buttons.empty()) return !hs.captureIsLocal();
++    return hs.hover_len > 0;
++}
++
+ /// AppKit's event under way (NSApp.currentEvent), as the pointer's stamp:
+ /// its timestamp, and the pressure of a mouse or tablet event. Elsewhere
+ /// the apprt sets the stamp itself.

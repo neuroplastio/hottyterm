@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 02/40] hottyterm: the pointer, hover, the wheel and keys reach
+Subject: [PATCH 02/45] hottyterm: the pointer, hover, the wheel and keys reach
  a surface
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -95,7 +95,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 201 insertions(+), 50 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index f0433d12..8bab74e8 100644
+index f0433d127..8bab74e8e 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -3408,7 +3408,7 @@ fn encodeKey(
@@ -142,7 +142,7 @@ index f0433d12..8bab74e8 100644
                  self.queueIo(.{ .write_stable = ck.normal }, .unlocked);
              } else {
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 6d766220..51d65c23 100644
+index 6d766220f..51d65c23c 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -85,11 +85,14 @@ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;

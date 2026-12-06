@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 16/40] hottyterm: the command palette has no default key, and
+Subject: [PATCH 16/45] hottyterm: the command palette has no default key, and
  emoji are Noto's
 
 This is, in order:
@@ -42,7 +42,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 57 insertions(+), 44 deletions(-)
 
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index 8ff48eb4..da081f07 100644
+index 8ff48eb4b..da081f077 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -672,6 +672,18 @@ pub fn add(
@@ -65,7 +65,7 @@ index 8ff48eb4..da081f07 100644
          if (b.lazyDependency("nerd_fonts_symbols_only", .{})) |nf_symbols| {
              step.root_module.addAnonymousImport(
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 13c843e9..a6984ac9 100644
+index 13c843e98..a6984ac9b 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -7499,7 +7499,9 @@ pub const Keybinds = struct {
@@ -88,7 +88,7 @@ index 13c843e9..a6984ac9 100644
                  else => false,
              };
 diff --git a/src/font/SharedGridSet.zig b/src/font/SharedGridSet.zig
-index af5da0a2..f08c0b7d 100644
+index af5da0a26..f08c0b7d8 100644
 --- a/src/font/SharedGridSet.zig
 +++ b/src/font/SharedGridSet.zig
 @@ -295,53 +295,16 @@ fn collection(
@@ -182,7 +182,7 @@ index af5da0a2..f08c0b7d 100644
 +    }
 +}
 diff --git a/src/font/embedded.zig b/src/font/embedded.zig
-index bd8e51be..61afc74e 100644
+index bd8e51be9..61afc74ec 100644
 --- a/src/font/embedded.zig
 +++ b/src/font/embedded.zig
 @@ -5,6 +5,8 @@

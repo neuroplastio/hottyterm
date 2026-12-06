@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 14/40] hottyterm: a plain click opens an OSC 8 hyperlink,
+Subject: [PATCH 14/45] hottyterm: a plain click opens an OSC 8 hyperlink,
  though the program reports the mouse
 
 This is, in order:
@@ -56,7 +56,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 123 insertions(+), 18 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 94acd83b..c011f246 100644
+index 94acd83bd..c011f246d 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1748,6 +1748,9 @@ fn mouseRefreshLinks(
@@ -136,7 +136,7 @@ index 94acd83b..c011f246 100644
          // This only applies if there is a mouse button pressed so that
          // movement reports are not affected.
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index f23a71eb..13c843e9 100644
+index f23a71eb1..13c843e98 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -3962,13 +3962,15 @@ term: []const u8 = "xterm-ghostty",
@@ -163,7 +163,7 @@ index f23a71eb..13c843e9 100644
  @"hotty-link-click": HottyLinkClick = .plain,
  
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 6a30b0bc..a88df660 100644
+index 6a30b0bc7..a88df6604 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -397,6 +397,11 @@ pub const Hotty = struct {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 03/40] hottyterm: surfaces fetch what hotty-net allows, on the
+Subject: [PATCH 03/45] hottyterm: surfaces fetch what hotty-net allows, on the
  loop's own timer
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -61,7 +61,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 107 insertions(+), 11 deletions(-)
 
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 799b4cec..63ebfd5b 100644
+index 799b4cec2..63ebfd5b3 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -3944,6 +3944,23 @@ term: []const u8 = "xterm-ghostty",
@@ -89,7 +89,7 @@ index 799b4cec..63ebfd5b 100644
  ///
  /// Most users should leave this set to `auto`. This will automatically detect
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 51d65c23..febd0191 100644
+index 51d65c23c..febd0191f 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -21,8 +21,12 @@
@@ -302,7 +302,7 @@ index 51d65c23..febd0191 100644
  
      /// Forgets placements whose image is gone: scrolled out of the
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index a4699300..4a323a04 100644
+index a46993002..4a323a040 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -130,7 +130,7 @@ pub const StreamHandler = struct {

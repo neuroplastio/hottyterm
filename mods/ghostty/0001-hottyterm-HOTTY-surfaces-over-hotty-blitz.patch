@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 01/40] hottyterm: HOTTY surfaces over hotty-blitz
+Subject: [PATCH 01/45] hottyterm: HOTTY surfaces over hotty-blitz
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -75,7 +75,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/termio/hotty.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index eaa9cc3a..f0433d12 100644
+index eaa9cc3a9..f0433d127 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -27,6 +27,7 @@ const crash = @import("crash/main.zig");
@@ -143,7 +143,7 @@ index eaa9cc3a..f0433d12 100644
      // we need to clear any hover states.
      if (pos.x < 0 or pos.y < 0) {
 diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
-index 2205457c..a23226a2 100644
+index 2205457c1..a23226a2f 100644
 --- a/src/build/GhosttyExe.zig
 +++ b/src/build/GhosttyExe.zig
 @@ -34,6 +34,16 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
@@ -164,7 +164,7 @@ index 2205457c..a23226a2 100644
      try checkNixShell(exe, cfg);
  
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 49bd6e0c..3a7c1f62 100644
+index 49bd6e0cd..3a7c1f62a 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -12,6 +12,7 @@ const EnvMap = std.process.Environ.Map;
@@ -237,7 +237,7 @@ index 49bd6e0c..3a7c1f62 100644
      if (self.terminal_stream.handler.termio_messaged) {
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
 new file mode 100644
-index 00000000..6d766220
+index 000000000..6d766220f
 --- /dev/null
 +++ b/src/termio/hotty.zig
 @@ -0,0 +1,1298 @@
@@ -1540,7 +1540,7 @@ index 00000000..6d766220
 +    return consumed;
 +}
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 6aa36c49..a4699300 100644
+index 6aa36c49b..a46993002 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -11,6 +11,7 @@ const internal_os = @import("../os/main.zig");

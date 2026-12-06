@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 29/40] hottyterm: a hold's end, hover and deltas paint without
+Subject: [PATCH 29/45] hottyterm: a hold's end, hover and deltas paint without
  waiting
 
 This is, in order:
@@ -38,7 +38,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 54 insertions(+), 6 deletions(-)
 
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 1c72b4ed..c2cfbf4e 100644
+index 1c72b4ed1..c2cfbf4ef 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -39,6 +39,10 @@ mouse: Mouse = .{},
@@ -53,7 +53,7 @@ index 1c72b4ed..c2cfbf4e 100644
  /// frame where the view is, so that what plays out of view stops.
  hotty: ?*@import("../termio/hotty.zig").Hotty = null,
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 72cbcfff..962113d3 100644
+index 72cbcfffd..962113d37 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -1450,6 +1450,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -65,7 +65,7 @@ index 72cbcfff..962113d3 100644
                  }
  
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index e20d1a4f..ed75a327 100644
+index e20d1a4f0..ed75a327f 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -632,6 +632,7 @@ test "Hotty.trace: SIGTERM is sent again to the process, past a thread that bloc
