@@ -209,7 +209,7 @@ def presented_layers(events):
     return sorted(poses, key=lambda pose: pose[0])
 
 
-def covered_intervals(events):
+def covered_intervals(events, pending_updates):
     poses = presented_layers(events)
     # Program changes separate the gesture from surrounding document work.
     # Uploads are measured inside these intervals, including unexpected ones.
@@ -218,6 +218,8 @@ def covered_intervals(events):
         if a["phase"] != "pose" or b["phase"] != "pose" or before >= after:
             continue
         if a["image"] != b["image"] or a["generation"] != b["generation"]:
+            continue
+        if any(before < end and start < after for start, end in pending_updates):
             continue
         if bisect_left(barriers, before) == bisect_left(barriers, after):
             yield before, after
@@ -244,13 +246,58 @@ def captured_intervals(poses, covered):
     for before, after in zip(poses, poses[1:]):
         i = bisect_right(starts, before) - 1
         if i >= 0 and after <= segments[i][1]:
-            yield after - before
+            yield before, after
+
+
+def direction_intervals(pairs, reversals, capture_period):
+    adjacent = []
+    preserving = []
+    for before, after in pairs:
+        # A reversal inside the interval or within one sampled frame of it.
+        i = bisect_left(reversals, before - capture_period)
+        target = adjacent if i < len(reversals) and reversals[i] <= after + capture_period else preserving
+        target.append(after - before)
+    return {
+        "adjacency_margin_ms": milliseconds(capture_period),
+        "reversal_adjacent": {"intervals": len(adjacent), **spread(adjacent)},
+        "direction_preserving": {"intervals": len(preserving), **spread(preserving)},
+    }
+
+
+def motion_work(events, windows):
+    starts = [a for a, _ in windows]
+
+    def during(name):
+        for event in events.get(name, ()):
+            i = bisect_right(starts, event["t"]) - 1
+            if i >= 0 and event["t"] < windows[i][1]:
+                yield event
+
+    uploads = Counter()
+    for event in during("term.layer.upload"):
+        uploads[event["a"]["phase"]] += event["a"]["bytes"]
+    raster = [event["dur"] for event in during("blitz.feedback.run_raster")]
+    return {
+        "intervals": len(windows),
+        "wall_ms": milliseconds(sum(b - a for a, b in windows)),
+        "blitz_resolves": sum(1 for _ in during("blitz.resolve")),
+        "blitz_paints": sum(1 for _ in during("blitz.paint")),
+        "blitz_run_rasters": len(raster),
+        "blitz_run_raster_duration": spread(raster),
+        "terminal_draw_entries": sum(1 for _ in during("term.draw")),
+        "terminal_redraw_path_calls": sum(1 for _ in during("term.upload")),
+        "terminal_frame_imports": sum(1 for _ in during("term.snapshot")),
+        "store_bytes": sum(event["a"]["n"] for kind in (
+            "term.layer.store_copy", "term.layer.store_flat_copy") for event in during(kind)),
+        "gl_upload_bytes": sum(uploads.values()),
+        "gl_upload_bytes_by_phase": dict(uploads),
+    }
 
 
 def document_updates(events, start, end, poses):
     deltas = sorted(v["t"] for v in events.get("blitz.handle", ()) if v["a"]["a"] == "delta")
     if not any(start <= t < end for t in deltas):
-        return None
+        return None, []
     stages = sorted((v for v in events.get("term.feedback", ()) if v["a"]["kind"] != 2),
                     key=lambda v: v["t"])
     presented = presented_layers(events)
@@ -258,6 +305,7 @@ def document_updates(events, start, end, poses):
     next_wheel_end = next((t for t in wheel_ends if t >= end), end)
     details = []
     windows = []
+    pending = []
     response = []
     publication = []
     presentation = []
@@ -284,6 +332,9 @@ def document_updates(events, start, end, poses):
                             and pose["sequence"] >= a["sequence"]), None)
             if visible is not None:
                 presentation.append(visible - at)
+            # The prior poses can still present while the delta is being applied.
+            # If GTK did not report its presentation, end at the next command.
+            pending.append((at, min(end, visible if visible is not None else until)))
             detail.update(
                 feedback=LAYER_KINDS.get(a["kind"], a["kind"]), generation=a["generation"],
                 sequence=a["sequence"], publication_ms=milliseconds(delay),
@@ -303,7 +354,7 @@ def document_updates(events, start, end, poses):
         "nearby_pose_intervals": len(nearby), "nearby_pose_interval": spread(nearby),
         "longest_nearby_interval_ms": milliseconds(max(nearby)) if nearby else None,
         "updates": details,
-    }
+    }, pending
 
 
 def release_presentation(events, end):
@@ -384,15 +435,16 @@ def summarize(round_dir):
         uploads_by_phase[args.get("phase", "unknown")] += args.get("bytes", 0)
     store = counter("term.layer.store_copy", "n")
     store_flat = counter("term.layer.store_flat_copy", "n")
-    covered = list(covered_intervals(events))
-    covered_starts = [a for a, _ in covered]
     poses = sorted(v["t"] for v in events.get("rig.pan.pose", ()))
-
-    def in_covered(name):
-        for event in events.get(name, ()):
-            i = bisect_right(covered_starts, event["t"]) - 1
-            if i >= 0 and event["t"] < covered[i][1]:
-                yield event
+    inputs = sorted((v["t"], v["a"]["dx"]) for v in events.get("rig.pan.input", ()))
+    reversals = [t for (_, prior), (t, dx) in zip(inputs, inputs[1:]) if (prior < 0) != (dx < 0)]
+    captures = intervals(sorted(v["t"] for v in events.get("rig.pan.frame", ())))
+    capture_period = pct(captures, .5) if captures else None
+    timing_events = {name: [*events.get(name, ()), *release_records.get(name, ())]
+                     for name in ("blitz.handle", "prog.wheel", "term.feedback", "term.layer.pose",
+                                  "term.layer.upload", "term.presented")}
+    updates, pending_updates = document_updates(timing_events, start, end, poses)
+    covered = list(covered_intervals(events, pending_updates))
 
     hwm = round_dir / "peak-rss.txt"
     summary["traces"] = {
@@ -411,6 +463,8 @@ def summarize(round_dir):
         "terminal_lock_total_ms": milliseconds(sum(durations("term.lock"))),
         "blitz_resolves": len(events.get("blitz.resolve", ())),
         "blitz_paints": len(events.get("blitz.paint", ())),
+        "blitz_run_rasters": len(events.get("blitz.feedback.run_raster", ())),
+        "blitz_run_raster_duration": spread(durations("blitz.feedback.run_raster")),
         "producer_events": dict(Counter(LAYER_KINDS.get(kind, kind) for kind in counter("term.feedback", "kind"))),
         "presenter_events": dict(Counter(counter("term.layer.pose", "phase"))),
         "store_copy_bytes": sum(store + store_flat) if store or store_flat else None,
@@ -432,35 +486,25 @@ def summarize(round_dir):
     summary["release_wheelends"] = wheel_ends
     summary["release_gl_upload_bytes_by_phase_and_run"] = upload_bytes_by_run(
         release_records.get("term.layer.upload", ()))
-    timing_events = {name: [*events.get(name, ()), *release_records.get(name, ())]
-                     for name in ("blitz.handle", "prog.wheel", "term.feedback", "term.layer.pose",
-                                  "term.layer.upload", "term.presented")}
-    updates = document_updates(timing_events, start, end, poses)
     if updates:
         summary["document_update_timing"] = updates
+    if pending_updates:
+        summary["document_update_work"] = motion_work(events, pending_updates)
     release = release_presentation(timing_events, end)
     if release:
         summary["release_presentation"] = release
+    if capture_period is not None:
+        summary["pose_intervals_by_direction"] = direction_intervals(zip(poses, poses[1:]), reversals, capture_period)
     if covered:
-        covered_uploads = Counter()
-        for event in in_covered("term.layer.upload"):
-            covered_uploads[event["a"]["phase"]] += event["a"]["bytes"]
         shown = list(captured_intervals(poses, covered))
         summary["covered_motion"] = {
-            "intervals": len(covered),
-            "wall_ms": milliseconds(sum(b - a for a, b in covered)),
+            **motion_work(events, covered),
             "captured_pose_intervals": len(shown),
-            "captured_pose_interval": spread(shown),
-            "blitz_resolves": sum(1 for _ in in_covered("blitz.resolve")),
-            "blitz_paints": sum(1 for _ in in_covered("blitz.paint")),
-            "terminal_draw_entries": sum(1 for _ in in_covered("term.draw")),
-            "terminal_redraw_path_calls": sum(1 for _ in in_covered("term.upload")),
-            "terminal_frame_imports": sum(1 for _ in in_covered("term.snapshot")),
-            "store_bytes": sum(event["a"]["n"] for kind in (
-                "term.layer.store_copy", "term.layer.store_flat_copy") for event in in_covered(kind)),
-            "gl_upload_bytes": sum(covered_uploads.values()),
-            "gl_upload_bytes_by_phase": dict(covered_uploads),
+            "captured_pose_interval": spread([b - a for a, b in shown]),
         }
+        if capture_period is not None:
+            summary["covered_motion"]["pose_intervals_by_direction"] = direction_intervals(
+                shown, reversals, capture_period)
     return summary
 
 
