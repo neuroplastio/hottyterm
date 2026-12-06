@@ -423,8 +423,44 @@ continues**. Apply the delta to the document, revalidate the split and
 raster only damaged moving-run tiles in local coordinates, including
 their newly exposed ink within the backing. Publish the changed tiles at
 the current pose, preserving the pose sequence and the below/above backing.
-A delta that changes the binding or crosses runs takes the ordinary
-invalidation path. A tile insertion alone never resets the translation.
+A delta that changes the binding or makes the paint groups inseparable
+takes the ordinary invalidation path. A tile insertion alone never resets
+the translation.
+
+The diagnostics panel changes while the canvas is held. A single tick
+can replace text, SVG chart points and legend contents, all in the above
+run. Keep the existing generation and translation while repainting that
+run's damage. The panel has `pointer-events:none`. The host validates the
+new paint order and hit behaviour, then sends immutable paint commands to
+a worker. Adjacent damaged tiles form rectangles for raster and upload.
+If a pan step arrives first, show the new pose with the last complete
+overlay. Install the finished overlay at the latest pose. An interactive
+change uses synchronous publication so the pixels and hit target agree.
+A result from before an answer or placement replacement cannot change the
+new frame. The process permits four live overlay workers across active
+and retiring scenes and handles excess requests synchronously.
+
+The GTK slice uses a 128-device-pixel margin on each side and compares
+paint commands to identify damaged 64×64 moving tiles. The host limits
+candidate raster backings to 128 MiB. GTK also checks its context's
+maximum texture dimensions before accepting a group. The store caps
+live feedback pixel buffers at 192 MiB, including buffers retained by
+a snapshot. Covered motion reuses all three backings.
+
+On GTK, compare the held image to a full CPU paint to within one 8-bit
+channel level. At antialiased edges where a translucent rounded toolbar
+overlaps translucent moving ink, allow two levels while held. Vello and
+the GL compositor round premultiplied blends differently. Require exact
+RGB equality on the complete answered frame. The GTK capture test samples
+the camera and toolbar together so a mixed frame fails even if the final
+image matches. With `ANSWER_OVERLAY=1`, the same test changes an SVG chart
+and a label during the second pan step. It requires one promotion, a
+damaged upload confined to the above run, and no flat upload during the
+hold. The host test also compares updated overlay backing bytes with a
+fresh raster of the whole above run. Those bytes match exactly, including
+the SVG strokes. In the CPU reference composition, partially covered glyphs
+on the translucent diagnostic label also differ by up to two channel
+levels while held. The test confines that tolerance to those glyph pixels.
 
 ### ABI, store and answer publication
 
@@ -436,16 +472,20 @@ and loops. Extend the store with separate content and pose versions for
 the three ordered runs. A transform-only change wakes the presenter and
 carries zero pixel bytes even when no terminal frame is exported.
 
-Expose an **additive capability** through a new C entry point. The host
-explicitly requests it and registers its callback. An older hottyterm
-loading the same library keeps the existing full-frame callback and
-behaviour. Keep existing structs and symbols ABI-compatible. Size/version
-the new descriptor so a future host can negotiate extensions. The first
-payload needs placement incarnation, document revision, scene generation,
-pose sequence, ordered run bounds, clips, translation and optional pixel
-damage. Retain pixel references or copy them before returning. Publish a
-complete snapshot under the store lock, then notify outside it. Leave the
-hotty-blitz version decision to its owner at integration.
+GTK opts in through the optional C entry point
+`hotty_host_set_feedback_layers`. It negotiates a version and registers
+a callback. An older terminal loading the same library continues to receive
+ordinary flat frames. Each update names the surface and carries its size-tagged
+descriptor, scene generation, pose sequence, fixed clip, moving texture origin
+and absolute translation. Promotion supplies the three ordered images and their
+dimensions. A pose carries no pixels. Tile updates specify damage in the moving
+texture's coordinates. Version 2 also identifies each changed run and its
+damage rectangles, so updates to a stationary overlay can use its existing
+texture. Version 1 retains the original moving-tile callback contract.
+The store copies borrowed pixels during the callback
+and publishes the complete snapshot under its lock. It tracks the generation
+across placement replacement and checks the image ID and generation again
+before requesting a flat frame after a presentation failure.
 
 | Event | Visible result |
 | --- | --- |
@@ -501,6 +541,9 @@ switch and a return to kitty rendering.
    must cause zero style, layout or raster passes, zero pixel delivery or
    uploads, and zero terminal draws.** With input at least as fast as the
    display, target one distinct pose per refresh and account for misses.
+
+The [held canvas measurements](performance.md#held-canvas-translation-on-gtk-2026-12-06)
+include both the original diagnostic overlay and the control without it.
 
 ### Feedback work after the slice measurements
 

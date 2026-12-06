@@ -236,6 +236,164 @@ The macOS numbers are from `probe-macos.yml` with `idle=true`. A Mac where
 it is still slow can run `scripts/diag-macos.sh`, which writes a bundle of
 hottyterm's own numbers and a trace that `scripts/diag-summary.py` sums up.
 
+## Held canvas translation on GTK (2026-12-06)
+
+The original hotty-draw scene has a zero-size `.canvas-world` containing
+the tiled drawing. A touchpad pan moves that world behind the toolbar and
+a translucent diagnostic panel. The A/B uses the same terminal executable,
+host library, scene and input for both paths. A disables feedback layers
+and uses the CPU pixel shift from `pan-shift` plus the held-wheel changes
+in `touchpad-pan` (`b14cd10`). B opts into the retained GTK/GL layers.
+Both use GL to present the surface.
+
+Each round sends 1,440 horizontal touchpad steps over six seconds, in
+3-device-pixel increments between 0 and −48 px, followed by wheelend.
+The output is private headless Sway at 3440×1440, scale 1, with a
+3430×1420 app surface. Count distinct visible canvas positions by
+matching the pixels in a 640×220 capture. Both the compositor and the
+input stream can skip intermediate positions. The output advertises
+144 Hz and the capture interval is typically about 6.1 ms. These rates
+describe this headless run. The separate answer fixture compares the
+entire 320×200 test region, including the toolbar, against CPU renders.
+
+The rig sends a single `axis_source(finger)` gesture. It changes direction
+every 16 inputs (66.7 ms) and sends its only axis stop at release.
+Two saved hotty-draw traces from December 6 (`hotty-pan/trace/000612`
+and `001908`) also show changes of direction within a gesture. In their
+program-delivered precise wheel events, 3 of 7 and 6 of 6 gestures changed
+direction on their dominant axis. The median time between successive
+reversals in those gestures was 165 and 150 ms. The synthetic stroke
+turns more frequently and switches immediately between +3 and −3 pixels.
+Program delivery can coalesce physical samples.
+
+### Updating the overlay in place
+
+The measured GTK fork is `4247f2191` (hottyterm patches 0041–0044),
+with hotty-blitz `752fd8c`. Both B rounds promoted once. Each processed
+12 diagnostic deltas in the same generation. Each changed only the above
+run. The first run presented its last overlay update just after input
+stopped. Every run returned to its original canvas pixels at rest.
+Figures below give the first and second rounds in A/B/A/B order. MB
+means 1,000,000 bytes.
+
+| Scene and path | Visible poses/s | Visible interval p50, ms | Visible interval p95, ms | Actual GL MB per visible pose |
+| --- | ---: | ---: | ---: | ---: |
+| Diagnostics, CPU shift | 96.33 / 102.33 | 12.14 / 12.13 | 12.42 / 12.36 | 19.988 / 19.927 |
+| Diagnostics, retained layers | 150.33 / 144.00 | 6.06 / 6.05 | 6.21 / 18.10 | 0.079 / 0.083 |
+| No diagnostics, CPU shift | 124.00 / 123.00 | 6.12 / 6.11 | 12.30 / 12.29 | 19.509 / 19.614 |
+| No diagnostics, retained layers | 139.00 / 155.17 | 6.06 / 6.06 | 18.13 / 6.15 | 0.076 / 0.068 |
+
+**Long frames.** The p95 visible interval overlapping a diagnostic update
+fell from 54.61 / 73.41 ms with re-promotion to **12.10 / 18.24 ms**.
+The maximum fell from 73.80 / 78.93 ms to 30.24 / 24.25 ms. Updating the
+overlay took 2.70 / 2.82 ms at the median on the raster worker.
+The p95 from the app's delta to presentation of its changed overlay was
+27.22 / 27.65 ms. Canvas poses continued while the overlay was in flight.
+
+**Reversals.** With diagnostics, the retained path's p95 was 6.14 ms
+in both rounds when input kept its direction and 18.30 / 18.20 ms near
+turns. Without diagnostics those figures were 6.14 / 6.12 ms and
+24.12 / 18.12 ms. A pose interval is adjacent to a turn when it overlaps
+a sign change within one median screencopy period on either side.
+The whole-run p95 beat the CPU control in one round of each scene
+and exceeded it in the other. The longest gaps between successive wheel
+deliveries to the layered host were about 27 ms in every run, all near
+reversals. Across all eight rounds the host received one Begin, interior
+Updates in pixel units and one End. The layered path made zero
+`blitz.home` calls during input. The CPU path homed 592 / 627 times with
+diagnostics and 745 / 741 times without. The trace establishes that an
+away-paint wait did not cause the layered path's reversal gaps.
+
+A separate pair kept the same scene, 1,440 inputs and speed, and extended
+each half-stroke to 40 steps (166.7 ms, 120 px). This approaches the
+reversal spacing in the saved traces and stays inside the 128 px margin.
+The CPU path showed 96.50 poses/s with a 12.39 ms p95. The retained path
+showed 157.17 poses/s with a 6.23 ms p95, one promotion and 12 updates
+to the above run. Its p95 was still 18.70 ms adjacent to a reversal.
+The longer stroke reduces how often these intervals enter the overall
+percentile. Both runs ended at the exact original canvas pixels.
+
+**Host and terminal work with diagnostics.** A promotion uploaded
+63.68 MB. Over six seconds the incremental above uploads added 7.64 /
+8.28 MB. The control without diagnostics required just the promotion.
+Covered motion accounted for 5.49 / 5.46 seconds with diagnostics and
+5.95 / 5.96 seconds without. Across these windows there were zero
+resolves, paints, worker rasters, terminal grid draws or imports, pixel
+store copies or GL uploads. Diagnostic update windows also had zero
+terminal grid draws and imports.
+
+| Six seconds with diagnostics | CPU shift, rounds 1 / 2 | Retained layers, rounds 1 / 2 |
+| --- | ---: | ---: |
+| `term.render` calls | 613 / 651 | 1,915 / 1,847 |
+| Median time per call, ms | 2.78 / 2.71 | 0.05 / 0.05 |
+| p95 time per call, ms | 3.67 / 3.54 | 0.13 / 0.14 |
+| Median render time per sampled display frame, including zeros, ms | 1.92 / 2.06 | 0.08 / 0.09 |
+| p95 render time per sampled display frame, including zeros, ms | 3.26 / 3.27 | 0.21 / 0.21 |
+| Traced terminal lock waits (at least 20 µs), count | 48 / 54 | 3 / 2 |
+| Total traced lock wait, ms | 18.24 / 14.45 | 0.42 / 0.23 |
+| CPU store copies, MB | 23,106 / 24,470 | 72.0 / 72.0 |
+| Peak GL texture residency, MB | 39.0 / 39.0 | 102.6 / 102.6 |
+| Peak feedback store, MB | 0 / 0 | 63.7 / 63.7 |
+| Peak terminal RSS, MB | 499 / 426 | 550 / 551 |
+
+**Hardware counters.** A separate A/B/A/B on the same kit and diagnostic
+scene counted user-space instructions and cycles with `perf stat -p PID
+--per-thread -e instructions:u,cycles:u`. Counters ran for the six-second
+input window with inheritance enabled so workers created during the hold
+were counted. The app ran in its own, already-started process. The
+one-minute load average was 1.95–2.22, and the active events ran 100% of
+the measurement window.
+
+| Counter | CPU shift, rounds 1 / 2 | Retained layers, rounds 1 / 2 |
+| --- | ---: | ---: |
+| Instructions, billions | 25.008 / 25.984 | 2.506 / 2.618 |
+| Cycles, billions | 23.478 / 25.643 | 1.869 / 1.878 |
+| Distinct displayed poses | 583 / 613 | 850 / 904 |
+
+Across each pair of rounds, instructions per visible pose fell from 42.64
+million to 2.92 million (93%). The largest change was the
+`hotty-surface` thread, which accounted for 39.59 billion CPU-shift
+instructions and effectively none with layers. The GTK main thread
+used 2.73 versus 2.64 billion instructions and 9.73 versus 2.32 billion
+cycles. Newly created workers contribute to the spawning thread's row.
+
+The one-minute load average fell from 6.54 to 4.01 through the eight
+rounds. The separate GTK fixture sampled 87 frames across the chart
+update, release and delayed answer. It recorded one promotion, 98,304
+bytes uploaded for the above run, zero held flat uploads, zero mixed
+frames and exact final RGB at every pixel. The ordinary flat client
+passed against both the old library and the new one.
+
+### Cost of discarding the layers on a diagnostic update
+
+The first implementation (`a624c67`, hotty-blitz `a548b93`) admitted
+mid-hold insertions in the moving world. Updating the diagnostics text,
+SVG chart points or legend took the flat-frame fallback. The overlay
+updates twice a second. Each six-second B round with `-diag` promoted
+12 times and uploaded 978 MB. The control without diagnostics promoted
+once and uploaded 63.7 MB. Between updates, the host reused all three
+textures with zero paints, store copies, GL uploads and terminal draws.
+
+| Scene and path | Visible poses/s, rounds 1 / 2 | Visible interval p50, ms | Visible interval p95, ms | GL MB per visible pose |
+| --- | ---: | ---: | ---: | ---: |
+| Diagnostics, CPU shift | 96.17 / 103.33 | 12.17 / 12.13 | 12.50 / 12.37 | 20.02 / 19.86 |
+| Diagnostics, layers with re-promotion | 134.50 / 127.50 | 6.06 / 6.05 | 18.09 / 24.08 | 1.21 / 1.28 |
+| No diagnostics, CPU shift | 121.17 / 110.83 | 6.18 / 6.23 | 12.49 / 13.14 | 19.54 / 19.54 |
+| No diagnostics, layers | 147.00 / 107.16 | 6.10 / 6.36 | 7.24 / 19.54 | 0.072 / 0.099 |
+
+Each pair is reported in chronological order from A/B/A/B. The one-minute
+load average rose from 2.34 to 5.09 during the control without diagnostics.
+The second B control delivered fewer positions than its paired CPU run.
+All eight runs returned to the starting canvas pixels after the answer.
+On the diagnostic runs, the 11 longest visible gaps in each B round
+overlapped a diagnostic transition. The largest were 73.8 and 78.9 ms.
+Covered motion away from an update still had an 18.1 ms p95 in both
+rounds, so replacing the overlay accounts for only part of the tail.
+The app and scene SHA-256 prefixes were `4755812358ec` and `af6cc3dec434`.
+The [pan replay](../scripts/feel/pan-ab.sh) records full input hashes,
+per-round traces and memory counters. The [answer capture](../scripts/feel/answer-barrier.sh)
+checks for mixed document and layer states across a delayed answer.
+
 ## Tried and not kept
 
 - **Rasterising on the GPU** (vello and vello_hybrid over wgpu, read back
