@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 02:07:11 +0100
+Subject: [PATCH] termio: keep retained surface deltas off the grid path
+
+---
+ src/termio/Termio.zig      |  41 ++++++--------
+ src/termio/hotty.zig       |  95 ++++++++++++++++++++++++--------
+ src/termio/hotty_ready.zig | 107 ++++++++++++++++++++++++++++---------
+ 3 files changed, 173 insertions(+), 70 deletions(-)
+
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index d99211a1a..c15eeee20 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -724,34 +724,14 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+ 
+ /// Process output from readdata but the lock is already held.
+ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+-    // hottyterm: a complete ready-only batch can acknowledge a retained scene
+-    // without waking the terminal renderer or resetting cursor blink.
++    // hottyterm: complete ready and delta messages for the retained layer
++    // can use the layer's wakeup. Mixed output still wakes the grid renderer.
+     const output = self.terminal_stream.handler.hotty.beginOutput(
+         &self.terminal,
+         if (self.renderer_state.inspector == null and self.terminal_stream.ground()) buf else null,
+     );
+-    defer self.terminal_stream.handler.hotty.endOutput(&self.terminal, output);
+-    // Schedule a render. We can call this first because we have the lock.
+-    if (!output.quiet) self.terminal_stream.handler.queueRender() catch unreachable;
+-
+-    // Whenever a character is typed, we ensure the cursor is in the
+-    // non-blink state so it is rendered if visible. If we're under
+-    // HEAVY read load, we don't want to send a ton of these so we
+-    // use a timer under the covers
+-    cursor_reset: {
+-        if (output.quiet) break :cursor_reset;
+-        const now = std.Io.Timestamp.now(global.io(), .awake);
+-        if (self.last_cursor_reset) |last| {
+-            if (last.durationTo(now).toMilliseconds() <= 500) {
+-                break :cursor_reset;
+-            }
+-        }
+-
+-        self.last_cursor_reset = now;
+-        _ = self.renderer_mailbox.push(global.io(), .{
+-            .reset_cursor_blink = {},
+-        }, .{ .instant = {} });
+-    }
++    defer if (self.terminal_stream.handler.hotty.endOutput(&self.terminal, output, self.terminal_stream.ground())) self.queueOutputRender();
++    if (!output.quiet) self.queueOutputRender();
+ 
+     // If we have an inspector, we enter SLOW MODE because we need to
+     // process a byte at a time alternating between the inspector handler
+@@ -786,6 +766,19 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+     }
+ }
+ 
++fn queueOutputRender(self: *Termio) void {
++    self.terminal_stream.handler.queueRender() catch unreachable;
++    // Keep a visible cursor in its non-blinking state as output arrives.
++    const now = std.Io.Timestamp.now(global.io(), .awake);
++    if (self.last_cursor_reset) |last| {
++        if (last.durationTo(now).toMilliseconds() <= 500) return;
++    }
++    self.last_cursor_reset = now;
++    _ = self.renderer_mailbox.push(global.io(), .{
++        .reset_cursor_blink = {},
++    }, .{ .instant = {} });
++}
++
+ /// Sends a DSR response for the current color scheme to the pty.
+ /// Record a Kitty clipboard protocol session grant so future requests
+ /// carrying the password skip the permission prompt.
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 62553b1f4..bf387dc90 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1473,7 +1473,7 @@ pub const Hotty = struct {
+             self.takePending();
+             // The renderer may have drawn while the lock was released.
+             // Ordinary output still needs its redraw after this wait.
+-            // A ready-only batch checks screen and placement changes at its end.
++            // A retained batch checks screen and placement changes at its end.
+             if (!ready_output.active(self)) self.streamHandler().queueRender() catch {};
+         }
+         return self.host;
+@@ -1704,39 +1704,90 @@ pub const Hotty = struct {
+         quiet: bool,
+         screen: terminal.ScreenSet.Key,
+         image_dirty: u64,
++        delta: ?struct {
++            name: []const u8,
++            placement: Placed,
++            grid: OutputGrid,
++        },
+     };
+ 
+-    /// An exact ready-only batch needs no generic render or blink reset.
++    const OutputGrid = struct {
++        rows: terminal.size.CellCountInt,
++        cols: terminal.size.CellCountInt,
++        width: u32,
++        height: u32,
++        cursor_x: terminal.size.CellCountInt,
++        cursor_y: terminal.size.CellCountInt,
++        cursor_pending_wrap: bool,
++        terminal_dirty: terminal.Terminal.Dirty,
++        screen_dirty: terminal.Screen.Dirty,
++
++        fn capture(t: *const terminal.Terminal) OutputGrid {
++            const screen = t.screens.active;
++            return .{
++                .cols = t.cols,
++                .rows = t.rows,
++                .width = t.width_px,
++                .height = t.height_px,
++                .cursor_x = screen.cursor.x,
++                .cursor_y = screen.cursor.y,
++                .cursor_pending_wrap = screen.cursor.pending_wrap,
++                .terminal_dirty = t.flags.dirty,
++                .screen_dirty = screen.dirty,
++            };
++        }
++    };
++
++    /// Exact ready and quiet delta batches for the retained layer rely on
++    /// the layer wakeup. An ordinary frame still takes its own redraw path.
+     /// The caller holds the terminal lock and checks parser and inspector state.
+     pub fn beginOutput(self: *Hotty, t: *terminal.Terminal, bytes: ?[]const u8) Output {
+-        const quiet = if (bytes) |b| self.isFeedbackReady(t, b) else false;
+-        if (quiet) trace.instant("term.feedback.ready_only");
+-        return .{
+-            .previous = ready_output.begin(if (quiet) self else null),
+-            .quiet = quiet,
++        var output: Output = .{
++            .previous = undefined,
++            .quiet = false,
+             .screen = t.screens.active_key,
+             .image_dirty = t.screens.active.kitty_images.dirty,
++            .delta = null,
+         };
++        if (self.layers().onFeedback()) {
++            if (ready_output.batch(bytes orelse &.{})) |batch| {
++                if (self.retainedPlacement(t, batch.surface)) |placement| {
++                    output.quiet = true;
++                    switch (batch.kind) {
++                        .ready => trace.instant("term.feedback.ready_only"),
++                        .delta => {
++                            output.delta = .{ .name = batch.surface, .placement = placement, .grid = .capture(t) };
++                            trace.instant("term.feedback.delta_only");
++                        },
++                    }
++                }
++            }
++        }
++        output.previous = ready_output.begin(if (output.quiet) self else null);
++        return output;
+     }
+ 
+-    pub fn endOutput(self: *Hotty, t: *terminal.Terminal, output: Output) void {
++    /// True if a batch we marked quiet also needs the generic output redraw.
++    pub fn endOutput(self: *Hotty, t: *terminal.Terminal, output: Output, ground: bool) bool {
+         ready_output.end(output.previous);
+-        if (output.quiet and (self.streamHandler().renderer_state.inspector != null or
+-            t.screens.active_key != output.screen or t.screens.active.kitty_images.dirty != output.image_dirty))
+-        {
+-            self.streamHandler().queueRender() catch {};
++        if (!output.quiet) return false;
++        if (!ground or self.streamHandler().renderer_state.inspector != null or
++            t.screens.active_key != output.screen or t.screens.active.kitty_images.dirty != output.image_dirty) return true;
++        if (output.delta) |delta| {
++            const placement = self.retainedPlacement(t, delta.name) orelse return true;
++            return !std.meta.eql(delta.placement, placement) or !std.meta.eql(delta.grid, OutputGrid.capture(t));
+         }
++        return false;
+     }
+ 
+-    fn isFeedbackReady(self: *Hotty, t: *terminal.Terminal, bytes: []const u8) bool {
+-        if (!self.layers().onFeedback()) return false;
++    fn retainedPlacement(self: *Hotty, t: *terminal.Terminal, name: []const u8) ?Placed {
+         if (self.host == null or self.screen != t.screens.active_key or self.placed.count() != 1 or
+             t.modes.get(.synchronized_output) or self.places.items.len != 0 or self.hides.items.len != 0 or self.removes.items.len != 0 or
+-            t.screens.active.kitty_images.placements.count() != 1) return false;
+-        const name = ready_output.surface(bytes) orelse return false;
+-        const p = self.placed.get(name) orelse return false;
+-        return !p.hidden and !p.backdrop and p.z >= 0 and p.screen == self.screen and
+-            fate(t, p) == .stays and self.layers().hasFeedback(name);
++            t.screens.active.kitty_images.placements.count() != 1) return null;
++        const p = self.placed.get(name) orelse return null;
++        if (p.hidden or p.backdrop or p.z < 0 or p.screen != self.screen or
++            fate(t, p) != .stays or !self.layers().hasFeedback(name)) return null;
++        return p;
+     }
+ 
+     /// The stream handler's `osc_unknown` action: OSC 7279 is ours, and the
+@@ -1772,9 +1823,9 @@ pub const Hotty = struct {
+         const fx = self.effects();
+         hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
+         self.apply(t);
+-        // Termio queues ordinary output before parsing. For a ready-only
+-        // batch the frame has its usual wakeup and endOutput checks Kitty
+-        // changes. A reply still reaches the writer in either case.
++        // Termio queues ordinary output before parsing. A retained batch
++        // uses the frame's usual wakeup, with a final terminal state check.
++        // A reply still reaches the writer in either case.
+         try self.sendTaken(handler);
+     }
+ 
+diff --git a/src/termio/hotty_ready.zig b/src/termio/hotty_ready.zig
+index b6367aac6..4e4fd8058 100644
+--- a/src/termio/hotty_ready.zig
++++ b/src/termio/hotty_ready.zig
+@@ -1,4 +1,4 @@
+-//! Recognize a PTY batch containing only complete, quiet surface answers.
++//! Recognize a PTY batch containing only complete commands for a retained surface.
+ //! The terminal and hotty parsers still receive every byte of the batch.
+ 
+ const std = @import("std");
+@@ -7,20 +7,27 @@ const prefix = "\x1b]7279;";
+ const max_ack = (1 << 53) - 1;
+ const max_ack_digits = 16;
+ const max_name = 64;
+-const max_control = "a=ready:s=:ack=:q=2;".len + max_ack_digits + max_name;
++const max_control = "a=delta:s=:ack=:q=2:o=z".len + max_ack_digits + max_name;
++const max_payload = 4096;
+ 
+-pub fn surface(bytes: []const u8) ?[]const u8 {
++pub const Batch = struct {
++    surface: []const u8,
++    kind: enum { ready, delta },
++};
++
++pub fn batch(bytes: []const u8) ?Batch {
+     var rest = bytes;
+-    var target: ?[]const u8 = null;
++    var target: ?Batch = null;
+     while (rest.len > 0) {
+         if (!std.mem.startsWith(u8, rest, prefix)) return null;
+         rest = rest[prefix.len..];
+-        const control = rest[0..@min(rest.len, max_control + 1)];
+-        const terminator = std.mem.findAny(u8, control, "\x1b\x07") orelse return null;
+-        const name = readySurface(rest[0..terminator]) orelse return null;
+-        if (target) |previous| {
+-            if (!std.mem.eql(u8, previous, name)) return null;
+-        } else target = name;
++        const command = rest[0..@min(rest.len, max_control + max_payload + 2)];
++        const terminator = std.mem.findAny(u8, command, "\x1b\x07") orelse return null;
++        const next = classify(rest[0..terminator]) orelse return null;
++        if (target) |*previous| {
++            if (!std.mem.eql(u8, previous.surface, next.surface)) return null;
++            if (next.kind == .delta) previous.kind = .delta;
++        } else target = next;
+         rest = rest[terminator..];
+         if (rest[0] == 0x07) {
+             rest = rest[1..];
+@@ -32,17 +39,21 @@ pub fn surface(bytes: []const u8) ?[]const u8 {
+     return target;
+ }
+ 
+-fn readySurface(body: []const u8) ?[]const u8 {
+-    const control = if (std.mem.endsWith(u8, body, ";")) body[0 .. body.len - 1] else body;
++fn classify(body: []const u8) ?Batch {
++    const split = std.mem.indexOfScalar(u8, body, ';');
++    const control = body[0 .. split orelse body.len];
++    if (control.len > max_control) return null;
++    const payload = if (split) |i| body[i + 1 ..] else &.{};
+     var fields = std.mem.splitScalar(u8, control, ':');
+-    var action = false;
++    var action: ?@FieldType(Batch, "kind") = null;
+     var name: ?[]const u8 = null;
+     var ack = false;
+-    var quiet = false;
++    var quiet: u8 = 0;
++    var compressed = false;
+     while (fields.next()) |field| {
+-        if (std.mem.eql(u8, field, "a=ready")) {
+-            if (action) return null;
+-            action = true;
++        if (std.mem.startsWith(u8, field, "a=")) {
++            if (action != null) return null;
++            if (std.mem.eql(u8, field, "a=ready")) action = .ready else if (std.mem.eql(u8, field, "a=delta")) action = .delta else return null;
+         } else if (std.mem.startsWith(u8, field, "s=")) {
+             const value = field[2..];
+             if (name != null or value.len == 0 or value.len > max_name) return null;
+@@ -59,11 +70,29 @@ fn readySurface(body: []const u8) ?[]const u8 {
+             if (n > max_ack) return null;
+             ack = true;
+         } else if (std.mem.eql(u8, field, "q=1") or std.mem.eql(u8, field, "q=2")) {
+-            if (quiet) return null;
+-            quiet = true;
++            if (quiet != 0) return null;
++            quiet = field[2] - '0';
++        } else if (std.mem.eql(u8, field, "o=z")) {
++            if (compressed) return null;
++            compressed = true;
+         } else return null;
+     }
+-    return if (action and ack) name else null;
++    const kind = action orelse return null;
++    if (!ack) return null;
++    switch (kind) {
++        .ready => if (payload.len != 0 or compressed) return null,
++        .delta => if (quiet != 2 or !completePayload(payload)) return null,
++    }
++    return .{ .surface = name orelse return null, .kind = kind };
++}
++
++/// A single, unchunked base64 payload. Raw terminal controls cannot enter it.
++fn completePayload(payload: []const u8) bool {
++    if (payload.len == 0 or payload.len > max_payload or payload.len % 4 != 0) return false;
++    const data = std.mem.trimEnd(u8, payload, "=");
++    if (payload.len - data.len > 2) return false;
++    for (data) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '/') return false;
++    return true;
+ }
+ 
+ // A mailbox send or host wait can drop the renderer lock mid-parse. The
+@@ -89,9 +118,10 @@ test "ready-only output names just one surface and contains complete OSCs" {
+     const st = "\x1b\\";
+     const a = prefix ++ "a=ready:s=a-b:ack=2:q=1" ++ st;
+     const b = prefix ++ "q=2:ack=9007199254740991:s=a-b:a=ready;\x07";
+-    try std.testing.expectEqualStrings("a-b", surface(a ++ b).?);
+-    try std.testing.expectEqualStrings("a-b", surface(a).?);
+-    try std.testing.expectEqualStrings("a-b", surface(b).?);
++    try std.testing.expectEqualStrings("a-b", batch(a ++ b).?.surface);
++    try std.testing.expectEqualStrings("a-b", batch(a).?.surface);
++    try std.testing.expectEqualStrings("a-b", batch(b).?.surface);
++    try std.testing.expectEqual(.ready, batch(a ++ b).?.kind);
+ 
+     for ([_][]const u8{
+         "",
+@@ -112,7 +142,36 @@ test "ready-only output names just one surface and contains complete OSCs" {
+         prefix ++ "a=ready:s=a:ack=+3" ++ st,
+         prefix ++ "a=ready:s=a:ack=9007199254740992" ++ st,
+         prefix ++ "a=ready:s=a\n:ack=3" ++ st,
+-    }) |bytes| try std.testing.expect(surface(bytes) == null);
++    }) |bytes| try std.testing.expect(batch(bytes) == null);
++}
++
++test "retained output accepts only complete quiet deltas for the same surface" {
++    const st = "\x1b\\";
++    const a = prefix ++ "a=delta:s=a-b:q=2:ack=3;YXNkZg==" ++ st;
++    const b = prefix ++ "q=2:ack=4:s=a-b:o=z:a=delta;YWJj\x07";
++    const ready = prefix ++ "a=ready:s=a-b:ack=2" ++ st;
++    const too_long: [max_payload + 4]u8 = @splat('A');
++    try std.testing.expectEqualStrings("a-b", batch(a).?.surface);
++    try std.testing.expectEqual(.delta, batch(ready ++ b ++ a).?.kind);
++    try std.testing.expectEqual(.delta, batch(a ++ ready).?.kind);
++
++    for ([_][]const u8{
++        a[0 .. a.len - 1],
++        a ++ "\r",
++        a ++ "\x1b_Ga=d;\x1b\\",
++        "x" ++ a,
++        a ++ prefix ++ "a=ready:s=other:ack=4" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3:m=1;YXNkZg==" ++ st,
++        prefix ++ "m=0;YXNkZg==" ++ st,
++        prefix ++ "a=delta:s=a-b:q=1:ack=3;YXNkZg==" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2;YXNkZg==" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3;" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3;YX\nNkZg=" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3;YX=kZg==" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3;Y===" ++ st,
++        prefix ++ "a=delta:s=a-b:q=2:ack=3;" ++ too_long ++ st,
++    }) |bytes| try std.testing.expect(batch(bytes) == null);
+ }
+ 
+ test "ready-only output scope is local to the owner and nested batch" {
