@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run with rx -l inside a private runtime and cache. No active display is reused.
 # ANSWER_RECTANGULAR_TOOLBAR=1 runs the control without rounded toolbar corners.
+# ANSWER_OVERLAY=1 updates the translucent toolbar during the held pan.
 set -euo pipefail
 
 if (( $# != 3 )); then
@@ -60,7 +61,10 @@ export WAYLAND_DISPLAY
 WAYLAND_DISPLAY=$(cat "$state/display")
 LD_LIBRARY_PATH="$SWAY_ROOT/usr/lib" "$SWAY_ROOT/usr/bin/swaymsg" -s "$(cat "$state/ipc")" \
   'output HEADLESS-1 mode --custom 640x480@60Hz' > "$out/mode.json"
-for name in initial held-a held-b held-c answer; do
+states=(initial held-a held-b)
+if [[ ${ANSWER_OVERLAY:-0} == 1 ]]; then states+=(held-b-updated); fi
+states+=(held-c answer)
+for name in "${states[@]}"; do
   start_terminal "$name" 0 ''
   python3 "$probe" snapshot "$out/$name.rgb"
   stop_terminal
@@ -72,7 +76,7 @@ status=0
 python3 "$probe" verify "$out" | tee "$out/summary.json" || status=$?
 control="$out/flat-control"
 mkdir "$control" "$control/trace"
-for name in initial held-a held-b held-c answer; do
+for name in "${states[@]}"; do
   ln "$out/$name.rgb" "$control/$name.rgb"
 done
 start_terminal live 0 "$control/trace" "$control"

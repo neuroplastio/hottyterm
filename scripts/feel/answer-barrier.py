@@ -15,11 +15,16 @@ from blackbox import Fatal, Rig, fixed, ms_clock, now, u32
 
 WIDTH, HEIGHT = 320, 200
 SURFACE = "feedback-proof"
-STATES = {"initial": 30, "held-a": 18, "held-b": 6, "held-c": -6, "answer": 45}
+OVERLAY = os.environ.get("ANSWER_OVERLAY") == "1"
+STATES = {"initial": 30, "held-a": 18, "held-b": 6}
+if OVERLAY:
+    STATES["held-b-updated"] = 6
+STATES.update({"held-c": -6, "answer": 45})
 TOLERANCE = 1
 CORNER_TOLERANCE = 2
 TOOLBAR = (61, 72, 111, 36, 5)
 MARKER = bytes((0x31, 0xDD, 0x69))
+CHART = ("1,12 8,4 16,10", "1,3 8,11 16,4")
 
 
 def document(state):
@@ -37,6 +42,17 @@ def document(state):
         for axis in ("x", "y")
     )
     toolbar = "#b8651bd3" if state == "answer" else "#2c7098c4"
+    chart = ""
+    background = "linear-gradient(90deg,#203f61,#51394a)"
+    if OVERLAY:
+        background = "#203f61"
+        updated = state in ("held-b-updated", "held-c", "answer")
+        chart = (
+            '<svg width="20" height="16" style="position:absolute;left:8px;top:6px">'
+            f'<polyline id="chart" fill="none" stroke="white" points="{CHART[updated]}"/>'
+            '</svg><span id="label" style="position:absolute;left:34px;top:6px;'
+            f'color:white">{"12" if updated else "1"}</span>'
+        )
     left, top, width, height, radius = TOOLBAR
     if os.environ.get("ANSWER_RECTANGULAR_TOOLBAR") == "1":
         radius = 0
@@ -44,7 +60,7 @@ def document(state):
     html,body{{margin:0;overflow:hidden;background:#18222c}}
     #shell{{position:absolute;inset:0;overflow:hidden}}
     #board{{position:absolute;left:8px;top:8px;width:300px;height:176px;overflow:hidden;
-            background:linear-gradient(90deg,#203f61,#51394a);--canvas-zoom:1}}
+            background:{background};--canvas-zoom:1}}
     #world{{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0;
             {inherited}translate:{translate};scale:calc(var(--canvas-zoom) * var(--hotty-scale,1))}}
     #world i{{position:absolute;width:72px;height:73px;top:50px;border-radius:7px}}
@@ -60,14 +76,14 @@ def document(state):
           <i style="left:169px;background:#7469ecb9"></i>
         </div>
       </div>
-      <div id=toolbar style="background:{toolbar}"></div>
+      <div id=toolbar style="background:{toolbar}">{chart}</div>
     </div>"""
 
 
 def app(state, log_path):
     sdk = Path(os.environ["HOTTY_DIR"]) / "clients/python"
     sys.path.insert(0, str(sdk))
-    from hotty import Hotty, attr, var
+    from hotty import Hotty, attr, text, var
 
     host = Hotty()
     with Hotty.raw(), log_path.open("w", buffering=1) as log:
@@ -83,6 +99,7 @@ def app(state, log_path):
         host.doc(SURFACE, document(initial))
         host.place(SURFACE, size.columns, size.lines, move_cursor=False, pace=True)
         log_event("placed", state=initial)
+        wheels = 0
         while True:
             if not host.read(.5):
                 continue
@@ -96,6 +113,10 @@ def app(state, log_path):
                     continue
                 if msg["e"] == "wheel":
                     log_event("wheel", detail=msg.body)
+                    wheels += 1
+                    if OVERLAY and state == "live" and wheels == 2:
+                        log_event("overlay")
+                        host.delta(SURFACE, attr("chart", "points", CHART[1]), text("label", "12"))
                 if state == "live" and msg["e"] == "wheelend":
                     log_event("wheelend", detail=msg.body)
                     time.sleep(.25)
@@ -289,27 +310,45 @@ def verify(out, flat):
                              "channels_outside_tolerance": count, "first_channels": channels})
         previous = order
     final = (out / "live-final.rgb").read_bytes() == references["answer"]
+    capture = json.loads((out / "capture.json").read_text())
     presented = Counter()
+    uploads = Counter()
+    promoted_at = None
+    flats = []
     for path in (out / "trace").glob("hottyterm-*.jsonl"):
         for line in path.read_text().splitlines():
             event = json.loads(line)
             if event.get("n") == "term.layer.pose":
                 presented[event["a"]["phase"]] += 1
-    report = {**json.loads((out / "capture.json").read_text()), "roi": [0, 0, WIDTH, HEIGHT],
+                if event["a"]["phase"] == "promote" and promoted_at is None:
+                    promoted_at = event["t"]
+            elif event.get("n") == "term.layer.upload" and event["a"]["phase"] == "tiles":
+                uploads[event["a"]["run"]] += event["a"]["bytes"]
+            elif event.get("n") == "term.layer.upload" and event["a"]["phase"] == "flat":
+                flats.append(event["t"])
+    held_flats = sum(promoted_at < stamp < capture["stop"] for stamp in flats) if promoted_at else 0
+    report = {**capture, "roi": [0, 0, WIDTH, HEIGHT],
               "matched_states": counts, "max_channel_delta": largest, "state_channel_delta": errors,
               "channel_tolerance": TOLERANCE,
               "rounded_toolbar_edge_tolerance": CORNER_TOLERANCE if rounded and not flat else TOLERANCE,
               "rounded_toolbar_edge_differences": rounded_channels,
               "exact_final_rgb": final, "channels_outside_tolerance": outside,
-              "gtk_presentations": presented, "flat_control": flat, "invalid_frames": failures}
+              "gtk_presentations": presented, "tile_upload_bytes": uploads, "held_flat_uploads": held_flats,
+              "flat_control": flat, "invalid_frames": failures}
     print(json.dumps(report, indent=2))
-    if failures or not final or set(counts) != set(STATES):
+    required = set(STATES)
+    if OVERLAY:
+        # GTK may combine the second wheel step and its overlay update.
+        required.remove("held-b")
+    if failures or not final or not required.issubset(counts):
         raise Fatal("the captured frames do not match a complete ordered handoff within tolerance")
     if flat:
         if presented:
             raise Fatal("the flat GTK control unexpectedly presented retained runs")
     elif not presented["promote"] or not presented["pose"]:
         raise Fatal("the capture never showed both promotion and a retained pose in GTK")
+    elif OVERLAY and (presented["promote"] != 1 or held_flats or set(uploads) != {2} or not uploads[2]):
+        raise Fatal("the toolbar delta must update only the above run in the same generation")
 
 
 def main():
