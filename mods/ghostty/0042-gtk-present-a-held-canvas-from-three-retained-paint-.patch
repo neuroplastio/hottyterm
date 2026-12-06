@@ -1,0 +1,2679 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 6 Dec 2026 01:42:36 +0100
+Subject: [PATCH 42/42] gtk: present a held canvas from three retained paint
+ runs
+
+Negotiate the optional feedback callback, retain versioned buffers and atomically present tile or pose updates. Keep the prior presentation during a busy GL upload and request a full frame after repeated failures. Covered wheel input and its ready-only acknowledgments bypass the terminal grid renderer. The existing upstream GTK render widget gains 35 lines while its texture code moves into a hotty module. The upstream Termio parser gains 10 lines to scope redundant redraws.
+---
+ src/apprt/gtk/class/render_surface.zig | 290 +-------
+ src/apprt/gtk/hotty_gl_layers.zig      | 660 ++++++++++++++++++
+ src/apprt/gtk/hotty_subsurfaces.zig    |  10 +-
+ src/renderer/hotty_layers.zig          | 927 +++++++++++++++++++++++--
+ src/termio/Termio.zig                  |  12 +-
+ src/termio/hotty.zig                   | 124 +++-
+ src/termio/hotty_ready.zig             | 129 ++++
+ 7 files changed, 1814 insertions(+), 338 deletions(-)
+ create mode 100644 src/apprt/gtk/hotty_gl_layers.zig
+ create mode 100644 src/termio/hotty_ready.zig
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index b1be1b043..90a662f62 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -5,7 +5,6 @@ const glib = @import("glib");
+ const gobject = @import("gobject");
+ const gdk = @import("gdk");
+ const gtk = @import("gtk");
+-const graphene = @import("graphene");
+ 
+ const global = @import("../../../global.zig");
+ const Application = @import("application.zig").Application;
+@@ -17,7 +16,7 @@ const ExportedFrame = rendererpkg.Renderer.ExportedFrame;
+ const Dmabuf = @import("../../../renderer/Dmabuf.zig");
+ const hotty = @import("../../../termio/hotty.zig");
+ const hotty_layers = @import("../../../renderer/hotty_layers.zig");
+-const gl = @import("opengl");
++const LayerPresenter = @import("../hotty_gl_layers.zig").Presenter;
+ const Planes = Dmabuf.Planes;
+ /// hottyterm: hotty layers as Wayland subsurfaces (hotty_subsurfaces.zig).
+ const LayerSubsurfaces = if (build_options.wayland) @import("../hotty_subsurfaces.zig").Host else struct {
+@@ -96,12 +95,8 @@ pub const RenderSurface = extern struct {
+         /// hottyterm: where the layers show in `texture`, and a texture of
+         /// each (hotty_layers.zig).
+         geometry: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+-        layer_textures: std.AutoHashMapUnmanaged(u32, LayerTexture) = .empty,
+-        layer_changed: std.ArrayListUnmanaged(hotty_layers.Rect) = .empty,
+-        /// The GL context the layers' textures are written in, shared with
+-        /// GTK's; `layer_gl_failed` once it could not be had.
+-        layer_gl: ?*gdk.GLContext = null,
+-        layer_gl_failed: bool = false,
++        geometry_next: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
++        layer_presenter: LayerPresenter = .{},
+         layer_subsurfaces: LayerSubsurfaces = .{}, // hottyterm
+ 
+         pub var offset: c_int = 0;
+@@ -126,6 +121,7 @@ pub const RenderSurface = extern struct {
+     // Virtual methods
+ 
+     fn realize(self: *Self) callconv(.c) void {
++        self.private().layer_presenter.realize(self.as(gtk.Widget));
+         // Call the parent realize.
+         gtk.Widget.virtual_methods.realize.call(
+             Class.parent,
+@@ -144,6 +140,7 @@ pub const RenderSurface = extern struct {
+         const priv = self.private();
+ 
+         self.disconnectScaleNotify();
++        if (priv.core_surface) |core| core.renderer_state.hotty_layers.plays_feedback.store(false, .release);
+         if (comptime build_options.wayland) priv.layer_subsurfaces.unrealize(); // hottyterm
+ 
+         if (priv.texture) |tex| {
+@@ -151,7 +148,8 @@ pub const RenderSurface = extern struct {
+             priv.texture = null;
+         }
+         priv.geometry.clearRetainingCapacity();
+-        self.pruneLayerTextures();
++        priv.geometry_next.clearAndFree(std.heap.c_allocator);
++        priv.layer_presenter.unrealize();
+ 
+         gtk.Widget.virtual_methods.unrealize.call(
+             Class.parent,
+@@ -205,9 +203,11 @@ pub const RenderSurface = extern struct {
+         // still unconsumed in the queue, but not the texture we're
+         // currently displaying.
+         if (priv.core_surface) |core| {
+-            if (core.renderer.takeFrameLayers(&priv.geometry)) |frame| {
++            if (core.renderer.takeFrameLayers(&priv.geometry_next)) |frame| {
+                 hotty.trace.instant(if (frame == .dmabuf) "term.snapshot" else "term.snapshot.cpu");
+-                self.rebuildTexture(frame) catch |err| switch (err) {
++                if (self.rebuildTexture(frame)) {
++                    std.mem.swap(std.ArrayListUnmanaged(hotty_layers.Geometry), &priv.geometry, &priv.geometry_next);
++                } else |err| switch (err) {
+                     // GTK can't import our DMABUFs, e.g. due to an
+                     // incompatible format modifier on multi-GPU setups.
+                     // Report unhealthy presentation health so the
+@@ -221,7 +221,7 @@ pub const RenderSurface = extern struct {
+                     },
+ 
+                     else => log.warn("error building texture from frame err={}", .{err}),
+-                };
++                }
+             }
+         }
+ 
+@@ -261,259 +261,33 @@ pub const RenderSurface = extern struct {
+         self.snapshotLayers(snap, @floatCast(origin.x), @floatCast(origin.y), scale, css_w, css_h);
+     }
+ 
+-    /// hottyterm: a layer's texture, the version of its pixels it has, and
+-    /// the GL textures it is made from: GTK holds the one it shows while
+-    /// the next is written, brought up to date first from the newest with
+-    /// what changed since it was the newest. A memory texture without GL.
+-    const LayerTexture = struct {
+-        texture: ?*gdk.Texture = null,
+-        version: u64 = 0,
+-        w: u32 = 0,
+-        h: u32 = 0,
+-        slots: std.ArrayListUnmanaged(*GlSlot) = .empty,
+-        newest: ?*GlSlot = null,
+-
+-        fn deinit(self: *LayerTexture) void {
+-            if (self.texture) |t| t.as(gobject.Object).unref();
+-            for (self.slots.items) |slot| slot.drop();
+-            self.slots.deinit(std.heap.c_allocator);
+-            self.* = .{};
+-        }
+-    };
+-
+-    /// A GL texture of a layer. Freed when both the layer and GTK let go.
+-    const GlSlot = struct {
+-        id: c_uint = 0,
+-        /// The layer's, and one while a GdkTexture of it lives.
+-        refs: u32 = 1,
+-        sync: ?*anyopaque = null,
+-        stale: hotty_layers.Region = .{},
+-
+-        fn held(self: *const GlSlot) bool {
+-            return self.refs > 1;
+-        }
+-
+-        /// Lets go of one reference. Main thread, with GTK's or the
+-        /// layers' context current: the textures are shared.
+-        fn drop(self: *GlSlot) void {
+-            self.refs -= 1;
+-            if (self.refs > 0) return;
+-            if (self.sync) |sy| gl.glad.context.DeleteSync.?(@ptrCast(sy));
+-            if (self.id != 0) gl.glad.context.DeleteTextures.?(1, &self.id);
+-            self.stale.rects.deinit(std.heap.c_allocator);
+-            std.heap.c_allocator.destroy(self);
+-        }
+-    };
+-
+-    fn releaseSlot(data: ?*anyopaque) callconv(.c) void {
+-        const slot: *GlSlot = @ptrCast(@alignCast(data.?));
+-        slot.drop();
+-    }
+-
+-    /// The layers' GL context, made current. Null without GL, after which
+-    /// layers are memory textures.
+-    fn layerGl(self: *Self) ?*gdk.GLContext {
+-        const priv = self.private();
+-        if (priv.layer_gl) |ctx| {
+-            ctx.makeCurrent();
+-            return ctx;
+-        }
+-        if (priv.layer_gl_failed) return null;
+-        priv.layer_gl_failed = true;
+-        const native = self.as(gtk.Widget).getNative() orelse return null;
+-        const surface = native.getSurface() orelse return null;
+-        var err: ?*glib.Error = null;
+-        const ctx = surface.createGlContext(&err) orelse {
+-            if (err) |e| e.free();
+-            return null;
+-        };
+-        ctx.setAllowedApis(.{ .gl = true });
+-        if (ctx.realize(&err) == 0) {
+-            if (err) |e| e.free();
+-            ctx.as(gobject.Object).unref();
+-            return null;
+-        }
+-        ctx.makeCurrent();
+-        const version = gl.glad.load(&gl.egl.getProcAddress) catch {
+-            ctx.as(gobject.Object).unref();
+-            return null;
+-        };
+-        if (gl.glad.versionMajor(@intCast(version)) * 10 + gl.glad.versionMinor(@intCast(version)) < 43) {
+-            ctx.as(gobject.Object).unref();
+-            return null;
+-        }
+-        priv.layer_gl_failed = false;
+-        priv.layer_gl = ctx;
+-        return ctx;
+-    }
+-
+-    /// Image `id`'s layer as a texture, made again when its pixels changed.
+-    /// With GL, only what changed is written, into a GL texture GTK does
+-    /// not hold; without, the newest pixels become a memory texture.
+-    fn layerTexture(self: *Self, ls: *hotty_layers.Layers, id: u32) ?*gdk.Texture {
+-        const priv = self.private();
+-        const gop = priv.layer_textures.getOrPut(std.heap.c_allocator, id) catch return null;
+-        if (!gop.found_existing) gop.value_ptr.* = .{};
+-        const cur = gop.value_ptr;
+-        const t = ls.take(id, cur.version, &priv.layer_changed) orelse return cur.texture;
+-        defer t.buffer.release();
+-        defer if (t.loops) |l| l.release(); // GTK plays no loops: none come.
+-        const texture = if (self.layerGl()) |ctx|
+-            glLayerTexture(ctx, cur, t) orelse return cur.texture
+-        else
+-            memoryLayerTexture(t);
+-        if (cur.texture) |old| old.as(gobject.Object).unref();
+-        cur.texture = texture;
+-        cur.version = t.version;
+-        return texture;
+-    }
+-
+-    fn memoryLayerTexture(t: hotty_layers.Layers.Taken) *gdk.Texture {
+-        _ = t.buffer.refs.fetchAdd(1, .acq_rel);
+-        const bytes = glib.Bytes.newWithFreeFunc(t.buffer.data.ptr, t.buffer.data.len, &releaseLayerBuffer, t.buffer);
+-        defer bytes.unref();
+-        return gdk.MemoryTexture.new(@intCast(t.w), @intCast(t.h), .r8g8b8a8_premultiplied, bytes, @as(usize, t.w) * 4).as(gdk.Texture);
+-    }
+-
+-    fn glLayerTexture(ctx: *gdk.GLContext, cur: *LayerTexture, t: hotty_layers.Layers.Taken) ?*gdk.Texture {
+-        const c = &gl.glad.context;
+-        const a = std.heap.c_allocator;
+-        if (cur.w != t.w or cur.h != t.h) {
+-            for (cur.slots.items) |slot| slot.drop();
+-            cur.slots.clearRetainingCapacity();
+-            cur.newest = null;
+-            cur.w = t.w;
+-            cur.h = t.h;
+-        }
+-        // A slot GTK does not hold, else a new one.
+-        var slot: ?*GlSlot = null;
+-        for (cur.slots.items) |sl| if (sl != cur.newest and !sl.held()) {
+-            slot = sl;
+-            break;
+-        };
+-        const s = slot orelse s: {
+-            const sl = a.create(GlSlot) catch return null;
+-            sl.* = .{};
+-            cur.slots.append(a, sl) catch {
+-                a.destroy(sl);
+-                return null;
+-            };
+-            c.GenTextures.?(1, &sl.id);
+-            c.BindTexture.?(gl.c.GL_TEXTURE_2D, sl.id);
+-            c.TexParameteri.?(gl.c.GL_TEXTURE_2D, gl.c.GL_TEXTURE_MIN_FILTER, gl.c.GL_NEAREST);
+-            c.TexParameteri.?(gl.c.GL_TEXTURE_2D, gl.c.GL_TEXTURE_MAG_FILTER, gl.c.GL_NEAREST);
+-            c.TexStorage2D.?(gl.c.GL_TEXTURE_2D, 1, gl.c.GL_RGBA8, @intCast(t.w), @intCast(t.h));
+-            sl.stale.add(.{ .x = 0, .y = 0, .w = t.w, .h = t.h });
+-            break :s sl;
+-        };
+-        if (s.sync) |sy| {
+-            c.DeleteSync.?(@ptrCast(sy));
+-            s.sync = null;
+-        }
+-        // Up to date with the newest first, on the GPU; without one, all of
+-        // it comes from the pixels.
+-        const whole = [_]hotty_layers.Rect{.{ .x = 0, .y = 0, .w = t.w, .h = t.h }};
+-        var upload: []const hotty_layers.Rect = t.changed;
+-        if (cur.newest) |n| {
+-            for (s.stale.rects.items) |r| c.CopyImageSubData.?(
+-                n.id, gl.c.GL_TEXTURE_2D, 0, @intCast(r.x), @intCast(r.y), 0,
+-                s.id, gl.c.GL_TEXTURE_2D, 0, @intCast(r.x), @intCast(r.y), 0,
+-                @intCast(r.w), @intCast(r.h), 1,
+-            );
+-        } else upload = &whole;
+-        s.stale.rects.clearRetainingCapacity();
+-        c.BindTexture.?(gl.c.GL_TEXTURE_2D, s.id);
+-        c.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, @intCast(t.w));
+-        c.PixelStorei.?(gl.c.GL_UNPACK_ALIGNMENT, 4);
+-        for (upload) |r| {
+-            if (r.w == 0 or r.h == 0) continue;
+-            c.TexSubImage2D.?(
+-                gl.c.GL_TEXTURE_2D, 0, @intCast(r.x), @intCast(r.y), @intCast(r.w), @intCast(r.h),
+-                gl.c.GL_RGBA, gl.c.GL_UNSIGNED_BYTE,
+-                t.buffer.data[(@as(usize, r.y) * t.w + r.x) * 4 ..].ptr,
+-            );
+-        }
+-        c.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, 0);
+-        c.BindTexture.?(gl.c.GL_TEXTURE_2D, 0);
+-        for (cur.slots.items) |o| if (o != s) for (upload) |r| o.stale.add(r);
+-        s.sync = c.FenceSync.?(gl.c.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+-        c.Flush.?();
+-        cur.newest = s;
+-
+-        const builder = gdk.GLTextureBuilder.new();
+-        defer builder.unref();
+-        builder.setContext(ctx);
+-        builder.setId(s.id);
+-        builder.setWidth(@intCast(t.w));
+-        builder.setHeight(@intCast(t.h));
+-        builder.setFormat(.r8g8b8a8_premultiplied);
+-        builder.setSync(s.sync);
+-        s.refs += 1;
+-        return builder.build(&releaseSlot, s);
+-    }
+-
+-    /// hottyterm: the layers over the terminal's frame, where its frame
+-    /// says they show, each clipped to its placement and all to the frame.
++    /// Draw GTK layers above the terminal, clipped to the exported frame.
+     fn snapshotLayers(self: *Self, snap: *gtk.Snapshot, ox: f32, oy: f32, scale: f32, w: f32, h: f32) void {
+         const priv = self.private();
+         const core = priv.core_surface orelse return;
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
+-        // hottyterm: on Wayland the compositor shows the layers it can.
+-        if (comptime build_options.wayland) if (priv.texture) |t| priv.layer_subsurfaces.snapshot(ls, priv.geometry.items, @intCast(t.getWidth()), @intCast(t.getHeight()), ox, oy);
+-        self.pruneLayerTextures();
++        const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
++        if (comptime build_options.wayland) if (priv.texture) |t| priv.layer_subsurfaces.snapshot(
++            ls,
++            priv.geometry.items,
++            @intCast(t.getWidth()),
++            @intCast(t.getHeight()),
++            ox,
++            oy,
++            policy.mask,
++            policy.all,
++        );
++        const gtk_draws = if (comptime build_options.wayland) priv.layer_subsurfaces.gtk_draws.items else &.{};
++        priv.layer_presenter.prune(priv.geometry.items, gtk_draws);
+         if (priv.geometry.items.len == 0) return;
+         snap.pushClip(&.{ .f_origin = .{ .f_x = ox, .f_y = oy }, .f_size = .{ .f_width = w, .f_height = h } });
+         defer snap.pop();
+         for (priv.geometry.items, 0..) |g, i| {
+-            if (!priv.layer_subsurfaces.gtkDraws(i)) continue;
+-            if (g.source_w == 0 or g.source_h == 0) continue;
+-            const texture = self.layerTexture(ls, g.image_id) orelse continue;
+-            const kx = @as(f32, @floatFromInt(g.w)) / @as(f32, @floatFromInt(g.source_w)) / scale;
+-            const ky = @as(f32, @floatFromInt(g.h)) / @as(f32, @floatFromInt(g.source_h)) / scale;
+-            const x = ox + @as(f32, @floatFromInt(g.x)) / scale;
+-            const y = oy + @as(f32, @floatFromInt(g.y)) / scale;
+-            snap.pushClip(&.{
+-                .f_origin = .{ .f_x = x, .f_y = y },
+-                .f_size = .{ .f_width = @as(f32, @floatFromInt(g.w)) / scale, .f_height = @as(f32, @floatFromInt(g.h)) / scale },
+-            });
+-            const bounds: graphene.Rect = .{
+-                .f_origin = .{ .f_x = x - @as(f32, @floatFromInt(g.source_x)) * kx, .f_y = y - @as(f32, @floatFromInt(g.source_y)) * ky },
+-                .f_size = .{ .f_width = @as(f32, @floatFromInt(texture.getWidth())) * kx, .f_height = @as(f32, @floatFromInt(texture.getHeight())) * ky },
+-            };
+-            // One texture pixel to a device pixel, as the frame is drawn:
+-            // a scaled texture goes through an offscreen at a fractional
+-            // scale, and comes out resampled.
+-            if (g.w == g.source_w and g.h == g.source_h)
+-                snap.appendTexture(texture, &bounds)
+-            else
+-                snap.appendScaledTexture(texture, .nearest, &bounds);
+-            snap.pop();
++            if (priv.layer_subsurfaces.gtkDraws(i)) priv.layer_presenter.append(ls, snap, g, ox, oy, scale);
+         }
+     }
+ 
+-    /// Lets go of the textures of layers GTK no longer draws.
+-    fn pruneLayerTextures(self: *Self) void {
+-        const priv = self.private();
+-        var it = priv.layer_textures.iterator();
+-        while (it.next()) |e| {
+-            for (priv.geometry.items, 0..) |g, i| {
+-                if (g.image_id == e.key_ptr.* and priv.layer_subsurfaces.gtkDraws(i)) break;
+-            } else {
+-                // GL textures go in the layers' context (or none, without GL).
+-                if (e.value_ptr.slots.items.len > 0) _ = self.layerGl();
+-                e.value_ptr.deinit();
+-                priv.layer_textures.removeByPtr(e.key_ptr);
+-                it = priv.layer_textures.iterator();
+-            }
+-        }
+-    }
+-
+-    fn releaseLayerBuffer(data: ?*anyopaque) callconv(.c) void {
+-        const b: *hotty_layers.Buffer = @ptrCast(@alignCast(data.?));
+-        b.release();
+-    }
+-
+     const RectangleInt = extern struct { x: c_int, y: c_int, width: c_int, height: c_int };
+     extern fn cairo_region_create() *anyopaque;
+     extern fn cairo_region_destroy(*anyopaque) void;
+@@ -707,8 +481,14 @@ pub const RenderSurface = extern struct {
+     /// Set the core surface to pull presents from. Nothing will
+     /// render when this is unset.
+     pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
+-        if (comptime build_options.wayland) if (self.private().core_surface != core) self.private().layer_subsurfaces.drop(); // hottyterm
+-        self.private().core_surface = core;
++        const priv = self.private();
++        if (priv.core_surface != core) {
++            if (priv.core_surface) |old| old.renderer_state.hotty_layers.plays_feedback.store(false, .release);
++            if (comptime build_options.wayland) priv.layer_subsurfaces.drop();
++            priv.geometry.clearRetainingCapacity();
++            priv.layer_presenter.prune(&.{}, &.{});
++        }
++        priv.core_surface = core;
+         if (core) |c| c.renderer_state.hotty_layers.enabled.store(true, .release);
+     }
+ 
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+new file mode 100644
+index 000000000..511a07d0c
+--- /dev/null
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -0,0 +1,660 @@
++//! GTK textures for ordinary and retained hotty layers.
++
++const std = @import("std");
++const glib = @import("glib");
++const gobject = @import("gobject");
++const gdk = @import("gdk");
++const gtk = @import("gtk");
++const graphene = @import("graphene");
++const gl = @import("opengl");
++const hotty = @import("../../termio/hotty.zig");
++const hotty_layers = @import("../../renderer/hotty_layers.zig");
++
++pub const Presenter = struct {
++    widget: ?*gtk.Widget = null,
++    layer_textures: std.AutoHashMapUnmanaged(u32, LayerTextures) = .empty,
++    layer_changed: std.ArrayListUnmanaged(hotty_layers.Rect) = .empty,
++    layer_force_gtk: std.ArrayListUnmanaged(bool) = .empty,
++    layer_gl_limit: u32 = 0,
++    /// Probe settings for running both arms through the same presenter.
++    layer_gl_only: bool = false,
++    layer_feedback: bool = true,
++    /// The GL context the layers' textures are written in, shared with
++    /// GTK's; `layer_gl_failed` once it could not be had.
++    layer_gl: ?*gdk.GLContext = null,
++    layer_gl_failed: bool = false,
++
++    pub fn realize(self: *Presenter, widget: *gtk.Widget) void {
++        self.widget = widget;
++        self.layer_gl_only = enabledEnv("HOTTY_GTK_LAYERS_GL", "1");
++        self.layer_feedback = !enabledEnv("HOTTY_FEEDBACK_LAYERS", "0");
++    }
++
++    pub fn unrealize(self: *Presenter) void {
++        self.prune(&.{}, &.{});
++        self.layer_textures.deinit(std.heap.c_allocator);
++        self.layer_force_gtk.clearAndFree(std.heap.c_allocator);
++        hotty_layers.Layers.freeRects(&self.layer_changed);
++        if (self.layer_gl) |ctx| ctx.as(gobject.Object).unref();
++        self.* = .{};
++    }
++
++    fn enabledEnv(comptime name: [:0]const u8, value: []const u8) bool {
++        const option = std.posix.system.getenv(name) orelse return false;
++        return std.mem.eql(u8, std.mem.span(option), value);
++    }
++
++    const DrawPolicy = struct { mask: []const bool, all: bool };
++
++    /// Select feedback groups before committing the window's native layers.
++    pub fn prepare(self: *Presenter, ls: *hotty_layers.Layers, geometry: []const hotty_layers.Geometry) DrawPolicy {
++        if (self.layer_feedback and geometry.len != 0 and
++            !ls.plays_feedback.load(.acquire) and
++            (self.layer_gl != null or self.layerGl() != null))
++        {
++            ls.feedback_texture_limit.store(self.layer_gl_limit, .release);
++            ls.plays_feedback.store(true, .release);
++        }
++        if (!ls.plays_feedback.load(.acquire)) {
++            self.layer_force_gtk.clearRetainingCapacity();
++            return .{ .mask = &.{}, .all = self.layer_gl_only };
++        }
++        self.layer_force_gtk.resize(std.heap.c_allocator, geometry.len) catch
++            self.layer_force_gtk.clearRetainingCapacity();
++        const have_mask = self.layer_force_gtk.items.len == geometry.len;
++        for (geometry, 0..) |g, i| {
++            const force = self.prepareFeedback(ls, g.image_id);
++            if (have_mask) self.layer_force_gtk.items[i] = force;
++        }
++        // A placement may appear more than once. If a later capture in this
++        // snapshot supplied its split, they all draw that same group in GTK.
++        if (have_mask) for (geometry, self.layer_force_gtk.items) |g, *force| {
++            if (self.layer_textures.getPtr(g.image_id)) |layer| {
++                force.* = force.* or layer.feedback != null;
++            }
++        };
++        return .{ .mask = self.layer_force_gtk.items, .all = self.layer_gl_only or !have_mask };
++    }
++
++    pub fn append(self: *Presenter, ls: *hotty_layers.Layers, snap: *gtk.Snapshot, g: hotty_layers.Geometry, ox: f32, oy: f32, scale: f32) void {
++        if (g.source_w == 0 or g.source_h == 0) return;
++        const layer = self.layer_textures.getPtr(g.image_id);
++        const feedback = if (layer) |l| if (l.feedback) |*f| f else null else null;
++        var fallback: ?*gdk.Texture = null;
++        defer if (fallback) |tex| tex.as(gobject.Object).unref();
++        const flat = if (feedback == null) self.layerTexture(ls, g.image_id) orelse t: {
++            // A cold promotion can fail after a native subsurface has become
++            // ineligible. Draw its complete flat image even without a GL slot.
++            const previous = ls.takeFlatFallback(g.image_id) orelse return;
++            defer previous.buffer.release();
++            const tex = memoryLayerTexture(previous);
++            fallback = tex;
++            break :t tex;
++        } else null;
++        const kx = @as(f32, @floatFromInt(g.w)) / @as(f32, @floatFromInt(g.source_w)) / scale;
++        const ky = @as(f32, @floatFromInt(g.h)) / @as(f32, @floatFromInt(g.source_h)) / scale;
++        const x = ox + @as(f32, @floatFromInt(g.x)) / scale;
++        const y = oy + @as(f32, @floatFromInt(g.y)) / scale;
++        snap.pushClip(&.{
++            .f_origin = .{ .f_x = x, .f_y = y },
++            .f_size = .{ .f_width = @as(f32, @floatFromInt(g.w)) / scale, .f_height = @as(f32, @floatFromInt(g.h)) / scale },
++        });
++        const sx = x - @as(f32, @floatFromInt(g.source_x)) * kx;
++        const sy = y - @as(f32, @floatFromInt(g.source_y)) * ky;
++        const identity = g.w == g.source_w and g.h == g.source_h;
++        if (feedback) |split| {
++            self.appendFeedback(snap, split, g.image_id, sx, sy, kx, ky, identity);
++        } else if (flat) |tex| appendLayer(snap, tex, sx, sy, kx, ky, identity);
++        snap.pop();
++    }
++
++    /// hottyterm: a layer's texture, the version of its pixels it has, and
++    /// the GL textures it is made from: GTK holds the one it shows while
++    /// the next is written, brought up to date first from the newest with
++    /// what changed since it was the newest. A memory texture without GL.
++    const LayerTexture = struct {
++        texture: ?*gdk.Texture = null,
++        version: u64 = 0,
++        w: u32 = 0,
++        h: u32 = 0,
++        slots: std.ArrayListUnmanaged(*GlSlot) = .empty,
++        newest: ?*GlSlot = null,
++
++        fn deinit(self: *LayerTexture) void {
++            if (self.texture) |t| t.as(gobject.Object).unref();
++            for (self.slots.items) |slot| slot.drop();
++            self.slots.deinit(std.heap.c_allocator);
++            self.* = .{};
++        }
++    };
++
++    const LayerTextures = struct {
++        flat: LayerTexture = .{},
++        feedback: ?FeedbackTextures = null,
++        failure: ?FeedbackFailure = null,
++
++        fn deinit(self: *LayerTextures) void {
++            self.flat.deinit();
++            if (self.feedback) |*split| split.deinit();
++        }
++    };
++
++    const FeedbackFailure = struct {
++        const max_attempts = 3;
++
++        generation: u64,
++        last_frame: ?i64 = null,
++        attempts: u8 = 0,
++    };
++
++    const Phase = enum { flat, promote, tiles, pose };
++
++    const FeedbackTextures = struct {
++        generation: u64,
++        sequence: u64 = 0,
++        shown: u64 = 0,
++        clip: hotty_layers.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
++        origin: [2]i32 = .{ 0, 0 },
++        offset: [2]i32 = .{ 0, 0 },
++        phase: Phase = .promote,
++        runs: [3]LayerTexture = @splat(.{}),
++
++        fn deinit(self: *FeedbackTextures) void {
++            for (&self.runs) |*run| run.deinit();
++        }
++
++        fn setPose(self: *FeedbackTextures, t: hotty_layers.FeedbackSnapshot, change: Phase) void {
++            self.sequence = t.sequence;
++            self.clip = t.clip;
++            self.origin = .{ t.origin_x, t.origin_y };
++            self.offset = .{ t.dx, t.dy };
++            self.phase = change;
++        }
++    };
++
++    const UploadStamp = struct {
++        frame: i64,
++        image: u32,
++        generation: u64 = 0,
++        sequence: u64 = 0,
++        run: i8 = -1,
++        phase: Phase = .flat,
++    };
++
++    var layer_gl_bytes: std.atomic.Value(u64) = .init(0);
++
++    fn traceLayerMemory(bytes: u64) void {
++        if (hotty.trace.on()) hotty.trace.emit("term.layer.gl_memory", hotty.trace.now(), null, "\"resident_bytes\":{d}", .{bytes});
++    }
++
++    /// A GL texture of a layer. Freed when both the layer and GTK let go.
++    const GlSlot = struct {
++        id: c_uint = 0,
++        bytes: u64 = 0,
++        /// The layer's, and one while a GdkTexture of it lives.
++        refs: u32 = 1,
++        sync: ?*anyopaque = null,
++        whole_stale: bool = true,
++        stale: hotty_layers.Region = .{},
++
++        fn held(self: *const GlSlot) bool {
++            return self.refs > 1;
++        }
++
++        fn damaged(self: *GlSlot, r: hotty_layers.Rect) void {
++            if (self.whole_stale or r.w == 0 or r.h == 0) return;
++            self.stale.add(r);
++            // Region could not allocate its first rectangle.
++            if (self.stale.rects.items.len == 0) self.whole_stale = true;
++        }
++
++        /// Lets go of one reference. Main thread, with GTK's or the
++        /// layers' context current: the textures are shared.
++        fn drop(self: *GlSlot) void {
++            self.refs -= 1;
++            if (self.refs > 0) return;
++            if (self.sync) |sy| gl.glad.context.DeleteSync.?(@ptrCast(sy));
++            if (self.id != 0) gl.glad.context.DeleteTextures.?(1, &self.id);
++            if (self.bytes != 0) traceLayerMemory(layer_gl_bytes.fetchSub(self.bytes, .monotonic) - self.bytes);
++            self.stale.rects.deinit(std.heap.c_allocator);
++            std.heap.c_allocator.destroy(self);
++        }
++    };
++
++    fn releaseSlot(data: ?*anyopaque) callconv(.c) void {
++        const slot: *GlSlot = @ptrCast(@alignCast(data.?));
++        slot.drop();
++    }
++
++    /// The layers' GL context, made current. Null without GL, after which
++    /// layers are memory textures.
++    fn layerGl(self: *Presenter) ?*gdk.GLContext {
++        if (self.layer_gl) |ctx| {
++            ctx.makeCurrent();
++            return ctx;
++        }
++        if (self.layer_gl_failed) return null;
++        self.layer_gl_failed = true;
++        const native = (self.widget orelse return null).getNative() orelse return null;
++        const surface = native.getSurface() orelse return null;
++        var err: ?*glib.Error = null;
++        const ctx = surface.createGlContext(&err) orelse {
++            if (err) |e| e.free();
++            return null;
++        };
++        ctx.setAllowedApis(.{ .gl = true });
++        if (ctx.realize(&err) == 0) {
++            if (err) |e| e.free();
++            ctx.as(gobject.Object).unref();
++            return null;
++        }
++        ctx.makeCurrent();
++        const version = gl.glad.load(&gl.egl.getProcAddress) catch {
++            ctx.as(gobject.Object).unref();
++            return null;
++        };
++        if (gl.glad.versionMajor(@intCast(version)) * 10 + gl.glad.versionMinor(@intCast(version)) < 43) {
++            ctx.as(gobject.Object).unref();
++            return null;
++        }
++        var max_texture: c_int = 0;
++        gl.glad.context.GetIntegerv.?(gl.c.GL_MAX_TEXTURE_SIZE, &max_texture);
++        if (max_texture <= 0) {
++            ctx.as(gobject.Object).unref();
++            return null;
++        }
++        self.layer_gl_limit = @intCast(max_texture);
++        self.layer_gl_failed = false;
++        self.layer_gl = ctx;
++        return ctx;
++    }
++
++    /// Image `id`'s layer as a texture, made again when its pixels changed.
++    /// With GL, only what changed is written, into a GL texture GTK does
++    /// not hold; without, the newest pixels become a memory texture.
++    fn layerTexture(self: *Presenter, ls: *hotty_layers.Layers, id: u32) ?*gdk.Texture {
++        const gop = self.layer_textures.getOrPut(std.heap.c_allocator, id) catch return null;
++        if (!gop.found_existing) gop.value_ptr.* = .{};
++        const cur = &gop.value_ptr.flat;
++        const t = ls.take(id, cur.version, &self.layer_changed) orelse return cur.texture;
++        self.replaceFlatTexture(cur, t, id);
++        return cur.texture;
++    }
++
++    fn layerFrame(self: *Presenter) i64 {
++        const clock = (self.widget orelse return -1).getFrameClock() orelse return -1;
++        return clock.getFrameCounter();
++    }
++
++    fn replaceFlatTexture(self: *Presenter, cur: *LayerTexture, t: hotty_layers.Layers.Taken, id: u32) void {
++        defer t.buffer.release();
++        defer if (t.loops) |l| l.release(); // GTK plays no loops.
++        if (self.layerGl()) |ctx| {
++            if (glLayerTexture(ctx, cur, t, self.layer_gl_limit, .{
++                .frame = self.layerFrame(),
++                .image = id,
++            })) |texture| {
++                installTexture(cur, texture, t.version);
++                return;
++            }
++        }
++        const texture = memoryLayerTexture(t);
++        // A later GL upload must start from the complete buffer.
++        cur.deinit();
++        installTexture(cur, texture, t.version);
++    }
++
++    fn installTexture(cur: *LayerTexture, texture: *gdk.Texture, version: u64) void {
++        if (cur.texture) |old| old.as(gobject.Object).unref();
++        cur.texture = texture;
++        cur.version = version;
++    }
++
++    fn memoryLayerTexture(t: hotty_layers.Layers.Taken) *gdk.Texture {
++        _ = t.buffer.refs.fetchAdd(1, .acq_rel);
++        const bytes = glib.Bytes.newWithFreeFunc(t.buffer.data.ptr, t.buffer.data.len, &releaseLayerBuffer, t.buffer);
++        defer bytes.unref();
++        return gdk.MemoryTexture.new(@intCast(t.w), @intCast(t.h), .r8g8b8a8_premultiplied, bytes, @as(usize, t.w) * 4).as(gdk.Texture);
++    }
++
++    fn glLayerTexture(ctx: *gdk.GLContext, cur: *LayerTexture, t: hotty_layers.Layers.Taken, limit: u32, stamp: UploadStamp) ?*gdk.Texture {
++        const c = &gl.glad.context;
++        const a = std.heap.c_allocator;
++        if (t.w == 0 or t.h == 0 or t.w > limit or t.h > limit) return null;
++        const tracing = hotty.trace.on();
++        const start = if (tracing) hotty.trace.now() else 0;
++        const feedback = stamp.run >= 0;
++        if (cur.w != t.w or cur.h != t.h) {
++            for (cur.slots.items) |slot| slot.drop();
++            cur.slots.clearRetainingCapacity();
++            cur.newest = null;
++            cur.w = t.w;
++            cur.h = t.h;
++        }
++        // A slot GTK does not hold, else a new one.
++        var slot: ?*GlSlot = null;
++        for (cur.slots.items) |sl| if (sl != cur.newest and !sl.held()) {
++            slot = sl;
++            break;
++        };
++        const s = slot orelse s: {
++            if (feedback and cur.slots.items.len >= 3) return null;
++            const sl = a.create(GlSlot) catch return null;
++            sl.* = .{};
++            cur.slots.append(a, sl) catch {
++                a.destroy(sl);
++                return null;
++            };
++            c.GenTextures.?(1, &sl.id);
++            c.BindTexture.?(gl.c.GL_TEXTURE_2D, sl.id);
++            c.TexParameteri.?(gl.c.GL_TEXTURE_2D, gl.c.GL_TEXTURE_MIN_FILTER, gl.c.GL_NEAREST);
++            c.TexParameteri.?(gl.c.GL_TEXTURE_2D, gl.c.GL_TEXTURE_MAG_FILTER, gl.c.GL_NEAREST);
++            c.TexStorage2D.?(gl.c.GL_TEXTURE_2D, 1, gl.c.GL_RGBA8, @intCast(t.w), @intCast(t.h));
++            if (c.GetError.?() != gl.c.GL_NO_ERROR) {
++                _ = cur.slots.pop();
++                sl.drop();
++                return null;
++            }
++            sl.bytes = @as(u64, t.w) * t.h * 4;
++            traceLayerMemory(layer_gl_bytes.fetchAdd(sl.bytes, .monotonic) + sl.bytes);
++            break :s sl;
++        };
++        if (s.sync) |sy| {
++            c.DeleteSync.?(@ptrCast(sy));
++            s.sync = null;
++        }
++        // Up to date with the newest first, on the GPU; without one, all of
++        // it comes from the pixels.
++        const whole = [_]hotty_layers.Rect{.{ .x = 0, .y = 0, .w = t.w, .h = t.h }};
++        var upload: []const hotty_layers.Rect = t.changed;
++        var gpu_copy_bytes: u64 = 0;
++        if (cur.newest) |n| {
++            const copy: []const hotty_layers.Rect = if (s.whole_stale) &whole else s.stale.rects.items;
++            for (copy) |r| {
++                c.CopyImageSubData.?(
++                    n.id,
++                    gl.c.GL_TEXTURE_2D,
++                    0,
++                    @intCast(r.x),
++                    @intCast(r.y),
++                    0,
++                    s.id,
++                    gl.c.GL_TEXTURE_2D,
++                    0,
++                    @intCast(r.x),
++                    @intCast(r.y),
++                    0,
++                    @intCast(r.w),
++                    @intCast(r.h),
++                    1,
++                );
++                gpu_copy_bytes += @as(u64, r.w) * r.h * 4;
++            }
++        } else upload = &whole;
++        s.whole_stale = false;
++        s.stale.rects.clearRetainingCapacity();
++        c.BindTexture.?(gl.c.GL_TEXTURE_2D, s.id);
++        c.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, @intCast(t.w));
++        c.PixelStorei.?(gl.c.GL_UNPACK_ALIGNMENT, 4);
++        var bytes: u64 = 0;
++        for (upload) |r| {
++            if (r.w == 0 or r.h == 0) continue;
++            c.TexSubImage2D.?(
++                gl.c.GL_TEXTURE_2D,
++                0,
++                @intCast(r.x),
++                @intCast(r.y),
++                @intCast(r.w),
++                @intCast(r.h),
++                gl.c.GL_RGBA,
++                gl.c.GL_UNSIGNED_BYTE,
++                t.buffer.data[(@as(usize, r.y) * t.w + r.x) * 4 ..].ptr,
++            );
++            bytes += @as(u64, r.w) * r.h * 4;
++        }
++        c.PixelStorei.?(gl.c.GL_UNPACK_ROW_LENGTH, 0);
++        c.BindTexture.?(gl.c.GL_TEXTURE_2D, 0);
++        if (c.GetError.?() != gl.c.GL_NO_ERROR) {
++            s.whole_stale = true;
++            return null;
++        }
++        for (cur.slots.items) |o| if (o != s) for (upload) |r| o.damaged(r);
++        s.sync = c.FenceSync.?(gl.c.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++        if (s.sync != null) c.Flush.?() else c.Finish.?();
++        cur.newest = s;
++
++        const builder = gdk.GLTextureBuilder.new();
++        defer builder.unref();
++        builder.setContext(ctx);
++        builder.setId(s.id);
++        builder.setWidth(@intCast(t.w));
++        builder.setHeight(@intCast(t.h));
++        builder.setFormat(.r8g8b8a8_premultiplied);
++        builder.setSync(s.sync);
++        s.refs += 1;
++        if (tracing) hotty.trace.emit(
++            "term.layer.upload",
++            start,
++            hotty.trace.now() - start,
++            "\"frame\":{d},\"image\":{d},\"generation\":{d},\"sequence\":{d},\"run\":{d},\"phase\":\"{s}\",\"bytes\":{d},\"gpu_copy_bytes\":{d}",
++            .{ stamp.frame, stamp.image, stamp.generation, stamp.sequence, stamp.run, @tagName(stamp.phase), bytes, gpu_copy_bytes },
++        );
++        return builder.build(&releaseSlot, s);
++    }
++
++    /// Take one immutable group ahead of Wayland placement. A flat layer that
++    /// was never split is still taken by its usual presenter.
++    fn prepareFeedback(self: *Presenter, ls: *hotty_layers.Layers, id: u32) bool {
++        const old = self.layer_textures.getPtr(id);
++        const had_feedback = if (old) |layers| layers.feedback != null else false;
++        const had_flat = if (old) |layers| layers.flat.texture != null else false;
++        const flat_version = if (had_feedback) old.?.flat.version else null;
++        switch (ls.takePresentation(id, flat_version, &self.layer_changed)) {
++            .flat => |flat| {
++                if (!had_feedback) return false;
++                // Retire the split only after the flat answer texture is ready.
++                const t = flat orelse return true;
++                self.replaceFlatTexture(&old.?.flat, t, id);
++                if (old.?.feedback) |*split| split.deinit();
++                old.?.feedback = null;
++                old.?.failure = null;
++                if (self.widget) |widget| widget.queueDraw();
++                return true;
++            },
++            .feedback => |t| {
++                defer t.release();
++                if (t.rejected) return had_feedback or had_flat;
++                const gop = self.layer_textures.getOrPut(std.heap.c_allocator, id) catch {
++                    _ = ls.rejectFeedback(id, t.generation);
++                    return had_feedback or had_flat;
++                };
++                const cur = gop.value_ptr;
++                if (!gop.found_existing) cur.* = .{};
++                if (cur.failure) |failure| {
++                    if (failure.generation == t.generation) {
++                        if (failure.attempts >= FeedbackFailure.max_attempts) {
++                            _ = ls.rejectFeedback(id, t.generation);
++                            return had_feedback or had_flat;
++                        }
++                        if (failure.last_frame) |frame| {
++                            if (frame == self.layerFrame()) return had_feedback or had_flat;
++                        }
++                    }
++                }
++                if (self.installFeedback(cur, t, id)) {
++                    cur.failure = null;
++                    return true;
++                }
++                self.retryFeedback(ls, cur, id, t.generation);
++                return cur.feedback != null or cur.flat.texture != null;
++            },
++        }
++    }
++
++    fn retryFeedback(self: *Presenter, ls: *hotty_layers.Layers, cur: *LayerTextures, id: u32, generation: u64) void {
++        var failure = cur.failure orelse FeedbackFailure{ .generation = generation };
++        if (failure.generation != generation) failure = .{ .generation = generation };
++        const frame = self.layerFrame();
++        failure.last_frame = if (frame >= 0) frame else null;
++        failure.attempts += 1;
++        cur.failure = failure;
++        // A busy slot normally frees after GTK's next frame. Preserve the
++        // last complete scene while waiting for it or for the flat replacement.
++        if (failure.attempts < FeedbackFailure.max_attempts) {
++            if (self.widget) |widget| widget.queueDraw();
++        } else {
++            _ = ls.rejectFeedback(id, generation);
++        }
++    }
++
++    fn installFeedback(self: *Presenter, cur: *LayerTextures, t: hotty_layers.FeedbackSnapshot, id: u32) bool {
++        if (cur.feedback) |*split| if (split.generation == t.generation) {
++            if (t.sequence == split.sequence) return true;
++            var dirty: ?usize = null;
++            const one_run = for (t.runs, &split.runs, 0..) |run, *tex, i| {
++                if ((if (run) |r| r.version else 0) == tex.version) continue;
++                if (dirty != null) break false;
++                dirty = i;
++            } else true;
++            if (one_run) {
++                if (dirty) |i| {
++                    const ctx = self.layerGl() orelse return false;
++                    if (!self.installFeedbackRun(ctx, &split.runs[i], &t.runs[i], .{
++                        .frame = self.layerFrame(),
++                        .image = id,
++                        .generation = t.generation,
++                        .sequence = t.sequence,
++                        .run = @intCast(i),
++                        .phase = .tiles,
++                    })) return false;
++                }
++                split.setPose(t, if (dirty == null) .pose else .tiles);
++                return true;
++            }
++        };
++
++        const ctx = self.layerGl() orelse return false;
++        var next: FeedbackTextures = .{ .generation = t.generation };
++        for (&t.runs, &next.runs, 0..) |*run, *tex, i| {
++            if (!self.installFeedbackRun(ctx, tex, run, .{
++                .frame = self.layerFrame(),
++                .image = id,
++                .generation = t.generation,
++                .sequence = t.sequence,
++                .run = @intCast(i),
++                .phase = .promote,
++            })) {
++                next.deinit();
++                return false;
++            }
++        }
++        next.setPose(t, .promote);
++        if (cur.feedback) |*old| old.deinit();
++        cur.feedback = next;
++        cur.flat.deinit();
++        return true;
++    }
++
++    fn installFeedbackRun(
++        self: *Presenter,
++        ctx: *gdk.GLContext,
++        tex: *LayerTexture,
++        run: *const ?hotty_layers.FeedbackRun,
++        stamp: UploadStamp,
++    ) bool {
++        if (run.*) |*r| {
++            const texture = glLayerTexture(ctx, tex, .{
++                .buffer = r.buffer,
++                .w = r.w,
++                .h = r.h,
++                .version = r.version,
++                .changed = r.changedSince(tex.version),
++                .loops = null,
++            }, self.layer_gl_limit, stamp) orelse return false;
++            installTexture(tex, texture, r.version);
++        } else tex.deinit();
++        return true;
++    }
++
++    fn appendFeedback(
++        self: *Presenter,
++        snap: *gtk.Snapshot,
++        split: *FeedbackTextures,
++        id: u32,
++        x: f32,
++        y: f32,
++        kx: f32,
++        ky: f32,
++        identity: bool,
++    ) void {
++        if (split.runs[0].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
++        if (split.runs[1].texture) |tex| {
++            const clip = split.clip;
++            snap.pushClip(&.{
++                .f_origin = .{
++                    .f_x = x + @as(f32, @floatFromInt(clip.x)) * kx,
++                    .f_y = y + @as(f32, @floatFromInt(clip.y)) * ky,
++                },
++                .f_size = .{
++                    .f_width = @as(f32, @floatFromInt(clip.w)) * kx,
++                    .f_height = @as(f32, @floatFromInt(clip.h)) * ky,
++                },
++            });
++            const move_x = @as(i64, split.origin[0]) + split.offset[0];
++            const move_y = @as(i64, split.origin[1]) + split.offset[1];
++            appendLayer(
++                snap,
++                tex,
++                x + @as(f32, @floatFromInt(move_x)) * kx,
++                y + @as(f32, @floatFromInt(move_y)) * ky,
++                kx,
++                ky,
++                identity,
++            );
++            snap.pop();
++        }
++        if (split.runs[2].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
++        if (split.shown == split.sequence) return;
++        split.shown = split.sequence;
++        if (hotty.trace.on()) hotty.trace.emit(
++            "term.layer.pose",
++            hotty.trace.now(),
++            null,
++            "\"frame\":{d},\"image\":{d},\"generation\":{d},\"sequence\":{d},\"phase\":\"{s}\",\"dx\":{d},\"dy\":{d}",
++            .{ self.layerFrame(), id, split.generation, split.sequence, @tagName(split.phase), split.offset[0], split.offset[1] },
++        );
++    }
++
++    fn appendLayer(snap: *gtk.Snapshot, texture: *gdk.Texture, x: f32, y: f32, kx: f32, ky: f32, identity: bool) void {
++        const bounds: graphene.Rect = .{
++            .f_origin = .{ .f_x = x, .f_y = y },
++            .f_size = .{
++                .f_width = @as(f32, @floatFromInt(texture.getWidth())) * kx,
++                .f_height = @as(f32, @floatFromInt(texture.getHeight())) * ky,
++            },
++        };
++        // A scaled texture goes through an offscreen at fractional scale.
++        if (identity) snap.appendTexture(texture, &bounds) else snap.appendScaledTexture(texture, .nearest, &bounds);
++    }
++
++    /// Lets go of the textures of layers GTK no longer draws.
++    pub fn prune(self: *Presenter, geometry: []const hotty_layers.Geometry, gtk_draws: []const bool) void {
++        var it = self.layer_textures.iterator();
++        while (it.next()) |e| {
++            for (geometry, 0..) |g, i| {
++                if (g.image_id == e.key_ptr.* and (i >= gtk_draws.len or gtk_draws[i])) break;
++            } else {
++                // GL textures go in the layers' context (or none, without GL).
++                if (e.value_ptr.flat.slots.items.len > 0 or e.value_ptr.feedback != null) _ = self.layerGl();
++                e.value_ptr.deinit();
++                self.layer_textures.removeByPtr(e.key_ptr);
++                it = self.layer_textures.iterator();
++            }
++        }
++    }
++
++    fn releaseLayerBuffer(data: ?*anyopaque) callconv(.c) void {
++        const b: *hotty_layers.Buffer = @ptrCast(@alignCast(data.?));
++        b.release();
++    }
++};
+diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
+index 83e88f980..76387ed43 100644
+--- a/src/apprt/gtk/hotty_subsurfaces.zig
++++ b/src/apprt/gtk/hotty_subsurfaces.zig
+@@ -340,7 +340,7 @@ fn notify(ctx: *anyopaque) bool {
+ /// is drawing, and sets `gtk_draws[i]` for each one GTK must draw itself.
+ /// With `allowed` false, GTK draws them all. True if a subsurface shows.
+ /// Main thread, in the render surface's snapshot.
+-pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allowed: bool, gtk_draws: []bool) bool {
++pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allowed: bool, force_gtk: []const bool, gtk_draws: []bool) bool {
+     self.lock();
+     defer self.unlock();
+     for (self.subs.values()) |s| s.seen = false;
+@@ -373,7 +373,9 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
+         } else for (self.drawn.items) |d| {
+             if (d.overlaps(visible)) break true;
+         } else false;
+-        if (!allowed or !own_size or covered or frame.scale120 == 0) {
++        if (!allowed or !own_size or covered or frame.scale120 == 0 or
++            (i < force_gtk.len and force_gtk[i]))
++        {
+             self.hide(s, .gtk);
+             self.drawn.append(alloc, at.meet(whole)) catch {};
+             continue;
+@@ -1313,7 +1315,7 @@ pub const Host = struct {
+     /// places the layers of `geometry` a subsurface can show, in the
+     /// `w`×`h` frame drawn `(ox, oy)` CSS from the widget's top left; GTK
+     /// draws the rest (`gtkDraws`).
+-    pub fn snapshot(self: *Host, store: *hotty_layers.Layers, geometry: []const Geometry, w: u32, h: u32, ox: f32, oy: f32) void {
++    pub fn snapshot(self: *Host, store: *hotty_layers.Layers, geometry: []const Geometry, w: u32, h: u32, ox: f32, oy: f32, force_gtk: []const bool, force_all: bool) void {
+         self.gtk_draws.resize(alloc, geometry.len) catch self.gtk_draws.clearRetainingCapacity();
+         @memset(self.gtk_draws.items, true);
+         if (geometry.len == 0 and self.subs == null) return;
+@@ -1343,7 +1345,7 @@ pub const Host = struct {
+             .scale120 = @intFromFloat(@round(layout.scale * 120)),
+             .clip = clip(widget, ox, oy, layout.scale),
+             .cover = if (self.unsure) &everything else self.cover.items,
+-        }, self.offload_off, self.gtk_draws.items);
++        }, self.offload_off and !force_all, force_gtk, self.gtk_draws.items);
+     }
+ 
+     /// The subsurfaces for `widget`'s window, made the first time. Null
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 514dd164f..c2ae45ee2 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -17,6 +17,11 @@
+ //! taken off together with the frame that follows, so the apprt never shows
+ //! the one without the other.
+ //!
++//! Feedback layers replace a flat image with one group of below, moving,
++//! and above runs. Content changes and poses publish under the same lock.
++//! A presenter takes either the whole group or the flat image that
++//! replaces it in one read.
++//!
+ //! The terminal's lock may be held when this mutex is taken, never the
+ //! other way round; a notifier (`notify_mutex`) takes it, never the other
+ //! way round either.
+@@ -24,6 +29,7 @@
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const global = @import("../global.zig");
++const trace = @import("../termio/hotty.zig").trace;
+ 
+ const alloc = std.heap.c_allocator;
+ 
+@@ -67,10 +73,6 @@ pub const Region = struct {
+             if (self.rects.capacity > 0) self.rects.appendAssumeCapacity(b);
+         };
+     }
+-
+-    fn deinit(self: *Region) void {
+-        self.rects.deinit(alloc);
+-    }
+ };
+ 
+ fn bounds(a: Rect, b: Rect) Rect {
+@@ -88,13 +90,14 @@ pub const Buffer = struct {
+     /// each texture the apprt made of it.
+     refs: std.atomic.Value(u32) = .init(1),
+     /// What changed since its pixels were the newest.
+-    stale: Region = .{},
++    stale: Damage = .{},
++    feedback_bytes: usize = 0,
+ 
+     /// Lets go of a hold (`Layers.take`); the last frees it. Any thread.
+     pub fn release(self: *Buffer) void {
+         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+         alloc.free(self.data);
+-        self.stale.deinit();
++        if (self.feedback_bytes > 0) _ = feedback_resident.fetchSub(self.feedback_bytes, .acq_rel);
+         alloc.destroy(self);
+     }
+ 
+@@ -103,6 +106,338 @@ pub const Buffer = struct {
+     }
+ };
+ 
++/// Borrowed hotty_feedback_update version 1. Pixel pointers are valid only
++/// during the call to Layers.feedback.
++pub const FeedbackUpdate = extern struct {
++    pub const promote: u32 = 1;
++    pub const pose: u32 = 2;
++    pub const tiles: u32 = 3;
++
++    size: usize = @sizeOf(FeedbackUpdate),
++    generation: u64,
++    sequence: u64,
++    kind: u32,
++    clip: Rect,
++    origin_x: i32,
++    origin_y: i32,
++    dx: i32,
++    dy: i32,
++    runs: [3]Pixels,
++    damage: ?[*]const Rect = null,
++    nrects: usize = 0,
++
++    pub const Pixels = extern struct {
++        width: u32 = 0,
++        height: u32 = 0,
++        rgba: ?[*]const u8 = null,
++
++        fn empty(self: Pixels) bool {
++            return self.width == 0 and self.height == 0;
++        }
++
++        fn bytes(self: Pixels) ?[]const u8 {
++            if (self.empty()) return &.{};
++            if (self.width == 0 or self.height == 0) return null;
++            const len = imageBytes(self.width, self.height) orelse return null;
++            if (len > MAX_FEEDBACK_BYTES) return null;
++            return (self.rgba orelse return null)[0..len];
++        }
++    };
++};
++
++// A busy presenter may retain old groups after their store entries go away.
++// This includes those buffers, not just the current groups in one terminal.
++const MAX_FEEDBACK_BYTES = 192 << 20;
++const MAX_FEEDBACK_BUFFERS = 3;
++var feedback_resident: std.atomic.Value(usize) = .init(0);
++var feedback_peak: std.atomic.Value(usize) = .init(0);
++
++fn reserveFeedback(len: usize) ?usize {
++    var used = feedback_resident.load(.acquire);
++    while (true) {
++        if (len > MAX_FEEDBACK_BYTES - used) return null;
++        used = feedback_resident.cmpxchgWeak(used, used + len, .acq_rel, .acquire) orelse return used + len;
++    }
++}
++
++fn allocFeedback(len: usize) ?*Buffer {
++    const resident = reserveFeedback(len) orelse return null;
++    const b = alloc.create(Buffer) catch {
++        _ = feedback_resident.fetchSub(len, .acq_rel);
++        return null;
++    };
++    const data = alloc.alloc(u8, len) catch {
++        _ = feedback_resident.fetchSub(len, .acq_rel);
++        alloc.destroy(b);
++        return null;
++    };
++    b.* = .{ .data = data, .feedback_bytes = len };
++    var peak = feedback_peak.load(.monotonic);
++    while (resident > peak) {
++        peak = feedback_peak.cmpxchgWeak(peak, resident, .monotonic, .monotonic) orelse break;
++    }
++    return b;
++}
++
++fn rowBytes(w: u32) ?usize {
++    return std.math.mul(usize, w, 4) catch null;
++}
++
++fn imageBytes(w: u32, h: u32) ?usize {
++    return std.math.mul(usize, rowBytes(w) orelse return null, h) catch null;
++}
++
++fn within(r: Rect, w: u32, h: u32) bool {
++    return @as(u64, r.x) + r.w <= w and @as(u64, r.y) + r.h <= h;
++}
++
++const Damage = struct {
++    rects: [MAX_RECTS]Rect = undefined,
++    len: usize = 0,
++
++    fn add(self: *Damage, r: Rect) void {
++        if (r.w == 0 or r.h == 0) return;
++        if (self.len == MAX_RECTS) {
++            var enclosing = r;
++            for (self.items()) |old| enclosing = bounds(enclosing, old);
++            self.len = 0;
++            self.rects[0] = enclosing;
++        } else self.rects[self.len] = r;
++        self.len += 1;
++    }
++
++    fn items(self: *const Damage) []const Rect {
++        return self.rects[0..self.len];
++    }
++};
++
++/// The pixels of one ordered run, retained as part of a FeedbackSnapshot.
++pub const FeedbackRun = struct {
++    buffer: *Buffer,
++    w: u32,
++    h: u32,
++    version: u64,
++    previous: u64,
++    damage: Damage,
++    whole: [1]Rect,
++
++    /// What a texture at `version` must upload to reach this snapshot.
++    pub fn changedSince(self: *const FeedbackRun, version: u64) []const Rect {
++        if (version == self.version) return &.{};
++        if (version != 0 and version == self.previous) return self.damage.items();
++        return &self.whole;
++    }
++};
++
++/// An immutable presentation, retained independently of subsequent writes.
++pub const FeedbackSnapshot = struct {
++    generation: u64,
++    sequence: u64,
++    clip: Rect,
++    origin_x: i32,
++    origin_y: i32,
++    dx: i32,
++    dy: i32,
++    /// The presenter has requested a flat frame for this group.
++    rejected: bool,
++    runs: [3]?FeedbackRun,
++
++    pub fn release(self: FeedbackSnapshot) void {
++        for (self.runs) |run| if (run) |r| r.buffer.release();
++    }
++};
++
++const FeedbackBacking = struct {
++    const Slot = struct { buffer: *Buffer, stale: Damage = .{} };
++
++    w: u32,
++    h: u32,
++    slots: [MAX_FEEDBACK_BUFFERS]?Slot = @splat(null),
++    newest: usize = 0,
++    version: u64,
++    previous: u64 = 0,
++    damage: Damage = .{},
++
++    fn create(pixels: FeedbackUpdate.Pixels, bytes: []const u8, version: u64) ?FeedbackBacking {
++        const b = allocFeedback(bytes.len) orelse return null;
++        var self: FeedbackBacking = .{ .w = pixels.width, .h = pixels.height, .version = version };
++        self.slots[0] = .{ .buffer = b };
++        return self;
++    }
++
++    fn deinit(self: *FeedbackBacking) void {
++        for (self.slots) |slot| if (slot) |s| s.buffer.release();
++    }
++
++    fn snapshot(self: *const FeedbackBacking) FeedbackRun {
++        const b = self.slots[self.newest].?.buffer;
++        _ = b.refs.fetchAdd(1, .acq_rel);
++        return .{
++            .buffer = b,
++            .w = self.w,
++            .h = self.h,
++            .version = self.version,
++            .previous = self.previous,
++            .damage = self.damage,
++            .whole = .{.{ .x = 0, .y = 0, .w = self.w, .h = self.h }},
++        };
++    }
++
++    fn copyTiles(self: *FeedbackBacking, pixels: []const u8, rects: []const Rect, version: u64) ?usize {
++        const latest = self.slots[self.newest].?.buffer;
++        const stride = @as(usize, self.w) * 4;
++        var target = self.newest;
++        var copied: usize = 0;
++        var filled = false;
++        if (!latest.free()) {
++            const spare = for (self.slots, 0..) |slot, i| {
++                if (slot) |s| {
++                    if (s.buffer.free()) break i;
++                }
++            } else null;
++            if (spare) |i| {
++                target = i;
++                const slot = &self.slots[i].?;
++                for (slot.stale.items()) |r| {
++                    copy(slot.buffer.data, self.w, latest.data, stride, r);
++                    copied +|= @as(usize, r.w) * r.h * 4;
++                }
++            } else {
++                target = for (self.slots, 0..) |slot, i| {
++                    if (slot == null) break i;
++                } else return null;
++                const next = allocFeedback(pixels.len) orelse return null;
++                self.slots[target] = .{ .buffer = next };
++                @memcpy(next.data, pixels);
++                copied = pixels.len;
++                filled = true;
++            }
++        }
++        const b = &self.slots[target].?;
++        if (!filled) {
++            for (rects) |r| {
++                copy(b.buffer.data, self.w, pixels, stride, r);
++                copied +|= @as(usize, r.w) * r.h * 4;
++            }
++        }
++        b.stale.len = 0;
++        self.damage.len = 0;
++        for (rects) |r| {
++            self.damage.add(r);
++            for (&self.slots, 0..) |*slot, i| {
++                if (i == target) continue;
++                if (slot.*) |*s| s.stale.add(r);
++            }
++        }
++        self.newest = target;
++        self.previous = self.version;
++        self.version = version;
++        return copied;
++    }
++};
++
++const FeedbackScene = struct {
++    generation: u64,
++    sequence: u64,
++    clip: Rect,
++    origin_x: i32,
++    origin_y: i32,
++    dx: i32,
++    dy: i32,
++    taken: u64 = 0,
++    rejected: bool = false,
++    runs: [3]?FeedbackBacking = @splat(null),
++
++    fn promote(update: *const FeedbackUpdate, version: u64) error{ Invalid, OutOfMemory }!FeedbackScene {
++        var self: FeedbackScene = .{
++            .generation = update.generation,
++            .sequence = update.sequence,
++            .clip = update.clip,
++            .origin_x = update.origin_x,
++            .origin_y = update.origin_y,
++            .dx = update.dx,
++            .dy = update.dy,
++        };
++        errdefer self.deinit();
++        var sources: [3][]const u8 = undefined;
++        for (update.runs, &self.runs, &sources) |pixels, *run, *src| {
++            src.* = pixels.bytes() orelse return error.Invalid;
++            if (src.len > 0) run.* = FeedbackBacking.create(pixels, src.*, version) orelse return error.OutOfMemory;
++        }
++        for (&self.runs, sources) |*run, src| {
++            if (run.*) |*backing| @memcpy(backing.slots[0].?.buffer.data, src);
++        }
++        return self;
++    }
++
++    fn deinit(self: *FeedbackScene) void {
++        for (&self.runs) |*run| if (run.*) |*r| r.deinit();
++    }
++
++    fn snapshot(self: *const FeedbackScene) FeedbackSnapshot {
++        var runs: [3]?FeedbackRun = @splat(null);
++        for (&self.runs, &runs) |*run, *out| if (run.*) |*r| {
++            out.* = r.snapshot();
++        };
++        return .{
++            .generation = self.generation,
++            .sequence = self.sequence,
++            .clip = self.clip,
++            .origin_x = self.origin_x,
++            .origin_y = self.origin_y,
++            .dx = self.dx,
++            .dy = self.dy,
++            .rejected = self.rejected,
++            .runs = runs,
++        };
++    }
++
++    fn matches(self: *const FeedbackScene, update: *const FeedbackUpdate) bool {
++        return self.generation == update.generation and self.sequence <= update.sequence and
++            std.meta.eql(self.clip, update.clip) and self.origin_x == update.origin_x and self.origin_y == update.origin_y;
++    }
++
++    fn covers(update: *const FeedbackUpdate, w: u32, h: u32) bool {
++        const x = @as(i64, update.origin_x) + update.dx;
++        const y = @as(i64, update.origin_y) + update.dy;
++        return x <= update.clip.x and y <= update.clip.y and
++            x + w >= @as(i64, update.clip.x) + update.clip.w and
++            y + h >= @as(i64, update.clip.y) + update.clip.h;
++    }
++
++    fn tiles(self: *FeedbackScene, update: *const FeedbackUpdate, version: u64) ?usize {
++        const pixels = update.runs[1];
++        const bytes = pixels.bytes() orelse return null;
++        if (update.nrects == 0) return null;
++        const rects = (update.damage orelse return null)[0..update.nrects];
++        if (bytes.len == 0) {
++            const moving = self.runs[1] orelse return null;
++            for (rects) |r| if (!within(r, moving.w, moving.h)) return null;
++            if (self.runs[1]) |*old| old.deinit();
++            self.runs[1] = null;
++            return 0;
++        }
++        for (rects) |r| if (!within(r, pixels.width, pixels.height)) return null;
++        if (!covers(update, pixels.width, pixels.height)) return null;
++        if (self.runs[1]) |*moving| {
++            if (pixels.width != moving.w or pixels.height != moving.h) return null;
++            return moving.copyTiles(bytes, rects, version);
++        }
++        const next = FeedbackBacking.create(pixels, bytes, version) orelse return null;
++        @memcpy(next.slots[0].?.buffer.data, bytes);
++        self.runs[1] = next;
++        return bytes.len;
++    }
++
++    fn copyBytes(self: *const FeedbackScene) usize {
++        var copied: usize = 0;
++        for (self.runs) |run| if (run) |r| {
++            copied += r.slots[r.newest].?.buffer.data.len;
++        };
++        return copied;
++    }
++};
++
+ /// A surface's infinite animations, held by the layer and by whoever took
+ /// them (`Layers.take`).
+ pub const Loops = struct {
+@@ -194,7 +529,7 @@ const Layer = struct {
+     bufs: std.ArrayListUnmanaged(*Buffer) = .empty,
+     newest: ?*Buffer = null,
+     /// What changed since the apprt last took the pixels.
+-    pending: Region = .{},
++    pending: Damage = .{},
+     /// Stamped at each write from the layers' count (`Layers.stamp`), so
+     /// no two layers' pixels share one: what the apprt took is current
+     /// while its version is this one.
+@@ -212,12 +547,15 @@ const Layer = struct {
+     declined: bool = false,
+     /// The version the apprt last took (`take`).
+     taken: u64 = 0,
++    feedback: ?FeedbackScene = null,
++    /// The last promotion offered, retained even after a decline or answer.
++    feedback_generation: u64 = 0,
+ 
+     fn deinit(self: *Layer) void {
++        self.dropFeedback();
+         if (self.loops) |l| l.release();
+         for (self.bufs.items) |b| b.release();
+         self.bufs.deinit(alloc);
+-        self.pending.deinit();
+     }
+ 
+     /// A buffer to write: one the apprt does not hold, else a new one.
+@@ -239,8 +577,9 @@ const Layer = struct {
+             i += 1;
+         }
+         if (pick) |b| return b;
++        const len = imageBytes(self.w, self.h) orelse return null;
+         const b = alloc.create(Buffer) catch return null;
+-        const data = alloc.alloc(u8, @as(usize, self.w) * self.h * 4) catch {
++        const data = alloc.alloc(u8, len) catch {
+             alloc.destroy(b);
+             return null;
+         };
+@@ -256,23 +595,35 @@ const Layer = struct {
+ 
+     /// Writes `rects` of `frame` (premultiplied, rows `stride` apart), or
+     /// all of it.
+-    fn write(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool, version: u64) bool {
++    fn write(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool, version: u64) ?usize {
+         const whole = [_]Rect{.{ .x = 0, .y = 0, .w = self.w, .h = self.h }};
+         const rs: []const Rect = if (full) &whole else rects;
+-        const b = self.writable() orelse return false;
++        const b = self.writable() orelse return null;
++        var copied: usize = 0;
+         // Up to date first with what changed since it was the newest, unless
+         // all of it is written now.
+         if (!full) if (self.newest) |n| {
+-            for (b.stale.rects.items) |r| copy(b.data, self.w, n.data, self.w * 4, r);
++            for (b.stale.items()) |r| {
++                copy(b.data, self.w, n.data, @as(usize, self.w) * 4, r);
++                copied +|= @as(usize, r.w) * r.h * 4;
++            }
+         };
+-        b.stale.rects.clearRetainingCapacity();
+-        for (rs) |r| copy(b.data, self.w, frame, stride, r);
++        b.stale.len = 0;
++        for (rs) |r| {
++            copy(b.data, self.w, frame, stride, r);
++            copied +|= @as(usize, r.w) * r.h * 4;
++        }
+         for (self.bufs.items) |o| if (o != b) for (rs) |r| o.stale.add(r);
+         for (rs) |r| self.pending.add(r);
+         self.newest = b;
+         self.version = version;
+         if (self.take_off) self.dropLoops();
+-        return true;
++        return copied;
++    }
++
++    fn dropFeedback(self: *Layer) void {
++        if (self.feedback) |*scene| scene.deinit();
++        self.feedback = null;
+     }
+ 
+     fn dropLoops(self: *Layer) void {
+@@ -295,19 +646,33 @@ fn copy(dst: []u8, w: u32, src: []const u8, stride: usize, r: Rect) void {
+     }
+ }
+ 
++pub const Redelivery = struct {
++    name: [:0]u8,
++    feedback: ?FeedbackKey = null,
++
++    const FeedbackKey = struct {
++        image_id: u32,
++        generation: u64,
++    };
++};
++
+ pub const Layers = struct {
+     mutex: std.Io.Mutex = .init,
+     /// Whether the apprt composites: set by it once, before any frame.
+     enabled: std.atomic.Value(bool) = .init(false),
+     /// Whether it plays loops too (`play`): set with `enabled`.
+     plays_loops: std.atomic.Value(bool) = .init(false),
++    /// Set by a presenter that can compose one coherent feedback snapshot.
++    plays_feedback: std.atomic.Value(bool) = .init(false),
++    /// A presenter may further bound a run's dimensions (e.g. GL textures).
++    feedback_texture_limit: std.atomic.Value(u32) = .init(0),
+     /// Whether it plays them only over the layers it says (`setPlayable`).
+     gates_loops: std.atomic.Value(bool) = .init(false),
+     /// Whether it plays fades, or only flipbooks.
+     plays_fades: std.atomic.Value(bool) = .init(true),
+     /// Surfaces (owned names) whose whole frame hotty-blitz is to deliver
+     /// again (`setPlayable`), taken by the terminal's thread (`takeRedelivers`).
+-    redeliver: std.ArrayListUnmanaged([:0]u8) = .empty,
++    redeliver: std.ArrayListUnmanaged(Redelivery) = .empty,
+     /// Wakes the terminal's thread for `redeliver`. Set and called under
+     /// `wake_mutex`, taken under no lock of the store's.
+     waker: ?Waker = null,
+@@ -322,6 +687,8 @@ pub const Layers = struct {
+     notify_mutex: std.Io.Mutex = .init,
+     /// The last version given to a layer's pixels.
+     stamp: u64 = 0,
++    /// New placements cannot accept promotions from any earlier incarnation.
++    feedback_generation: u64 = 0,
+ 
+     pub const Waker = struct {
+         ctx: ?*anyopaque,
+@@ -358,7 +725,11 @@ pub const Layers = struct {
+         self.lock();
+         defer self.unlock();
+         var it = self.layers.valueIterator();
+-        while (it.next()) |l| if (l.version != l.taken) return true;
++        while (it.next()) |l| {
++            if (l.feedback) |scene| {
++                if (scene.sequence != scene.taken) return true;
++            } else if (l.version != l.taken) return true;
++        }
+         return false;
+     }
+ 
+@@ -386,11 +757,39 @@ pub const Layers = struct {
+     pub fn setPlayable(self: *Layers, image_id: u32, playable: bool) void {
+         if (!self.on()) return;
+         if (!self.queueRedeliver(image_id, playable)) return;
++        self.wakeForRedeliver();
++    }
++
++    /// Preserve the last complete group while the host prepares a flat
++    /// frame. A stale report or a duplicate request does not wake the host.
++    pub fn rejectFeedback(self: *Layers, image_id: u32, generation: u64) bool {
++        if (!self.queueFeedbackRedeliver(.{ .image_id = image_id, .generation = generation })) return false;
++        self.wakeForRedeliver();
++        return true;
++    }
++
++    fn wakeForRedeliver(self: *Layers) void {
+         self.wake_mutex.lockUncancelable(global.io());
+         defer self.wake_mutex.unlock(global.io());
+         if (self.waker) |w| w.f(w.ctx);
+     }
+ 
++    fn queueFeedbackRedeliver(self: *Layers, key: Redelivery.FeedbackKey) bool {
++        self.lock();
++        defer self.unlock();
++        var it = self.layers.iterator();
++        while (it.next()) |e| {
++            const l = e.value_ptr;
++            if (l.image_id != key.image_id) continue;
++            const scene = if (l.feedback) |*s| s else return false;
++            if (scene.generation != key.generation or scene.rejected) return false;
++            if (!self.appendRedelivery(e.key_ptr.*, key)) return false;
++            scene.rejected = true;
++            return true;
++        }
++        return false;
++    }
++
+     fn queueRedeliver(self: *Layers, image_id: u32, playable: bool) bool {
+         self.lock();
+         defer self.unlock();
+@@ -403,27 +802,49 @@ pub const Layers = struct {
+             const again = if (playable) l.declined else l.loops != null and !l.take_off;
+             l.declined = false;
+             if (!again) return false;
+-            const name = alloc.dupeSentinel(u8, e.key_ptr.*, 0) catch return false;
+-            self.redeliver.append(alloc, name) catch {
+-                alloc.free(name);
+-                return false;
+-            };
+-            return true;
++            return self.appendRedelivery(e.key_ptr.*, null);
+         }
+         return false;
+     }
+ 
++    fn appendRedelivery(self: *Layers, surface: []const u8, key: ?Redelivery.FeedbackKey) bool {
++        const name = alloc.dupeSentinel(u8, surface, 0) catch return false;
++        self.redeliver.append(alloc, .{ .name = name, .feedback = key }) catch {
++            alloc.free(name);
++            return false;
++        };
++        return true;
++    }
++
+     /// The surfaces whose whole frame is to be delivered again, into
+     /// `out` (emptied first; `freeNames` lets go of them).
+-    pub fn takeRedelivers(self: *Layers, out: *std.ArrayListUnmanaged([:0]u8)) void {
++    pub fn takeRedelivers(self: *Layers, out: *std.ArrayListUnmanaged(Redelivery)) void {
+         freeNames(out);
+         self.lock();
+         defer self.unlock();
+-        std.mem.swap(std.ArrayListUnmanaged([:0]u8), out, &self.redeliver);
++        var i: usize = 0;
++        while (i < self.redeliver.items.len) {
++            const request = self.redeliver.items[i];
++            if (request.feedback) |key| {
++                if (!self.feedbackIsCurrent(request.name, key)) {
++                    alloc.free(self.redeliver.orderedRemove(i).name);
++                    continue;
++                }
++            }
++            i += 1;
++        }
++        std.mem.swap(std.ArrayListUnmanaged(Redelivery), out, &self.redeliver);
+     }
+ 
+-    pub fn freeNames(list: *std.ArrayListUnmanaged([:0]u8)) void {
+-        for (list.items) |n| alloc.free(n);
++    fn feedbackIsCurrent(self: *Layers, name: []const u8, key: Redelivery.FeedbackKey) bool {
++        const l = self.layers.getPtr(name) orelse return false;
++        if (l.image_id != key.image_id) return false;
++        const scene = if (l.feedback) |*s| s else return false;
++        return scene.generation == key.generation;
++    }
++
++    pub fn freeNames(list: *std.ArrayListUnmanaged(Redelivery)) void {
++        for (list.items) |n| alloc.free(n.name);
+         list.clearAndFree(alloc);
+     }
+ 
+@@ -439,24 +860,128 @@ pub const Layers = struct {
+         return self.enabled.load(.acquire);
+     }
+ 
++    pub fn onFeedback(self: *const Layers) bool {
++        return self.on() and self.plays_feedback.load(.acquire);
++    }
++
++    /// Whether this placement currently has a complete retained scene.
++    pub fn hasFeedback(self: *Layers, name: []const u8) bool {
++        if (!self.onFeedback()) return false;
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse return false;
++        return l.feedback != null;
++    }
++
+     /// A frame of surface `name`: true if it is a layer and took it. One
+     /// of another size is taken only whole.
+     pub fn write(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool) bool {
+-        if (!self.on()) return false;
++        if (!self.on() or w == 0 or h == 0) return false;
++        const row = rowBytes(w) orelse return false;
++        if (stride < row) return false;
++        const last_row = std.math.mul(usize, stride, h - 1) catch return false;
++        const len = std.math.add(usize, last_row, row) catch return false;
++        if (frame.len < len) return false;
++        for (rects) |r| if (!within(r, w, h)) return false;
++        const started = trace.now();
++        var copied: ?usize = null;
++        defer if (copied) |n| trace.spanN("term.layer.store_flat_copy", started, n);
+         self.lock();
+         defer self.unlock();
+         const l = self.layers.getPtr(name) orelse return false;
+-        for (rects) |r| if (@as(u64, r.x) + r.w > w or @as(u64, r.y) + r.h > h) return false;
+-        if (l.w != w or l.h != h) {
++        if (l.feedback != null and !full) return false;
++        const stamp = self.stamp + 1;
++        if (l.w == w and l.h == h) {
++            copied = l.write(frame, stride, rects, full, stamp) orelse return false;
++        } else {
+             if (!full) return false;
+-            for (l.bufs.items) |b| b.release();
+-            l.bufs.clearRetainingCapacity();
+-            l.newest = null;
++            var replacement: Layer = .{ .image_id = l.image_id, .w = w, .h = h, .version = stamp };
++            copied = replacement.write(frame, stride, rects, true, stamp) orelse return false;
++            std.mem.swap(std.ArrayListUnmanaged(*Buffer), &l.bufs, &replacement.bufs);
++            std.mem.swap(Damage, &l.pending, &replacement.pending);
++            l.newest = replacement.newest;
+             l.w = w;
+             l.h = h;
++            l.version = stamp;
++            replacement.deinit();
++            if (l.take_off) l.dropLoops();
+         }
+-        self.stamp += 1;
+-        return l.write(frame, stride, rects, full, self.stamp);
++        l.dropFeedback();
++        self.stamp = stamp;
++        return true;
++    }
++
++    /// Installs a complete group or updates its pose and moving tiles. The
++    /// caller notifies after this returns, without holding the store lock.
++    pub fn feedback(self: *Layers, name: []const u8, update: *const FeedbackUpdate) bool {
++        if (!self.onFeedback() or update.size < @sizeOf(FeedbackUpdate)) return false;
++        const started = trace.now();
++        var copied: usize = 0;
++        var accepted = false;
++        defer if (accepted) {
++            trace.spanN("term.layer.store_copy", started, copied);
++            if (update.kind != FeedbackUpdate.pose) {
++                trace.instantN("term.layer.store_bytes", feedback_resident.load(.acquire));
++                trace.instantN("term.layer.store_peak_bytes", feedback_peak.load(.monotonic));
++            }
++        };
++        self.lock();
++        defer self.unlock();
++        if (update.kind == FeedbackUpdate.promote) {
++            self.feedback_generation = @max(self.feedback_generation, update.generation);
++        }
++        const l = self.layers.getPtr(name) orelse return false;
++        if (update.kind == FeedbackUpdate.promote) {
++            if (update.generation <= l.feedback_generation) return false;
++            l.feedback_generation = update.generation;
++        }
++        if (update.generation == 0 or update.sequence == 0 or
++            update.clip.w == 0 or update.clip.h == 0 or !within(update.clip, l.w, l.h)) return false;
++        const limit = self.feedback_texture_limit.load(.acquire);
++        if (limit != 0) for (update.runs) |pixels| {
++            if (pixels.width > limit or pixels.height > limit) return false;
++        };
++        switch (update.kind) {
++            FeedbackUpdate.promote => {
++                if (update.nrects != 0) return false;
++                for ([_]usize{ 0, 2 }) |i| {
++                    const pixels = update.runs[i];
++                    if (pixels.width != 0 and (pixels.width != l.w or pixels.height != l.h)) return false;
++                }
++                const moving = update.runs[1];
++                if (moving.width > 0 and !FeedbackScene.covers(update, moving.width, moving.height)) return false;
++                const stamp = self.stamp + 1;
++                const scene = FeedbackScene.promote(update, stamp) catch return false;
++                copied = scene.copyBytes();
++                l.dropFeedback();
++                l.dropLoops();
++                l.feedback = scene;
++                self.stamp = stamp;
++            },
++            FeedbackUpdate.pose, FeedbackUpdate.tiles => {
++                const scene = if (l.feedback) |*current| current else return false;
++                if (scene.rejected or !scene.matches(update)) return false;
++                if (update.kind == FeedbackUpdate.pose) {
++                    if (update.nrects != 0) return false;
++                    for (update.runs) |pixels| if (!pixels.empty()) return false;
++                    if (update.sequence == scene.sequence) return update.dx == scene.dx and update.dy == scene.dy;
++                    if (scene.runs[1]) |*moving| {
++                        if (!FeedbackScene.covers(update, moving.w, moving.h)) return false;
++                    }
++                } else {
++                    if (update.sequence == scene.sequence or !update.runs[0].empty() or !update.runs[2].empty()) return false;
++                    const stamp = self.stamp + 1;
++                    copied = scene.tiles(update, stamp) orelse return false;
++                    self.stamp = stamp;
++                }
++                scene.sequence = update.sequence;
++                scene.dx = update.dx;
++                scene.dy = update.dy;
++            },
++            else => return false,
++        }
++        accepted = true;
++        return true;
+     }
+ 
+     /// Starts a sync: what `keep` does not name by `endSync` is let go.
+@@ -485,17 +1010,24 @@ pub const Layers = struct {
+             l.loops = null;
+             self.drop(name);
+         }
+-        if (straight.len != @as(usize, w) * h * 4) return;
++        const len = imageBytes(w, h) orelse return;
++        if (w == 0 or h == 0 or straight.len != len) return;
+         const owned = alloc.dupe(u8, name) catch return;
+         self.stamp += 1;
+-        var l: Layer = .{ .image_id = image_id, .w = w, .h = h, .version = self.stamp };
++        var l: Layer = .{
++            .image_id = image_id,
++            .w = w,
++            .h = h,
++            .version = self.stamp,
++            .feedback_generation = self.feedback_generation,
++        };
+         const b = l.writable() orelse {
+             alloc.free(owned);
+             return;
+         };
+         @memcpy(b.data, straight);
+         premultiply(b.data);
+-        b.stale.rects.clearRetainingCapacity();
++        b.stale.len = 0;
+         l.newest = b;
+         l.loops = loops;
+         loops = null;
+@@ -521,6 +1053,10 @@ pub const Layers = struct {
+             loops.release();
+             return false;
+         };
++        if (l.feedback != null) {
++            loops.release();
++            return false;
++        }
+         if (self.gates_loops.load(.acquire) and !l.playable) {
+             l.declined = true;
+             loops.release();
+@@ -631,25 +1167,70 @@ pub const Layers = struct {
+     pub fn take(self: *Layers, image_id: u32, version: u64, changed: *std.ArrayListUnmanaged(Rect)) ?Taken {
+         self.lock();
+         defer self.unlock();
+-        var it = self.layers.valueIterator();
+-        while (it.next()) |l| {
+-            if (l.image_id != image_id) continue;
+-            if (l.version == version) return null;
+-            const b = l.newest orelse return null;
+-            _ = b.refs.fetchAdd(1, .acq_rel);
+-            changed.clearRetainingCapacity();
+-            changed.appendSlice(alloc, l.pending.rects.items) catch {
+-                changed.clearRetainingCapacity();
+-                changed.append(alloc, .{ .x = 0, .y = 0, .w = l.w, .h = l.h }) catch {};
+-            };
+-            l.pending.rects.clearRetainingCapacity();
+-            if (l.loops) |lp| lp.retain();
+-            l.taken = l.version;
+-            return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items, .loops = l.loops };
++        const l = self.forImage(image_id) orelse return null;
++        if (l.feedback != null) return null;
++        return takeFlat(l, version, changed);
++    }
++
++    pub const Presentation = union(enum) {
++        flat: ?Taken,
++        feedback: FeedbackSnapshot,
++    };
++
++    /// GTK reads the group and the flat fallback under the same lock so an
++    /// answer cannot replace one midway through assembling a presentation.
++    pub fn takePresentation(self: *Layers, image_id: u32, flat_version: ?u64, changed: *std.ArrayListUnmanaged(Rect)) Presentation {
++        self.lock();
++        defer self.unlock();
++        const l = self.forImage(image_id) orelse return .{ .flat = null };
++        if (l.feedback) |*scene| {
++            scene.taken = scene.sequence;
++            return .{ .feedback = scene.snapshot() };
+         }
++        return .{ .flat = if (flat_version) |version| takeFlat(l, version, changed) else null };
++    }
++
++    /// Borrow the last complete flat image when a presenter cannot install
++    /// a split and had no local flat texture (for example it was offloaded).
++    /// Does not consume pending damage or acknowledge a presentation.
++    pub fn takeFlatFallback(self: *Layers, image_id: u32) ?Taken {
++        self.lock();
++        defer self.unlock();
++        const l = self.forImage(image_id) orelse return null;
++        const b = l.newest orelse return null;
++        _ = b.refs.fetchAdd(1, .acq_rel);
++        return .{
++            .buffer = b,
++            .w = l.w,
++            .h = l.h,
++            .version = l.version,
++            .changed = &.{},
++            .loops = null,
++        };
++    }
++
++    fn forImage(self: *Layers, image_id: u32) ?*Layer {
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| if (l.image_id == image_id) return l;
+         return null;
+     }
+ 
++    fn takeFlat(l: *Layer, version: u64, changed: *std.ArrayListUnmanaged(Rect)) ?Taken {
++        if (l.version == version) return null;
++        const b = l.newest orelse return null;
++        const whole = [_]Rect{.{ .x = 0, .y = 0, .w = l.w, .h = l.h }};
++        // A consumer may have taken a frame it could not show because its
++        // texture was busy. A retry from that older version needs all pixels.
++        const rects = if (version == 0 or version != l.taken) &whole else l.pending.items();
++        changed.clearRetainingCapacity();
++        changed.appendSlice(alloc, rects) catch return null;
++        _ = b.refs.fetchAdd(1, .acq_rel);
++        l.pending.len = 0;
++        if (l.loops) |lp| lp.retain();
++        l.taken = l.version;
++        return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items, .loops = l.loops };
++    }
++
+     pub fn freeRects(list: *std.ArrayListUnmanaged(Rect)) void {
+         list.deinit(alloc);
+     }
+@@ -786,7 +1367,7 @@ test "a layer the apprt cannot play over refuses loops, and asks again" {
+     const imgs = [_][*]const u8{&img};
+     const at = [_]f64{0};
+     const index = [_]u32{0};
+-    var names: std.ArrayListUnmanaged([:0]u8) = .empty;
++    var names: std.ArrayListUnmanaged(Redelivery) = .empty;
+     defer Layers.freeNames(&names);
+ 
+     // Not playable yet: refused, and asked for again once it is.
+@@ -796,7 +1377,7 @@ test "a layer the apprt cannot play over refuses loops, and asks again" {
+     ls.setPlayable(9, true);
+     ls.takeRedelivers(&names);
+     try std.testing.expectEqual(@as(usize, 1), names.items.len);
+-    try std.testing.expectEqualStrings("s", names.items[0]);
++    try std.testing.expectEqualStrings("s", names.items[0].name);
+ 
+     // Playable: taken. No longer: they come off, with the whole frame.
+     const b = Loops.create(1).?;
+@@ -893,3 +1474,239 @@ test "loops come off with the frame after them" {
+     // Not a layer: not taken.
+     try std.testing.expect(!ls.play("t", Loops.create(0).?));
+ }
++
++test "feedback keeps one presentation through a busy tile update and its flat answer" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    const w = 4;
++    const h = 2;
++    const mw = 6;
++    const mh = 4;
++    const flat: [w * h * 4]u8 = @splat(255);
++    var moving: [mw * mh * 4]u8 = @splat(4);
++    ls.beginSync();
++    ls.keep("s", 7, w, h, &flat);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const prior = ls.takePresentation(7, 0, &changed).flat.?;
++    defer prior.buffer.release();
++
++    const fixed: FeedbackUpdate.Pixels = .{ .width = w, .height = h, .rgba = &flat };
++    var update: FeedbackUpdate = .{
++        .kind = FeedbackUpdate.promote,
++        .generation = 10,
++        .sequence = 1,
++        .clip = .{ .x = 0, .y = 0, .w = w, .h = h },
++        .origin_x = -1,
++        .origin_y = -1,
++        .dx = 0,
++        .dy = 0,
++        .runs = .{ fixed, .{ .width = mw, .height = mh, .rgba = &moving }, fixed },
++    };
++    try std.testing.expect(!ls.feedback("s", &update));
++    ls.plays_feedback.store(true, .release);
++    try std.testing.expect(ls.feedback("s", &update));
++    try std.testing.expect(ls.untaken());
++    const promotion = ls.takePresentation(7, null, &changed).feedback;
++    defer promotion.release();
++    try std.testing.expect(!ls.untaken());
++    try std.testing.expect(ls.take(7, prior.version, &changed) == null);
++
++    update.kind = FeedbackUpdate.pose;
++    update.runs = @splat(.{});
++    update.sequence = 2;
++    update.dx = 1;
++    try std.testing.expect(ls.feedback("s", &update));
++    const posed = ls.takePresentation(7, null, &changed).feedback;
++    defer posed.release();
++    try std.testing.expectEqual(@as(i32, 1), posed.dx);
++    for (promotion.runs, posed.runs) |old, new| {
++        try std.testing.expectEqual(old.?.buffer, new.?.buffer);
++        try std.testing.expectEqual(old.?.version, new.?.version);
++        try std.testing.expectEqual(@as(usize, 0), new.?.changedSince(old.?.version).len);
++    }
++
++    const damage = [_]Rect{.{ .x = 1, .y = 0, .w = 1, .h = 1 }};
++    update.kind = FeedbackUpdate.tiles;
++    update.runs[1] = .{ .width = mw, .height = mh, .rgba = &moving };
++    update.damage = &damage;
++    update.nrects = damage.len;
++    update.sequence = 3;
++    moving[4] = 8;
++    try std.testing.expect(ls.feedback("s", &update));
++    const tiled = ls.takePresentation(7, null, &changed).feedback;
++    defer tiled.release();
++    try std.testing.expectEqual(@as(i32, 1), tiled.dx);
++    try std.testing.expectEqual(posed.runs[0].?.buffer, tiled.runs[0].?.buffer);
++    try std.testing.expectEqual(posed.runs[2].?.buffer, tiled.runs[2].?.buffer);
++    try std.testing.expectEqualSlices(Rect, &damage, tiled.runs[1].?.changedSince(posed.runs[1].?.version));
++    try std.testing.expectEqual(@as(u8, 8), tiled.runs[1].?.buffer.data[4]);
++    try std.testing.expectEqual(@as(u8, 4), posed.runs[1].?.buffer.data[4]);
++    try std.testing.expect(!ls.feedback("s", &update));
++    try std.testing.expect(!ls.untaken());
++
++    update.sequence = 4;
++    update.dx = -1;
++    moving[4] = 12;
++    try std.testing.expect(ls.feedback("s", &update));
++    const latest = ls.takePresentation(7, null, &changed).feedback;
++    defer latest.release();
++    try std.testing.expectEqual(@as(i32, -1), latest.dx);
++    try std.testing.expectEqual(@as(u8, 12), latest.runs[1].?.buffer.data[4]);
++    update.sequence = 5;
++    update.dx = 0;
++    moving[4] = 16;
++    try std.testing.expect(!ls.feedback("s", &update));
++    const held = ls.takePresentation(7, null, &changed).feedback;
++    defer held.release();
++    try std.testing.expectEqual(latest.sequence, held.sequence);
++    try std.testing.expectEqual(latest.dx, held.dx);
++    try std.testing.expectEqual(latest.runs[1].?.buffer, held.runs[1].?.buffer);
++    try std.testing.expect(!ls.write("s", w, h, &flat, w * 4, &damage, false));
++    try std.testing.expect(!ls.write("s", w, h, &flat, std.math.maxInt(usize), &.{}, true));
++    try std.testing.expect(!ls.write("s", w, h, flat[0 .. flat.len - 1], w * 4, &.{}, true));
++    const still_held = ls.takePresentation(7, null, &changed).feedback;
++    defer still_held.release();
++    try std.testing.expectEqual(latest.sequence, still_held.sequence);
++
++    const answer: [w * h * 4]u8 = @splat(40);
++    try std.testing.expect(ls.write("s", w, h, &answer, w * 4, &.{}, true));
++    try std.testing.expect(ls.untaken());
++    try std.testing.expect(ls.takePresentation(7, null, &changed).flat == null);
++    try std.testing.expect(ls.untaken());
++    const shown = ls.takePresentation(7, prior.version, &changed).flat.?;
++    defer shown.buffer.release();
++    try std.testing.expectEqualSlices(u8, &answer, shown.buffer.data);
++    const retry = ls.takePresentation(7, prior.version, &changed).flat.?;
++    defer retry.buffer.release();
++    try std.testing.expectEqual(shown.buffer, retry.buffer);
++    try std.testing.expectEqualSlices(Rect, &.{update.clip}, retry.changed);
++    try std.testing.expectEqual(@as(u8, 12), latest.runs[1].?.buffer.data[4]);
++    try std.testing.expect(!ls.untaken());
++    try std.testing.expect(!ls.feedback("s", &update));
++
++    ls.beginSync();
++    _ = ls.endSync();
++    ls.beginSync();
++    ls.keep("s", 8, w, h, &flat);
++    _ = ls.endSync();
++    update.kind = FeedbackUpdate.promote;
++    update.runs = .{ fixed, .{ .width = mw, .height = mh, .rgba = &moving }, fixed };
++    update.nrects = 0;
++    try std.testing.expect(!ls.feedback("s", &update));
++}
++
++test "feedback rejection wakes once and cannot redeliver a newer group" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    var wakes: usize = 0;
++    ls.setWaker(.{ .ctx = &wakes, .f = &struct {
++        fn wake(ctx: ?*anyopaque) callconv(.c) void {
++            const count: *usize = @ptrCast(@alignCast(ctx.?));
++            count.* += 1;
++        }
++    }.wake });
++    const frame: [4]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("s", 7, 1, 1, &frame);
++    _ = ls.endSync();
++    var update: FeedbackUpdate = .{
++        .kind = FeedbackUpdate.promote,
++        .generation = 1,
++        .sequence = 1,
++        .clip = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
++        .origin_x = 0,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = @splat(.{ .width = 1, .height = 1, .rgba = &frame }),
++    };
++    try std.testing.expect(ls.feedback("s", &update));
++    try std.testing.expect(ls.rejectFeedback(7, 1));
++    try std.testing.expect(!ls.rejectFeedback(7, 1));
++    update.generation = 2;
++    try std.testing.expect(ls.feedback("s", &update));
++    try std.testing.expect(!ls.rejectFeedback(7, 1));
++    var names: std.ArrayListUnmanaged(Redelivery) = .empty;
++    defer Layers.freeNames(&names);
++    ls.takeRedelivers(&names);
++    try std.testing.expectEqual(@as(usize, 0), names.items.len);
++    try std.testing.expect(ls.rejectFeedback(7, 2));
++    ls.takeRedelivers(&names);
++    try std.testing.expectEqual(@as(usize, 1), names.items.len);
++    try std.testing.expectEqualStrings("s", names.items[0].name);
++    try std.testing.expect(!ls.rejectFeedback(7, 2));
++    try std.testing.expectEqual(@as(usize, 2), wakes);
++    update.kind = FeedbackUpdate.pose;
++    update.sequence = 2;
++    update.runs = @splat(.{});
++    try std.testing.expect(!ls.feedback("s", &update));
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const held = ls.takePresentation(7, null, &changed).feedback;
++    defer held.release();
++    try std.testing.expect(held.rejected);
++    try std.testing.expectEqual(@as(u64, 1), held.sequence);
++}
++
++test "feedback promotion leaves the previous group installed when backing allocation fails" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    const w = 3;
++    const h = 2;
++    const pixels: [w * h * 4]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("s", 7, w, h, &pixels);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const run: FeedbackUpdate.Pixels = .{ .width = w, .height = h, .rgba = &pixels };
++    var update: FeedbackUpdate = .{
++        .kind = FeedbackUpdate.promote,
++        .generation = 1,
++        .sequence = 1,
++        .clip = .{ .x = 0, .y = 0, .w = w, .h = h },
++        .origin_x = 0,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = @splat(run),
++    };
++    ls.feedback_texture_limit.store(w - 1, .release);
++    try std.testing.expect(!ls.feedback("s", &update));
++    ls.feedback_texture_limit.store(w, .release);
++    update.generation = 2;
++    try std.testing.expect(ls.feedback("s", &update));
++    const prior = ls.takePresentation(7, null, &changed).feedback;
++    defer prior.release();
++    update.generation = 3;
++    {
++        // Leave budget for one run only. Failing after allocating the first
++        // must release it and publish none of the replacement's runs.
++        const resident = feedback_resident.load(.acquire);
++        const reservation = MAX_FEEDBACK_BYTES - resident - pixels.len;
++        const reserved = reserveFeedback(reservation).?;
++        defer _ = feedback_resident.fetchSub(reservation, .acq_rel);
++        try std.testing.expect(!ls.feedback("s", &update));
++        try std.testing.expectEqual(reserved, feedback_resident.load(.acquire));
++        try std.testing.expect(!ls.untaken());
++        const held = ls.takePresentation(7, null, &changed).feedback;
++        defer held.release();
++        try std.testing.expectEqual(prior.generation, held.generation);
++        for (prior.runs, held.runs) |a, b| try std.testing.expectEqual(a.?.buffer, b.?.buffer);
++    }
++    ls.beginSync();
++    _ = ls.endSync();
++    ls.beginSync();
++    ls.keep("s", 8, w, h, &pixels);
++    _ = ls.endSync();
++    try std.testing.expect(!ls.feedback("s", &update));
++    update.generation = 4;
++    try std.testing.expect(ls.feedback("s", &update));
++}
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index eeb61a53d..d99211a1a 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -724,15 +724,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+ 
+ /// Process output from readdata but the lock is already held.
+ fn processOutputLocked(self: *Termio, buf: []const u8) void {
++    // hottyterm: a complete ready-only batch can acknowledge a retained scene
++    // without waking the terminal renderer or resetting cursor blink.
++    const output = self.terminal_stream.handler.hotty.beginOutput(
++        &self.terminal,
++        if (self.renderer_state.inspector == null and self.terminal_stream.ground()) buf else null,
++    );
++    defer self.terminal_stream.handler.hotty.endOutput(&self.terminal, output);
+     // Schedule a render. We can call this first because we have the lock.
+-    self.terminal_stream.handler.queueRender() catch unreachable;
++    if (!output.quiet) self.terminal_stream.handler.queueRender() catch unreachable;
+ 
+     // Whenever a character is typed, we ensure the cursor is in the
+     // non-blink state so it is rendered if visible. If we're under
+     // HEAVY read load, we don't want to send a ton of these so we
+     // use a timer under the covers
+-    const now = std.Io.Timestamp.now(global.io(), .awake);
+     cursor_reset: {
++        if (output.quiet) break :cursor_reset;
++        const now = std.Io.Timestamp.now(global.io(), .awake);
+         if (self.last_cursor_reset) |last| {
+             if (last.durationTo(now).toMilliseconds() <= 500) {
+                 break :cursor_reset;
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 96fa07ed4..d44e3fd8b 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -48,6 +48,7 @@ const kitty = terminal.kitty;
+ const xev = global.xev;
+ const compat_fd = @import("../lib/compat/fd.zig");
+ const hotty_layers = @import("../renderer/hotty_layers.zig");
++const ready_output = @import("hotty_ready.zig");
+ 
+ const log = std.log.scoped(.hotty);
+ 
+@@ -829,6 +830,8 @@ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+ extern fn hotty_host_set_loops(h: *Host, cb: ?LoopsFn) void;
++const FeedbackFn = *const fn (?*anyopaque, [*:0]const u8, *const hotty_layers.FeedbackUpdate) callconv(.c) bool;
++const SetFeedbackFn = *const fn (*Host, u32, ?FeedbackFn) callconv(.c) bool;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+@@ -1190,6 +1193,8 @@ pub const Hotty = struct {
+     /// for the fingers' velocity as they lift (`liftVelocity`).
+     swipe: ?struct { at: u32, n: usize = 0, recent: [8]struct { at: u32, dx: f64, dy: f64 } = undefined } = null,
+     wheel_took: bool = false,
++    /// This wheel's surface already schedules GTK presentation on publication.
++    wheel_layer: bool = false,
+     wheel_at: i96 = 0,
+     /// The paint thread is handing pending input over: it paints next.
+     taking: bool = false,
+@@ -1265,6 +1270,7 @@ pub const Hotty = struct {
+     layered: bool = false,
+     /// The host hands loops over to the apprt (`playLoops`).
+     loops_on: bool = false,
++    feedback_checked: bool = false,
+     menu_shown: bool = false,
+     /// A paste command waits for the clipboard (`commandPaste`), with its
+     /// key, and since when.
+@@ -1465,10 +1471,10 @@ pub const Hotty = struct {
+             if (self.host_waiters == 0) self.host_cond.broadcast(io);
+             trace.span("term.host.wait", t0);
+             self.takePending();
+-            // The lock went while this waited, as it goes for a full
+-            // mailbox's send (`osc`): the renderer may have drawn
+-            // meanwhile, and whatever is parsed after needs another draw.
+-            self.streamHandler().queueRender() catch {};
++            // The renderer may have drawn while the lock was released.
++            // Ordinary output still needs its redraw after this wait.
++            // A ready-only batch checks screen and placement changes at its end.
++            if (!ready_output.active(self)) self.streamHandler().queueRender() catch {};
+         }
+         return self.host;
+     }
+@@ -1640,6 +1646,7 @@ pub const Hotty = struct {
+         const cfg = self.config(t);
+         self.host = hotty_host_new(&cfg);
+         self.loops_on = false;
++        self.feedback_checked = false;
+         if (self.host) |h| {
+             self.inlet = hotty_host_inlet(h);
+             // The pointer passes through what a surface does not take
+@@ -1692,6 +1699,46 @@ pub const Hotty = struct {
+ 
+     // --- from the stream handler ---------------------------------------------
+ 
++    pub const Output = struct {
++        previous: ?*const anyopaque,
++        quiet: bool,
++        screen: terminal.ScreenSet.Key,
++        image_dirty: u64,
++    };
++
++    /// An exact ready-only batch needs no generic render or blink reset.
++    /// The caller holds the terminal lock and checks parser and inspector state.
++    pub fn beginOutput(self: *Hotty, t: *terminal.Terminal, bytes: ?[]const u8) Output {
++        const quiet = if (bytes) |b| self.isFeedbackReady(t, b) else false;
++        if (quiet) trace.instant("term.feedback.ready_only");
++        return .{
++            .previous = ready_output.begin(if (quiet) self else null),
++            .quiet = quiet,
++            .screen = t.screens.active_key,
++            .image_dirty = t.screens.active.kitty_images.dirty,
++        };
++    }
++
++    pub fn endOutput(self: *Hotty, t: *terminal.Terminal, output: Output) void {
++        ready_output.end(output.previous);
++        if (output.quiet and (self.streamHandler().renderer_state.inspector != null or
++            t.screens.active_key != output.screen or t.screens.active.kitty_images.dirty != output.image_dirty))
++        {
++            self.streamHandler().queueRender() catch {};
++        }
++    }
++
++    fn isFeedbackReady(self: *Hotty, t: *terminal.Terminal, bytes: []const u8) bool {
++        if (!self.layers().onFeedback()) return false;
++        if (self.host == null or self.screen != t.screens.active_key or self.placed.count() != 1 or
++            t.modes.get(.synchronized_output) or self.places.items.len != 0 or self.hides.items.len != 0 or self.removes.items.len != 0 or
++            t.screens.active.kitty_images.placements.count() != 1) return false;
++        const name = ready_output.surface(bytes) orelse return false;
++        const p = self.placed.get(name) orelse return false;
++        return !p.hidden and !p.backdrop and p.z >= 0 and p.screen == self.screen and
++            fate(t, p) == .stays and self.layers().hasFeedback(name);
++    }
++
+     /// The stream handler's `osc_unknown` action: OSC 7279 is ours, and the
+     /// rest stays ignored as upstream ignores it. `handler` is the
+     /// StreamHandler (anytype, because it imports this file).
+@@ -1725,14 +1772,9 @@ pub const Hotty = struct {
+         const fx = self.effects();
+         hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
+         self.apply(t);
+-        // No render to queue: Termio queued one when this output arrived,
+-        // and the renderer draws it once the parse lets go of the lock,
+-        // with what this command changed and what `flush` renders. A
+-        // second would draw the same frame again, and GTK would give it
+-        // a refresh of its own. Only a send can let go of the lock early
+-        // (the mailbox was full), so a draw may run in between: then the
+-        // rest of the parse needs another. (A wait for a paint lets it go
+-        // too: `hostReady` queues that one.)
++        // Termio queues ordinary output before parsing. For a ready-only
++        // batch the frame has its usual wakeup and endOutput checks Kitty
++        // changes. A reply still reaches the writer in either case.
+         try self.sendTaken(handler);
+     }
+ 
+@@ -1742,7 +1784,7 @@ pub const Hotty = struct {
+             // What the handler's (private) messageWriter does.
+             handler.termio_mailbox.send(msg, handler.renderer_state.mutex);
+             handler.termio_messaged = true;
+-            try handler.queueRender();
++            if (!ready_output.active(self)) try handler.queueRender();
+         }
+     }
+ 
+@@ -2438,8 +2480,24 @@ pub const Hotty = struct {
+     /// them over. Before a render, with the host this thread's.
+     fn playLoops(self: *Hotty, h: *Host) void {
+         self.redeliverAsked(h);
+-        if (self.loops_on) return;
+         const ls = self.layers();
++        if (comptime apprt.runtime == apprt.gtk) {
++            if (!self.feedback_checked and ls.onFeedback()) {
++                self.feedback_checked = true;
++                const opt = std.posix.system.getenv("HOTTY_FEEDBACK_LAYERS");
++                if (opt == null or !std.mem.eql(u8, std.mem.span(opt.?), "0")) {
++                    // The pinned library may predate the optional presenter.
++                    const register: ?SetFeedbackFn = @extern(SetFeedbackFn, .{
++                        .name = "hotty_host_set_feedback_layers",
++                        .linkage = .weak,
++                    });
++                    if (register) |set| {
++                        if (set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
++                    }
++                }
++            }
++        }
++        if (self.loops_on) return;
+         if (!ls.on() or !ls.plays_loops.load(.acquire)) return;
+         // The apprt asks for frames again when a layer can no longer play
+         // its loops, or can again (`Layers.setPlayable`).
+@@ -2448,13 +2506,21 @@ pub const Hotty = struct {
+         self.loops_on = true;
+     }
+ 
++    fn onFeedback(ctx: ?*anyopaque, surface: [*:0]const u8, update: *const hotty_layers.FeedbackUpdate) callconv(.c) bool {
++        const sink: *Sink = @ptrCast(@alignCast(ctx.?));
++        if (!sink.layers.feedback(std.mem.span(surface), update)) return false;
++        sink.layered = true;
++        if (trace.on()) trace.emit("term.feedback", trace.now(), null, "\"kind\":{d},\"generation\":{d},\"sequence\":{d},\"dx\":{d},\"dy\":{d}", .{ update.kind, update.generation, update.sequence, update.dx, update.dy });
++        return true;
++    }
++
+     /// The surfaces the apprt asked to have delivered whole again, with
+     /// the host this thread's.
+     fn redeliverAsked(self: *Hotty, h: *Host) void {
+-        var names: std.ArrayListUnmanaged([:0]u8) = .empty;
++        var names: std.ArrayListUnmanaged(hotty_layers.Redelivery) = .empty;
+         defer hotty_layers.Layers.freeNames(&names);
+         self.layers().takeRedelivers(&names);
+-        for (names.items) |n| self.redeliver(h, n.ptr);
++        for (names.items) |n| self.redeliver(h, n.name.ptr);
+     }
+ 
+     /// A surface's infinite animations, offered: its layer plays them from
+@@ -3490,6 +3556,7 @@ pub const Hotty = struct {
+                 return true;
+             }
+         }
++        self.wheel_layer = false;
+         const h = self.hostReady() orelse return false;
+         const fx = self.effects();
+         const target: ?Target = if (self.program_hold) null else self.hit(t, px, py);
+@@ -3503,6 +3570,9 @@ pub const Hotty = struct {
+         here.y = if (target) |tg| tg.y else 0;
+         const took = hotty_host_scroll(h, name, &here, &fx);
+         self.wheel_took = took;
++        if (took) if (target) |tg| {
++            self.wheel_layer = self.layers().hasFeedback(tg.name);
++        };
+         self.inputPaint(t, h);
+         // Scrollbars show as it scrolls, and fade.
+         if (!self.taking) self.schedule(t);
+@@ -3916,12 +3986,14 @@ fn pointerAt(s: *Surface, pos: apprt.CursorPos, mods: input.Mods) bool {
+         const took = hs.pointer(&s.io.terminal, tp.x, tp.y, hostMods(mods));
+         shape = hs.shapeChange(s.io.terminal.mouse_shape, osc8, false);
+         if (hs.previewChange(osc8 and s.config.link_previews != .false, false)) |p| preview = s.alloc.dupeSentinel(u8, p, 0) catch null;
+-        drew = hs.drew;
++        const captured_layer = hs.capture_len > 0 and
++            hs.layers().hasFeedback(hs.capture[0..hs.capture_len]);
++        drew = hs.drew or (took and !captured_layer);
+         hs.drew = false;
+         break :took took;
+     };
+     apply(s, shape, preview);
+-    deliver(s, took or drew);
++    deliver(s, drew);
+     return took;
+ }
+ 
+@@ -5051,11 +5123,13 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+         if (comptime apprt.runtime == apprt.gtk) if (hs.pan == null) break :took false;
+         const sc = scrollOf(hs, s.config.mouse_scroll_multiplier, xoff, yoff, scroll_mods, hostMods(s.mouse.mods));
+         const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
+-        drew = hs.drew;
++        // A retained group wakes GTK from afterPaint. A fallback that
++        // changes the terminal image still requests its draw when published.
++        drew = hs.drew or (took and !hs.wheel_layer);
+         hs.drew = false;
+         break :took took;
+     };
+-    deliver(s, took or drew);
++    deliver(s, drew);
+     return took;
+ }
+ 
+@@ -5384,11 +5458,13 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+             .mods = mods,
+         };
+         const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
+-        drew = hs.drew;
++        // A retained group wakes GTK from afterPaint. A fallback that
++        // changes the terminal image still requests its draw when published.
++        drew = hs.drew or (took and !hs.wheel_layer);
+         hs.drew = false;
+         break :took took;
+     };
+-    deliver(s, took or drew);
++    deliver(s, drew);
+     // The stop goes on to the controllers, which end their own gesture.
+     return took and !stop;
+ }
+@@ -5516,6 +5592,10 @@ fn asksPace(body: []const u8) bool {
+     return false;
+ }
+ 
++test {
++    _ = ready_output;
++}
++
+ test asksPace {
+     try std.testing.expect(asksPace("a=place:s=a:pace=1;"));
+     try std.testing.expect(asksPace("pace=1:a=edit"));
+diff --git a/src/termio/hotty_ready.zig b/src/termio/hotty_ready.zig
+new file mode 100644
+index 000000000..b6367aac6
+--- /dev/null
++++ b/src/termio/hotty_ready.zig
+@@ -0,0 +1,129 @@
++//! Recognize a PTY batch containing only complete, quiet surface answers.
++//! The terminal and hotty parsers still receive every byte of the batch.
++
++const std = @import("std");
++
++const prefix = "\x1b]7279;";
++const max_ack = (1 << 53) - 1;
++const max_ack_digits = 16;
++const max_name = 64;
++const max_control = "a=ready:s=:ack=:q=2;".len + max_ack_digits + max_name;
++
++pub fn surface(bytes: []const u8) ?[]const u8 {
++    var rest = bytes;
++    var target: ?[]const u8 = null;
++    while (rest.len > 0) {
++        if (!std.mem.startsWith(u8, rest, prefix)) return null;
++        rest = rest[prefix.len..];
++        const control = rest[0..@min(rest.len, max_control + 1)];
++        const terminator = std.mem.findAny(u8, control, "\x1b\x07") orelse return null;
++        const name = readySurface(rest[0..terminator]) orelse return null;
++        if (target) |previous| {
++            if (!std.mem.eql(u8, previous, name)) return null;
++        } else target = name;
++        rest = rest[terminator..];
++        if (rest[0] == 0x07) {
++            rest = rest[1..];
++        } else {
++            if (!std.mem.startsWith(u8, rest, "\x1b\\")) return null;
++            rest = rest[2..];
++        }
++    }
++    return target;
++}
++
++fn readySurface(body: []const u8) ?[]const u8 {
++    const control = if (std.mem.endsWith(u8, body, ";")) body[0 .. body.len - 1] else body;
++    var fields = std.mem.splitScalar(u8, control, ':');
++    var action = false;
++    var name: ?[]const u8 = null;
++    var ack = false;
++    var quiet = false;
++    while (fields.next()) |field| {
++        if (std.mem.eql(u8, field, "a=ready")) {
++            if (action) return null;
++            action = true;
++        } else if (std.mem.startsWith(u8, field, "s=")) {
++            const value = field[2..];
++            if (name != null or value.len == 0 or value.len > max_name) return null;
++            for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
++            name = value;
++        } else if (std.mem.startsWith(u8, field, "ack=")) {
++            const value = field[4..];
++            if (ack or value.len == 0 or value.len > max_ack_digits or (value.len > 1 and value[0] == '0')) return null;
++            var n: u64 = 0;
++            for (value) |c| {
++                if (!std.ascii.isDigit(c)) return null;
++                n = n * 10 + c - '0';
++            }
++            if (n > max_ack) return null;
++            ack = true;
++        } else if (std.mem.eql(u8, field, "q=1") or std.mem.eql(u8, field, "q=2")) {
++            if (quiet) return null;
++            quiet = true;
++        } else return null;
++    }
++    return if (action and ack) name else null;
++}
++
++// A mailbox send or host wait can drop the renderer lock mid-parse. The
++// scope applies only to the thread parsing this batch, not another caller
++// that acquires the lock and processes unrelated output meanwhile.
++threadlocal var owner: ?*const anyopaque = null;
++
++pub fn begin(next: ?*const anyopaque) ?*const anyopaque {
++    const previous = owner;
++    owner = next;
++    return previous;
++}
++
++pub fn end(previous: ?*const anyopaque) void {
++    owner = previous;
++}
++
++pub fn active(current: *const anyopaque) bool {
++    return owner == current;
++}
++
++test "ready-only output names just one surface and contains complete OSCs" {
++    const st = "\x1b\\";
++    const a = prefix ++ "a=ready:s=a-b:ack=2:q=1" ++ st;
++    const b = prefix ++ "q=2:ack=9007199254740991:s=a-b:a=ready;\x07";
++    try std.testing.expectEqualStrings("a-b", surface(a ++ b).?);
++    try std.testing.expectEqualStrings("a-b", surface(a).?);
++    try std.testing.expectEqualStrings("a-b", surface(b).?);
++
++    for ([_][]const u8{
++        "",
++        "x" ++ a,
++        a ++ "\r",
++        a ++ "\x1b[?25l",
++        a ++ prefix,
++        a[0 .. a.len - 1],
++        a ++ prefix ++ "a=ready:s=other:ack=3" ++ st,
++        prefix ++ "a=ready:ack=3" ++ st,
++        prefix ++ "a=ready:s=a:ack=3;YQ==" ++ st,
++        prefix ++ "a=delta:s=a:ack=3" ++ st,
++        prefix ++ "a=ready:s=a:ack=3:m=1" ++ st,
++        prefix ++ "a=ready:s=a:ack=3:n=1" ++ st,
++        prefix ++ "a=ready:s=a:ack=3:q=0" ++ st,
++        prefix ++ "a=ready:s=a:ack=3:s=a" ++ st,
++        prefix ++ "a=ready:s=a:ack=03" ++ st,
++        prefix ++ "a=ready:s=a:ack=+3" ++ st,
++        prefix ++ "a=ready:s=a:ack=9007199254740992" ++ st,
++        prefix ++ "a=ready:s=a\n:ack=3" ++ st,
++    }) |bytes| try std.testing.expect(surface(bytes) == null);
++}
++
++test "ready-only output scope is local to the owner and nested batch" {
++    const a: u8 = 0;
++    const b: u8 = 1;
++    const outer = begin(&a);
++    defer end(outer);
++    try std.testing.expect(active(&a));
++    try std.testing.expect(!active(&b));
++    const inner = begin(null);
++    try std.testing.expect(!active(&a));
++    end(inner);
++    try std.testing.expect(active(&a));
++}
