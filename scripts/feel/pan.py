@@ -19,6 +19,8 @@ from blackbox import Fatal, Rig, fixed, ms_clock, now, parse_roi, pct, r2, u32
 # of overlays and clock updates.
 LEVELS = bytes(sum(value >= edge for edge in (52, 94, 135, 174, 215, 243))
                for value in range(256))
+LAYER_KINDS = {1: "promote", 2: "pose", 3: "tiles", 4: "patch-runs"}
+PAINT_RUNS = {-1: "flat", 0: "below", 1: "moving", 2: "above"}
 
 
 class Ink:
@@ -198,13 +200,17 @@ def report(rig, inputs, release):
     return summary
 
 
-def covered_intervals(events):
+def presented_layers(events):
     # These timestamps are compositor presentation times, matched to the
     # frame in which GTK snapped the specific layer generation and pose.
     presented = {v["a"]["frame"]: v["t"] for v in events.get("term.presented", ())}
     poses = [(presented[v["a"]["frame"]], v["a"]) for v in events.get("term.layer.pose", ())
              if v["a"]["frame"] in presented]
-    poses.sort(key=lambda pose: pose[0])
+    return sorted(poses, key=lambda pose: pose[0])
+
+
+def covered_intervals(events):
+    poses = presented_layers(events)
     # Program changes separate the gesture from surrounding document work.
     # Uploads are measured inside these intervals, including unexpected ones.
     barriers = sorted(v["t"] for v in events.get("blitz.handle", ()) if v["a"]["a"] != "ready")
@@ -217,12 +223,119 @@ def covered_intervals(events):
             yield before, after
 
 
+def upload_bytes_by_run(events):
+    phases = {}
+    for event in events:
+        a = event["a"]
+        run = PAINT_RUNS.get(a["run"], a["run"])
+        phases.setdefault(a["phase"], Counter())[run] += a["bytes"]
+    return phases
+
+
+def captured_intervals(poses, covered):
+    # A sampled pose interval can span several adjacent presented frames.
+    segments = []
+    for start, end in covered:
+        if segments and segments[-1][1] == start:
+            segments[-1] = (segments[-1][0], end)
+        else:
+            segments.append((start, end))
+    starts = [start for start, _ in segments]
+    for before, after in zip(poses, poses[1:]):
+        i = bisect_right(starts, before) - 1
+        if i >= 0 and after <= segments[i][1]:
+            yield after - before
+
+
+def document_updates(events, start, end, poses):
+    deltas = sorted(v["t"] for v in events.get("blitz.handle", ()) if v["a"]["a"] == "delta")
+    if not any(start <= t < end for t in deltas):
+        return None
+    stages = sorted((v for v in events.get("term.feedback", ()) if v["a"]["kind"] != 2),
+                    key=lambda v: v["t"])
+    presented = presented_layers(events)
+    wheel_ends = sorted(v["t"] for v in events.get("prog.wheel", ()) if v["a"].get("end"))
+    next_wheel_end = next((t for t in wheel_ends if t >= end), end)
+    details = []
+    windows = []
+    response = []
+    publication = []
+    presentation = []
+    for at, following in zip(deltas, deltas[1:] + [next_wheel_end]):
+        if not start <= at < end:
+            continue
+        until = min(following, next_wheel_end)
+        j = bisect_right(poses, at)
+        next_pose = poses[j] if j < len(poses) else None
+        if next_pose is not None:
+            response.append(next_pose - at)
+        stage = next((v for v in stages if at <= v["t"] < until), None)
+        detail = {
+            "at_ms": milliseconds(at - start),
+            "next_captured_pose_ms": milliseconds(next_pose - at) if next_pose is not None else None,
+        }
+        visible = None
+        if stage is not None:
+            a = stage["a"]
+            delay = stage["t"] - at
+            publication.append(delay)
+            visible = next((t for t, pose in presented if stage["t"] <= t < until
+                            and pose["generation"] == a["generation"]
+                            and pose["sequence"] >= a["sequence"]), None)
+            if visible is not None:
+                presentation.append(visible - at)
+            detail.update(
+                feedback=LAYER_KINDS.get(a["kind"], a["kind"]), generation=a["generation"],
+                sequence=a["sequence"], publication_ms=milliseconds(delay),
+                presentation_ms=milliseconds(visible - at) if visible is not None else None,
+            )
+        details.append(detail)
+        windows.append((at, max(at, next_pose or at, visible or at)))
+    # Include the captured interval crossing a command and all intervals up
+    # to the presentation that first includes the corresponding change.
+    nearby = [after - before for before, after in zip(poses, poses[1:])
+              if any(before < end and start < after for start, end in windows)]
+    return {
+        "count": len(details),
+        "next_captured_pose": spread(response),
+        "feedback_publications": len(publication), "feedback_publication": spread(publication),
+        "feedback_presentations": len(presentation), "feedback_presentation": spread(presentation),
+        "nearby_pose_intervals": len(nearby), "nearby_pose_interval": spread(nearby),
+        "longest_nearby_interval_ms": milliseconds(max(nearby)) if nearby else None,
+        "updates": details,
+    }
+
+
+def release_presentation(events, end):
+    wheel_ends = sorted(v["t"] for v in events.get("prog.wheel", ()) if v["a"].get("end") and v["t"] >= end)
+    retained = presented_layers(events)
+    if not wheel_ends:
+        return None
+    last_retained = retained[-1][0] if retained else None
+    wheel_end = wheel_ends[0]
+    presented = {v["a"]["frame"]: v["t"] for v in events.get("term.presented", ())}
+    flat_uploads = [v for v in events.get("term.layer.upload", ()) if v["a"]["phase"] == "flat"]
+    flats = sorted(presented[v["a"]["frame"]] for v in flat_uploads if v["a"]["frame"] in presented)
+    # The terminal can submit the full frame before the application sees wheelend.
+    settled = next((t for t in flats if last_retained is not None and t > max(end, last_retained)), None)
+    after_wheelend = next((t for t in flats if t >= wheel_end), None)
+    submitted = min((v["t"] for v in flat_uploads if v["t"] >= end), default=None)
+    return {
+        "wheelend_ms": milliseconds(wheel_end - end),
+        "last_retained_frame_ms": milliseconds(last_retained - end) if last_retained is not None else None,
+        "first_flat_upload_ms": milliseconds(submitted - end) if submitted is not None else None,
+        "first_flat_after_retained_ms": milliseconds(settled - end) if settled is not None else None,
+        "first_flat_after_wheelend_ms": milliseconds(after_wheelend - wheel_end) if after_wheelend is not None else None,
+    }
+
+
 def summarize(round_dir):
     with (round_dir / "pan.jsonl").open() as stream:
         summary = next(record["summary"] for line in stream if "summary" in (record := json.loads(line)))
     start, end = summary["window_ns"]
     events = {}
     release_events = Counter()
+    release_records = {}
     wheel_ends = 0
     peak_gl = None
     peak_store = None
@@ -244,6 +357,7 @@ def summarize(round_dir):
                     events.setdefault(event["n"], []).append(event)
                 elif end <= event.get("t", 0) <= release_end:
                     release_events[event["n"]] += 1
+                    release_records.setdefault(event["n"], []).append(event)
                     if event["n"] == "prog.wheel" and event.get("a", {}).get("end"):
                         wheel_ends += 1
 
@@ -270,9 +384,9 @@ def summarize(round_dir):
         uploads_by_phase[args.get("phase", "unknown")] += args.get("bytes", 0)
     store = counter("term.layer.store_copy", "n")
     store_flat = counter("term.layer.store_flat_copy", "n")
-    phases = {1: "promote", 2: "pose", 3: "tiles"}
     covered = list(covered_intervals(events))
     covered_starts = [a for a, _ in covered]
+    poses = sorted(v["t"] for v in events.get("rig.pan.pose", ()))
 
     def in_covered(name):
         for event in events.get(name, ()):
@@ -297,13 +411,14 @@ def summarize(round_dir):
         "terminal_lock_total_ms": milliseconds(sum(durations("term.lock"))),
         "blitz_resolves": len(events.get("blitz.resolve", ())),
         "blitz_paints": len(events.get("blitz.paint", ())),
-        "producer_events": dict(Counter(phases.get(kind, kind) for kind in counter("term.feedback", "kind"))),
+        "producer_events": dict(Counter(LAYER_KINDS.get(kind, kind) for kind in counter("term.feedback", "kind"))),
         "presenter_events": dict(Counter(counter("term.layer.pose", "phase"))),
         "store_copy_bytes": sum(store + store_flat) if store or store_flat else None,
         "store_flat_copy_bytes": sum(store_flat) if store_flat else None,
         "store_feedback_copy_bytes": sum(store) if store else None,
         "gl_upload_bytes": sum(uploads) if uploads else None,
         "gl_upload_bytes_by_phase": dict(uploads_by_phase),
+        "gl_upload_bytes_by_phase_and_run": upload_bytes_by_run(events.get("term.layer.upload", ())),
         "gl_upload_bytes_per_pose": sum(uploads) / display if uploads else None,
         "gl_gpu_copy_bytes": sum(gpu_copies) if gpu_copies else None,
         "peak_gl_resident_bytes": peak_gl,
@@ -315,13 +430,27 @@ def summarize(round_dir):
         "term.layer.store_copy", "term.layer.store_flat_copy", "term.layer.upload", "term.layer.pose",
     )}
     summary["release_wheelends"] = wheel_ends
+    summary["release_gl_upload_bytes_by_phase_and_run"] = upload_bytes_by_run(
+        release_records.get("term.layer.upload", ()))
+    timing_events = {name: [*events.get(name, ()), *release_records.get(name, ())]
+                     for name in ("blitz.handle", "prog.wheel", "term.feedback", "term.layer.pose",
+                                  "term.layer.upload", "term.presented")}
+    updates = document_updates(timing_events, start, end, poses)
+    if updates:
+        summary["document_update_timing"] = updates
+    release = release_presentation(timing_events, end)
+    if release:
+        summary["release_presentation"] = release
     if covered:
         covered_uploads = Counter()
         for event in in_covered("term.layer.upload"):
             covered_uploads[event["a"]["phase"]] += event["a"]["bytes"]
+        shown = list(captured_intervals(poses, covered))
         summary["covered_motion"] = {
             "intervals": len(covered),
             "wall_ms": milliseconds(sum(b - a for a, b in covered)),
+            "captured_pose_intervals": len(shown),
+            "captured_pose_interval": spread(shown),
             "blitz_resolves": sum(1 for _ in in_covered("blitz.resolve")),
             "blitz_paints": sum(1 for _ in in_covered("blitz.paint")),
             "terminal_draw_entries": sum(1 for _ in in_covered("term.draw")),
