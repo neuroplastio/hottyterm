@@ -175,8 +175,10 @@ jobs:
           cp hotty-blitz/main/target/release/libhotty_blitz.so dist/hottyterm/lib/
           # shellcheck disable=SC2016 # the loader's $ORIGIN, not the shell's
           rpath='$ORIGIN/../lib'
-          patchelf --set-rpath "$rpath" dist/hottyterm/bin/hottyterm
-          test "$(patchelf --print-rpath dist/hottyterm/bin/hottyterm)" = "$rpath"
+          for exe in hottyterm hottyterm-shot; do
+            patchelf --set-rpath "$rpath" "dist/hottyterm/bin/$exe"
+            test "$(patchelf --print-rpath "dist/hottyterm/bin/$exe")" = "$rpath"
+          done
           cp hottyterm/main/LICENSE dist/hottyterm/LICENSE
           python3 hottyterm/main/scripts/notices.py --platform linux-x86_64 \
             --target x86_64-unknown-linux-gnu --fork hottyterm/ghostty --blitz hotty-blitz/main \

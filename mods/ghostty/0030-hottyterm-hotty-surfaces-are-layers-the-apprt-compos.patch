@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 30/47] hottyterm: hotty surfaces are layers the apprt
+Subject: [PATCH 30/48] hottyterm: hotty surfaces are layers the apprt
  composites
 
 This is, in order:
@@ -66,7 +66,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/renderer/hotty_layers.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 75cb860bc..7e0554b49 100644
+index 75cb860b..7e0554b4 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -860,6 +860,7 @@ pub fn deinit(self: *Surface) void {
@@ -78,7 +78,7 @@ index 75cb860bc..7e0554b49 100644
      self.io.deinit();
  
 diff --git a/src/renderer.zig b/src/renderer.zig
-index b5ba2c3ef..c05040119 100644
+index b5ba2c3e..c0504011 100644
 --- a/src/renderer.zig
 +++ b/src/renderer.zig
 @@ -66,4 +66,5 @@ test {
@@ -88,7 +88,7 @@ index b5ba2c3ef..c05040119 100644
 +    _ = @import("renderer/hotty_layers.zig"); // hottyterm
  }
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index c2cfbf4ef..2fe1cc8e1 100644
+index c2cfbf4e..2fe1cc8e 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -43,6 +43,10 @@ hotty_hold: bool = false,
@@ -103,7 +103,7 @@ index c2cfbf4ef..2fe1cc8e1 100644
  /// frame where the view is, so that what plays out of view stops.
  hotty: ?*@import("../termio/hotty.zig").Hotty = null,
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 962113d37..81885b5d7 100644
+index 962113d3..81885b5d 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -4,6 +4,7 @@ const global = @import("../global.zig");
@@ -229,7 +229,7 @@ index 962113d37..81885b5d7 100644
              try self.uploadBackgroundImage();
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
 new file mode 100644
-index 000000000..5fbb5f391
+index 00000000..5fbb5f39
 --- /dev/null
 +++ b/src/renderer/hotty_layers.zig
 @@ -0,0 +1,743 @@
@@ -977,7 +977,7 @@ index 000000000..5fbb5f391
 +    try std.testing.expect(!ls.play("t", Loops.create(0).?));
 +}
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index 362d67b22..9435cfd92 100644
+index 362d67b2..9435cfd9 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -10,6 +10,7 @@ const GraphicsAPI = Renderer.API;
@@ -1062,7 +1062,7 @@ index 362d67b22..9435cfd92 100644
  
  /// Image identifier used to store and lookup images.
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index ed75a327f..77cc5b518 100644
+index ed75a327..77cc5b51 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -47,6 +47,7 @@ const StreamHandler = @import("stream_handler.zig").StreamHandler;

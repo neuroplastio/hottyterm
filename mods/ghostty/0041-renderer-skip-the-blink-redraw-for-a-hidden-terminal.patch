@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 01:42:14 +0100
-Subject: [PATCH 41/47] renderer: skip the blink redraw for a hidden terminal
+Subject: [PATCH 41/48] renderer: skip the blink redraw for a hidden terminal
  cursor
 
 Keep the blink phase and timer. Rebuilding the terminal grid when DECTCEM hides the cursor has no visible effect. Three lines added in the upstream render thread.
@@ -10,7 +10,7 @@ Keep the blink phase and timer. Rebuilding the terminal grid when DECTCEM hides 
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/src/renderer/Thread.zig b/src/renderer/Thread.zig
-index 19d43f514..b5475c819 100644
+index 19d43f51..b5475c81 100644
 --- a/src/renderer/Thread.zig
 +++ b/src/renderer/Thread.zig
 @@ -674,7 +674,9 @@ fn cursorTimerCallback(

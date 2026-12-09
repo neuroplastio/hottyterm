@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 07/47] gtk: a touch taps and scrolls where the finger touched
+Subject: [PATCH 07/48] gtk: a touch taps and scrolls where the finger touched
 
 GTK moves no pointer for a touch, so the cursor stayed where the mouse
 last was: a touch drag scrolled there (the HOTTY document under the mouse,
@@ -18,7 +18,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 224619dfb..d4eea3d29 100644
+index 224619df..d4eea3d2 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -692,6 +692,10 @@ pub const Surface = extern struct {

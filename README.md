@@ -456,12 +456,24 @@ them), and [hotty](https://github.com/neuroplastio/hotty) for the examples.
 mise install
 make build                    # sets up ../ghostty, builds hotty-blitz and the fork
 scripts/run.sh -e python3 ../../hotty/main/examples/dash.py
-make check                    # mods described, patches apply, build, smoke test
+make check                    # mods described, patches apply, build, smoke and +shot tests
 scripts/perf.sh               # what dash.py costs, per thread (docs/performance.md)
 ```
 
 The binary is `../ghostty/zig-out/bin/hottyterm`. Its application id is its own,
 so it runs next to an installed Ghostty.
+
+On Linux the build also makes `hottyterm-shot`, a headless runtime with no GTK:
+`hottyterm +shot` writes what a window would show as PNG, with no display.
+
+```sh
+hottyterm +shot --size 80x24 -o card.png -e python3 examples/card.py
+hottyterm +shot --size 120x40 --json - < frame.bin             # bytes on stdin
+hottyterm +shot --size 80x24 --shots 3 --dir out -e prog      # at each \e[?2026l
+```
+
+A shot waits until the output so far is painted, the end of input too, and
+`hottyterm +shot --help` (exit 0) is how a caller tells it is there.
 
 A local build always builds hotty-blitz at the commit in `hotty-blitz-ref`,
 which CI and every release build, never a checkout as it is. `scripts/build.sh`

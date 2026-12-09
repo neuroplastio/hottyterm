@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 28/47] renderer: a frame whose cells did not change does not
+Subject: [PATCH 28/48] renderer: a frame whose cells did not change does not
  sync them
 
 Each frame in flight copied every background and text cell to its GPU
@@ -19,7 +19,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 17 insertions(+), 2 deletions(-)
 
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 685a04308..72cbcfffd 100644
+index 685a0430..72cbcfff 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -180,6 +180,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {

@@ -60,4 +60,13 @@ LABEL="$("$HERE/scripts/versions.sh" "$BLITZ" | sed -n 's/^label=//p')"
 cd "$HERE"
 HOTTY_BLITZ_LIB="$BLITZ/target/release" HOTTYTERM_LABEL="$LABEL" PATH="$BIN:$PATH" \
   mise exec -- sh -c 'cd "$1"; shift; exec zig build "$@"' hottyterm-build "$FORK" -Doptimize="$OPT" "$@"
-echo "built $FORK/zig-out/bin/hottyterm against hotty-blitz $(git -C "$BLITZ" rev-parse --short=7 HEAD) in $BLITZ"
+
+# 4. On Linux, hottyterm-shot, the headless runtime `hottyterm +shot` runs
+# (mods/ghostty/shot.md): the same fork with no GTK, next to hottyterm.
+if [ "$(uname -s)" = Linux ]; then
+  HOTTY_BLITZ_LIB="$BLITZ/target/release" HOTTYTERM_LABEL="$LABEL" PATH="$BIN:$PATH" \
+    mise exec -- sh -c 'cd "$1"; shift; exec zig build "$@"' hottyterm-build "$FORK" -Doptimize="$OPT" "$@" \
+    -Dapp-runtime=none -Dhottyterm-headless=true -p .zig-cache/shot
+  cp "$FORK/.zig-cache/shot/bin/hottyterm-shot" "$FORK/zig-out/bin/hottyterm-shot"
+fi
+echo "built $FORK/zig-out/bin/hottyterm (and hottyterm-shot on Linux) against hotty-blitz $(git -C "$BLITZ" rev-parse --short=7 HEAD) in $BLITZ"

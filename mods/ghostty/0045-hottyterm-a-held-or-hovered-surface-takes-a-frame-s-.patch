@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sat, 5 Dec 2026 22:13:41 +0100
-Subject: [PATCH 45/47] hottyterm: a held or hovered surface takes a frame's
+Subject: [PATCH 45/48] hottyterm: a held or hovered surface takes a frame's
  merged motions as one
 
 GTK merges a frame's pointer motions into one event and keeps the rest in
@@ -23,7 +23,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 101 insertions(+), 14 deletions(-)
 
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 130ab45eb..87e6e0cc2 100644
+index 130ab45e..87e6e0cc 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -3117,7 +3117,7 @@ pub const Surface = extern struct {
@@ -45,7 +45,7 @@ index 130ab45eb..87e6e0cc2 100644
          // If we don't have focus, and we want it, grab it.
          if (priv.config) |config| {
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index bf387dc90..2c76a59a7 100644
+index bf387dc9..2c76a59a 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -719,6 +719,25 @@ pub const Stamp = struct { time: u32 = 0, pressure: f32 = -1 };

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 2 Dec 2026 16:00:12 +0100
-Subject: [PATCH 37/47] hottyterm: hotty 0.11: a held key's repeats, held
+Subject: [PATCH 37/48] hottyterm: hotty 0.11: a held key's repeats, held
  events before typed bytes, modifiers for move
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -24,7 +24,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 83 insertions(+), 11 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 7e0554b49..2c8f4f5eb 100644
+index 7e0554b4..2c8f4f5e 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -923,6 +923,7 @@ fn queueIo(
@@ -36,7 +36,7 @@ index 7e0554b49..2c8f4f5eb 100644
  }
  
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 5a8bcdb1e..0cc060901 100644
+index 5a8bcdb1..0cc06090 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -703,6 +703,10 @@ pub const Input = extern struct {

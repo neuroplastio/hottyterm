@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 01:42:36 +0100
-Subject: [PATCH 42/47] gtk: present a held canvas from three retained paint
+Subject: [PATCH 42/48] gtk: present a held canvas from three retained paint
  runs
 
 Negotiate the optional feedback callback, retain versioned buffers and atomically present tile or pose updates. Keep the prior presentation during a busy GL upload and request a full frame after repeated failures. Covered wheel input and its ready-only acknowledgments bypass the terminal grid renderer. The existing upstream GTK render widget gains 35 lines while its texture code moves into a hotty module. The upstream Termio parser gains 10 lines to scope redundant redraws.
@@ -18,7 +18,7 @@ Negotiate the optional feedback callback, retain versioned buffers and atomicall
  create mode 100644 src/termio/hotty_ready.zig
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index b1be1b043..90a662f62 100644
+index b1be1b04..90a662f6 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -5,7 +5,6 @@ const glib = @import("glib");
@@ -396,7 +396,7 @@ index b1be1b043..90a662f62 100644
  
 diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
 new file mode 100644
-index 000000000..511a07d0c
+index 00000000..511a07d0
 --- /dev/null
 +++ b/src/apprt/gtk/hotty_gl_layers.zig
 @@ -0,0 +1,660 @@
@@ -1061,7 +1061,7 @@ index 000000000..511a07d0c
 +    }
 +};
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
-index 83e88f980..76387ed43 100644
+index 83e88f98..76387ed4 100644
 --- a/src/apprt/gtk/hotty_subsurfaces.zig
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
 @@ -340,7 +340,7 @@ fn notify(ctx: *anyopaque) bool {
@@ -1103,7 +1103,7 @@ index 83e88f980..76387ed43 100644
  
      /// The subsurfaces for `widget`'s window, made the first time. Null
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
-index 514dd164f..c2ae45ee2 100644
+index 514dd164..c2ae45ee 100644
 --- a/src/renderer/hotty_layers.zig
 +++ b/src/renderer/hotty_layers.zig
 @@ -17,6 +17,11 @@
@@ -2250,7 +2250,7 @@ index 514dd164f..c2ae45ee2 100644
 +    try std.testing.expect(ls.feedback("s", &update));
 +}
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index eeb61a53d..d99211a1a 100644
+index eeb61a53..d99211a1 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -724,15 +724,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
@@ -2280,7 +2280,7 @@ index eeb61a53d..d99211a1a 100644
              if (last.durationTo(now).toMilliseconds() <= 500) {
                  break :cursor_reset;
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 96fa07ed4..d44e3fd8b 100644
+index 96fa07ed..d44e3fd8 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -48,6 +48,7 @@ const kitty = terminal.kitty;
@@ -2544,7 +2544,7 @@ index 96fa07ed4..d44e3fd8b 100644
      try std.testing.expect(asksPace("pace=1:a=edit"));
 diff --git a/src/termio/hotty_ready.zig b/src/termio/hotty_ready.zig
 new file mode 100644
-index 000000000..b6367aac6
+index 00000000..b6367aac
 --- /dev/null
 +++ b/src/termio/hotty_ready.zig
 @@ -0,0 +1,129 @@

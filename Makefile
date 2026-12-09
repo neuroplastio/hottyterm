@@ -1,9 +1,9 @@
 # hottyterm: the Ghostty fork is ../ghostty (scripts/fork.sh); hotty-blitz is
 # the commit in hotty-blitz-ref, built in a work dir of its own (scripts/build.sh;
 # HOTTY_BLITZ_DIR=<path> builds a live checkout instead, loudly).
-.PHONY: check mods fork apply brand build debug smoke notices canary export pin-blitz
+.PHONY: check mods fork apply brand build debug smoke shot-test notices canary export pin-blitz
 
-check: mods apply build smoke   ## the gate
+check: mods apply build smoke shot-test   ## the gate
 
 mods:   ## mods/ as gov P-7 has it: every patch described, and base is ghostty-ref
 	@python3 scripts/mods.py check
@@ -32,6 +32,9 @@ notices:   ## the third-party notices of this machine's build, to out/
 
 smoke:   ## a surface renders natively, on a private headless display
 	@scripts/smoke.sh
+
+shot-test:   ## hottyterm +shot takes the pictures its help promises, with no display
+	@scripts/shot-test.sh
 
 canary: fork   ## do the patches still apply to upstream's latest main?
 	@scripts/canary.sh

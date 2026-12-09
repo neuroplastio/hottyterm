@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 10:31:13 +0100
-Subject: [PATCH 47/47] hottyterm: a surface's finger moves during a paint go
+Subject: [PATCH 47/48] hottyterm: a surface's finger moves during a paint go
  to the paint thread
 
 Only a finger that panned a surface had its moves handed over by the
@@ -22,7 +22,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 41 insertions(+), 19 deletions(-)
 
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index fa31afa60..b59b5fb2b 100644
+index fa31afa6..b59b5fb2 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -1057,10 +1057,11 @@ const Finger = struct {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 26/47] hottyterm: other buttons, edge wheels and edit-command
+Subject: [PATCH 26/48] hottyterm: other buttons, edge wheels and edit-command
  keys go through Blitz
 
 This is, in order:
@@ -44,7 +44,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  9 files changed, 622 insertions(+), 266 deletions(-)
 
 diff --git a/include/ghostty.h b/include/ghostty.h
-index 49fe08b33..46fe2cf68 100644
+index 49fe08b3..46fe2cf6 100644
 --- a/include/ghostty.h
 +++ b/include/ghostty.h
 @@ -1239,6 +1239,9 @@ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
@@ -58,7 +58,7 @@ index 49fe08b33..46fe2cf68 100644
                                                double,
                                                double,
 diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
-index 9d700ff61..ed64cab3f 100644
+index 9d700ff6..ed64cab3 100644
 --- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 +++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 @@ -204,6 +204,7 @@ extension Ghostty {
@@ -127,7 +127,7 @@ index 9d700ff61..ed64cab3f 100644
                  return nil
              }
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 891cce6f5..75cb860bc 100644
+index 891cce6f..75cb860b 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -4003,6 +4003,16 @@ pub fn mouseButtonCallback(
@@ -200,7 +200,7 @@ index 891cce6f5..75cb860bc 100644
      loc: apprt.Clipboard,
      req: apprt.ClipboardRequest,
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 5197f7fe6..0b326d1cf 100644
+index 5197f7fe..0b326d1c 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
 @@ -2185,6 +2185,12 @@ pub const CAPI = struct {
@@ -217,7 +217,7 @@ index 5197f7fe6..0b326d1cf 100644
      export fn ghostty_surface_mouse_pos(
          surface: *Surface,
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 6c862079b..01b9a8960 100644
+index 6c862079..01b9a896 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -761,6 +761,7 @@ pub const Surface = extern struct {
@@ -362,7 +362,7 @@ index 6c862079b..01b9a8960 100644
              class.bindTemplateCallback("mouse_up", &gcMouseUp);
              class.bindTemplateCallback("mouse_motion", &ecMouseMotion);
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index 2f9d94db2..e83853278 100644
+index 2f9d94db..e8385327 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
 @@ -73,6 +73,11 @@ Overlay terminal_page {
@@ -378,7 +378,7 @@ index 2f9d94db2..e83853278 100644
        pressed => $mouse_down();
        released => $mouse_up();
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 17f31be4f..eeb61a53d 100644
+index 17f31be4..eeb61a53 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -269,6 +269,8 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
@@ -391,7 +391,7 @@ index 17f31be4f..eeb61a53d 100644
      };
  
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index f4fb1d87c..e20d1a4f0 100644
+index f4fb1d87..e20d1a4f 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -692,12 +692,14 @@ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
@@ -1371,7 +1371,7 @@ index f4fb1d87c..e20d1a4f0 100644
  /// `csi:`, `esc:`, `cursor_key`) goes to the surface holding the keyboard
  /// first, as the keys the program would read in it (SPEC §10.4). Ghostty's
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index e96fc429e..a1e6919c3 100644
+index e96fc429..a1e6919c 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -785,38 +785,38 @@ pub const StreamHandler = struct {

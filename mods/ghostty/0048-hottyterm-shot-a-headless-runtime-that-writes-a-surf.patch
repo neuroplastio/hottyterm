@@ -1,0 +1,1274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 9 Dec 2026 22:57:14 +0100
+Subject: [PATCH 48/48] hottyterm: +shot, a headless runtime that writes a
+ surface as PNG
+
+`hottyterm +shot --size COLSxROWS (-e PROGRAM... | --replay FILE | -)`
+runs a program, or feeds terminal bytes, in one surface with no window and
+writes what a window would show as PNG. The runtime is a second build of
+the same tree, `-Dapp-runtime=none -Dhottyterm-headless=true`, installed as
+hottyterm-shot; `+shot` in the app execs it.
+
+The renderer draws as it does for a window, on its surfaceless EGL device,
+with CPU frames read back into memory. A shot is taken when the program
+exits or the input ends (default), after an idle time, or at each match of
+a byte sequence (`--on`, default the end of a synchronized update), where
+the read thread stops parsing until the shot is written. Every shot waits
+for the stream to settle: no synchronized update open, no hotty paint in
+flight or asked for, nothing dirty; then it takes a fresh frame.
+
+Upstream hooks: the read thread's processOutput call and its EOF in
+termio/Exec.zig (2 lines), the child-exit message in Surface.zig (1),
+the runtime switch in apprt.zig (2), the build option and its EGL link
+(build.zig, build/Config.zig, build/SharedDeps.zig, build_config.zig,
+build/GhosttyExe.zig), the action in cli/ghostty.zig and its skip in
+main_ghostty.zig. The rest is new files: apprt/headless.zig,
+cli/shot.zig and termio/hotty_shot.zig.
+---
+ build.zig                 |   2 +-
+ src/Surface.zig           |   1 +
+ src/apprt.zig             |   3 +-
+ src/apprt/headless.zig    | 745 ++++++++++++++++++++++++++++++++++++++
+ src/build/Config.zig      |  11 +
+ src/build/GhosttyExe.zig  |   5 +-
+ src/build/SharedDeps.zig  |   2 +-
+ src/build_config.zig      |   1 +
+ src/cli/ghostty.zig       |   6 +
+ src/cli/shot.zig          |  62 ++++
+ src/main_ghostty.zig      |   4 +-
+ src/termio/Exec.zig       |   4 +-
+ src/termio/hotty.zig      |  15 +
+ src/termio/hotty_shot.zig | 157 ++++++++
+ 14 files changed, 1010 insertions(+), 8 deletions(-)
+ create mode 100644 src/apprt/headless.zig
+ create mode 100644 src/cli/shot.zig
+ create mode 100644 src/termio/hotty_shot.zig
+
+diff --git a/build.zig b/build.zig
+index d7597e95..fddc3d25 100644
+--- a/build.zig
++++ b/build.zig
+@@ -278,7 +278,7 @@ pub fn build(b: *std.Build) !void {
+     if (config.emit_helpgen) deps.help_strings.install();
+ 
+     // Runtime "none" is libghostty, anything else is an executable.
+-    if (config.app_runtime != .none) {
++    if (config.app_runtime != .none or config.hottyterm_headless) { // hottyterm
+         if (config.emit_exe) {
+             exe.install();
+             if (resources) |v| v.install();
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 2c8f4f5e..b1c57b3b 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -1343,6 +1343,7 @@ fn selectionScrollTick(self: *Surface) !void {
+ }
+ 
+ fn childExited(self: *Surface, info: apprt.surface.Message.ChildExited) void {
++    if (hotty.shot.childExited(info.exit_code)) return; // hottyterm: hottyterm-shot shows no exit
+     // Mark our flag that we exited immediately
+     self.child_exited = true;
+ 
+diff --git a/src/apprt.zig b/src/apprt.zig
+index ef788c9b..cdf593e3 100644
+--- a/src/apprt.zig
++++ b/src/apprt.zig
+@@ -18,6 +18,7 @@ pub const gtk = @import("apprt/gtk.zig");
+ pub const none = @import("apprt/none.zig");
+ pub const browser = @import("apprt/browser.zig");
+ pub const embedded = @import("apprt/embedded.zig");
++pub const headless = @import("apprt/headless.zig"); // hottyterm
+ pub const surface = @import("apprt/surface.zig");
+ 
+ pub const Action = action.Action;
+@@ -42,7 +43,7 @@ pub const SurfaceSize = structs.SurfaceSize;
+ /// Window or something.
+ pub const runtime = switch (build_config.artifact) {
+     .exe => switch (build_config.app_runtime) {
+-        .none => none,
++        .none => if (build_config.hottyterm_headless) headless else none, // hottyterm
+         .gtk => gtk,
+     },
+     .lib => embedded,
+diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
+new file mode 100644
+index 00000000..f6ce8fec
+--- /dev/null
++++ b/src/apprt/headless.zig
+@@ -0,0 +1,745 @@
++//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
++//! One surface and no window: the program runs in a pty at the size asked
++//! for, the renderer draws as it does for a window (the surfaceless EGL
++//! device it always uses), and the frame is read back into memory and
++//! written as PNG. No apprt turns hotty layers on here, so every hotty
++//! surface is drawn into the renderer's own frame.
++//!
++//! A shot waits for the stream to settle: no synchronized update open,
++//! no hotty paint under way or asked for, nothing hotty-blitz has dirty.
++//! Then it takes a frame the renderer drew after that.
++const std = @import("std");
++const builtin = @import("builtin");
++const Allocator = std.mem.Allocator;
++const apprt = @import("../apprt.zig");
++const configpkg = @import("../config.zig");
++const Config = configpkg.Config;
++const CoreApp = @import("../App.zig");
++const CoreSurface = @import("../Surface.zig");
++const global = @import("../global.zig");
++const input = @import("../input.zig");
++const internal_os = @import("../os/main.zig");
++const renderer = @import("../renderer.zig");
++const hotty = @import("../termio/hotty.zig");
++const shot = hotty.shot;
++
++const log = std.log.scoped(.headless);
++
++pub const resourcesDir = internal_os.resourcesDir;
++
++const usage =
++    \\Usage: hottyterm +shot --size COLSxROWS [options] (-e PROGRAM [ARGS...] | --replay FILE | -)
++    \\
++    \\Runs PROGRAM, or feeds terminal bytes, in a hottyterm surface with no
++    \\window, and writes what a hottyterm window would show as PNG: the cells
++    \\and the hotty surfaces, with your config, fonts and theme.
++    \\
++    \\  --size COLSxROWS        the grid (required)
++    \\  --scale S               device pixels per point (default 1)
++    \\  --config FILE           a config file over your own (repeatable)
++    \\  --config-default-files=false
++    \\                          skip your config files (for goldens)
++    \\  --when exit             one shot when the program exits, or the input ends (default)
++    \\  --when idle=MS          one shot after MS ms with no output
++    \\  --when seq              a shot at each match of --on in the output
++    \\  --on SEQ                the bytes that trigger a shot, with C escapes
++    \\                          (\e \x1b \a \n \r \t \\); default \e[?2026l (implies --when seq)
++    \\  --shots N               stop after N shots (default 1)
++    \\  --timeout DUR           bound the whole run: 500ms, 30s, 2m (default 30s)
++    \\  -o PATH                 the first shot's file (default shot-1.png in --dir)
++    \\  --dir DIR               where shots after the first go, as shot-<n>.png (default .)
++    \\  --json                  one JSON object per shot, then a summary, on stdout
++    \\  -e PROGRAM [ARGS...]    run PROGRAM in a pty (the rest of the line is its args)
++    \\  --replay FILE           feed FILE's bytes; replies to queries are dropped
++    \\  -                       feed stdin's bytes, to its end
++    \\
++    \\Every shot, whatever triggers it (the end of input included), waits until
++    \\the output so far is painted: synchronized output (mode 2026) ended, no
++    \\hotty paint under way, nothing dirty. A matched --on cuts the stream right
++    \\after the match: nothing after it is parsed before the shot is written.
++    \\If painting doesn't settle within 2s (a surface that keeps animating),
++    \\the shot is taken anyway and marked "settled":false.
++    \\
++    \\Each file written prints `<path> <w>x<h>`; with --json, an object
++    \\{"path","w","h","cols","rows","scale","settled"}, and last
++    \\{"shots","exit","timeout"}.
++    \\
++    \\Exit status: 0 when every requested shot was written, 1 when fewer were
++    \\(a timeout, or the input ended first), 2 for a usage or config error,
++    \\3 when rendering failed.
++    \\
++;
++
++const Source = union(enum) {
++    none,
++    exec: []const [:0]const u8,
++    replay: []const u8,
++    stdin,
++};
++
++const Args = struct {
++    cols: u32 = 0,
++    rows: u32 = 0,
++    scale: f32 = 1,
++    configs: std.ArrayList([]const u8) = .empty,
++    default_files: bool = true,
++    when: shot.Mode = .exit,
++    idle_ms: u64 = 0,
++    on: []const u8 = "\x1b[?2026l",
++    shots: u32 = 1,
++    timeout_ms: u64 = 30_000,
++    out: ?[]const u8 = null,
++    dir: []const u8 = ".",
++    json: bool = false,
++    source: Source = .none,
++};
++
++const UsageError = error{Usage};
++
++fn fail(comptime fmt: []const u8, args: anytype) UsageError {
++    var buf: [512]u8 = undefined;
++    const msg = std.fmt.bufPrint(&buf, "hottyterm +shot: " ++ fmt ++ "\n", args) catch "hottyterm +shot: bad arguments\n";
++    std.Io.File.stderr().writeStreamingAll(global.io(), msg) catch {};
++    return error.Usage;
++}
++
++fn parseDuration(s: []const u8) ?u64 {
++    const units = [_]struct { []const u8, u64 }{ .{ "ms", 1 }, .{ "s", 1000 }, .{ "m", 60_000 } };
++    for (units) |u| if (std.mem.endsWith(u8, s, u[0])) {
++        const n = std.fmt.parseFloat(f64, s[0 .. s.len - u[0].len]) catch return null;
++        if (n < 0) return null;
++        return @intFromFloat(n * @as(f64, @floatFromInt(u[1])));
++    };
++    const n = std.fmt.parseFloat(f64, s) catch return null;
++    if (n < 0) return null;
++    return @intFromFloat(n * 1000);
++}
++
++/// C-style escapes: \e \x1b \a \n \r \t \\ \0.
++fn unescape(alloc: Allocator, s: []const u8) ![]const u8 {
++    var out: std.ArrayList(u8) = .empty;
++    var i: usize = 0;
++    while (i < s.len) : (i += 1) {
++        if (s[i] != '\\' or i + 1 >= s.len) {
++            try out.append(alloc, s[i]);
++            continue;
++        }
++        i += 1;
++        switch (s[i]) {
++            'e', 'E' => try out.append(alloc, 0x1b),
++            'a' => try out.append(alloc, 0x07),
++            'n' => try out.append(alloc, '\n'),
++            'r' => try out.append(alloc, '\r'),
++            't' => try out.append(alloc, '\t'),
++            '0' => try out.append(alloc, 0),
++            '\\' => try out.append(alloc, '\\'),
++            'x' => {
++                if (i + 2 >= s.len) return error.Usage;
++                const v = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch return error.Usage;
++                try out.append(alloc, v);
++                i += 2;
++            },
++            else => |c| {
++                try out.append(alloc, '\\');
++                try out.append(alloc, c);
++            },
++        }
++    }
++    return out.items;
++}
++
++fn parseArgs(alloc: Allocator) !Args {
++    var a: Args = .{};
++    var list: std.ArrayList([:0]const u8) = .empty;
++    var it = global.args().iterate();
++    _ = it.next();
++    while (it.next()) |arg| try list.append(alloc, arg);
++    const argv = list.items;
++    var when_set = false;
++    var i: usize = 0;
++    while (i < argv.len) : (i += 1) {
++        const arg = argv[i];
++        const value = struct {
++            fn get(v: []const [:0]const u8, j: *usize, name: []const u8) ![:0]const u8 {
++                if (j.* + 1 >= v.len) return fail("{s} needs a value", .{name});
++                j.* += 1;
++                return v[j.*];
++            }
++        }.get;
++        // `--flag=value` as well as `--flag value`.
++        var name: []const u8 = arg;
++        var inline_value: ?[:0]const u8 = null;
++        if (std.mem.startsWith(u8, arg, "--")) if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
++            name = arg[0..eq];
++            inline_value = arg[eq + 1 ..];
++        };
++        const val = struct {
++            fn f(v: []const [:0]const u8, j: *usize, n: []const u8, inl: ?[:0]const u8) ![:0]const u8 {
++                return inl orelse value(v, j, n);
++            }
++        }.f;
++        if (std.mem.eql(u8, name, "-h") or std.mem.eql(u8, name, "--help")) {
++            std.Io.File.stdout().writeStreamingAll(global.io(), usage) catch {};
++            std.process.exit(0);
++        } else if (std.mem.eql(u8, name, "--size")) {
++            const v = try val(argv, &i, name, inline_value);
++            const x = std.mem.indexOfAny(u8, v, "xX") orelse return fail("--size is COLSxROWS, not {s}", .{v});
++            a.cols = std.fmt.parseInt(u32, v[0..x], 10) catch return fail("--size is COLSxROWS, not {s}", .{v});
++            a.rows = std.fmt.parseInt(u32, v[x + 1 ..], 10) catch return fail("--size is COLSxROWS, not {s}", .{v});
++            if (a.cols == 0 or a.rows == 0 or a.cols > 2000 or a.rows > 1000) return fail("--size {s} is out of range", .{v});
++        } else if (std.mem.eql(u8, name, "--scale")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.scale = std.fmt.parseFloat(f32, v) catch return fail("--scale is a number, not {s}", .{v});
++            if (!(a.scale > 0.1 and a.scale <= 8)) return fail("--scale {s} is out of range", .{v});
++        } else if (std.mem.eql(u8, name, "--config")) {
++            try a.configs.append(alloc, try val(argv, &i, name, inline_value));
++        } else if (std.mem.eql(u8, name, "--config-default-files")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.default_files = !std.mem.eql(u8, v, "false");
++        } else if (std.mem.eql(u8, name, "--when")) {
++            const v = try val(argv, &i, name, inline_value);
++            when_set = true;
++            if (std.mem.eql(u8, v, "exit")) {
++                a.when = .exit;
++            } else if (std.mem.eql(u8, v, "seq")) {
++                a.when = .seq;
++            } else if (std.mem.startsWith(u8, v, "idle=")) {
++                a.when = .idle;
++                a.idle_ms = std.fmt.parseInt(u64, v[5..], 10) catch return fail("--when idle=MS, not {s}", .{v});
++            } else return fail("--when is exit, idle=MS or seq, not {s}", .{v});
++        } else if (std.mem.eql(u8, name, "--on")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.on = unescape(alloc, v) catch return fail("--on {s} has a bad escape", .{v});
++            if (a.on.len == 0 or a.on.len > shot.max_seq) return fail("--on is 1 to {d} bytes", .{shot.max_seq});
++            if (!when_set) a.when = .seq;
++        } else if (std.mem.eql(u8, name, "--shots")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.shots = std.fmt.parseInt(u32, v, 10) catch return fail("--shots is a count, not {s}", .{v});
++            if (a.shots == 0) return fail("--shots is at least 1", .{});
++        } else if (std.mem.eql(u8, name, "--timeout")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.timeout_ms = parseDuration(v) orelse return fail("--timeout is like 500ms, 30s or 2m, not {s}", .{v});
++        } else if (std.mem.eql(u8, name, "-o")) {
++            a.out = try value(argv, &i, name);
++        } else if (std.mem.eql(u8, name, "--dir")) {
++            a.dir = try val(argv, &i, name, inline_value);
++        } else if (std.mem.eql(u8, name, "--json")) {
++            a.json = true;
++        } else if (std.mem.eql(u8, name, "--replay")) {
++            a.source = .{ .replay = try val(argv, &i, name, inline_value) };
++        } else if (std.mem.eql(u8, name, "-")) {
++            a.source = .stdin;
++        } else if (std.mem.eql(u8, name, "-e")) {
++            if (i + 1 >= argv.len) return fail("-e needs a program", .{});
++            a.source = .{ .exec = argv[i + 1 ..] };
++            break;
++        } else return fail("unknown argument {s} (see --help)", .{arg});
++    }
++    if (a.cols == 0) return fail("--size COLSxROWS is required", .{});
++    if (a.source == .none) return fail("give -e PROGRAM, --replay FILE or -", .{});
++    if (a.when != .seq) a.shots = 1;
++    return a;
++}
++
++/// `hottyterm-shot --feed FILE`, the program for --replay and `-`: the
++/// pty raw, so the bytes reach the terminal as they are and its replies
++/// echo nowhere, then FILE's bytes.
++fn feedMain(path: []const u8) noreturn {
++    const io = global.io();
++    if (std.posix.tcgetattr(0)) |t0| {
++        var t = t0;
++        t.lflag.ECHO = false;
++        t.lflag.ICANON = false;
++        t.lflag.ISIG = false;
++        t.lflag.IEXTEN = false;
++        t.oflag.OPOST = false;
++        t.iflag.ICRNL = false;
++        t.iflag.IXON = false;
++        std.posix.tcsetattr(0, .NOW, t) catch {};
++    } else |_| {}
++    const alloc = std.heap.page_allocator;
++    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited) catch std.process.exit(1);
++    std.Io.File.stdout().writeStreamingAll(io, data) catch std.process.exit(1);
++    std.process.exit(0);
++}
++
++pub const App = struct {
++    core_app: *CoreApp,
++    config: Config,
++    arena: std.heap.ArenaAllocator,
++    args: Args,
++    surface: ?*Surface = null,
++    /// A temporary file holding stdin's bytes, for `-`.
++    stdin_path: ?[]const u8 = null,
++
++    pub fn init(self: *App, core_app: *CoreApp, opts: struct {}) !void {
++        _ = opts;
++        // The feeder of --replay and `-` is this executable too.
++        {
++            var it = global.args().iterate();
++            _ = it.next();
++            if (it.next()) |first| if (std.mem.eql(u8, first, "--feed")) {
++                feedMain(it.next() orelse std.process.exit(2));
++            };
++        }
++
++        self.* = .{
++            .core_app = core_app,
++            .config = undefined,
++            .arena = .init(core_app.alloc),
++            .args = undefined,
++        };
++        const alloc = self.arena.allocator();
++        self.args = parseArgs(alloc) catch std.process.exit(2);
++
++        var config = Config.default(core_app.alloc) catch std.process.exit(2);
++        if (self.args.default_files) config.loadDefaultFiles(core_app.alloc) catch |err| {
++            _ = fail("loading your config failed: {t}", .{err}) catch {};
++            std.process.exit(2);
++        };
++        for (self.args.configs.items) |path| config.loadFile(core_app.alloc, path) catch |err| {
++            _ = fail("loading --config {s} failed: {t}", .{ path, err }) catch {};
++            std.process.exit(2);
++        };
++        config.loadRecursiveFiles(core_app.alloc) catch {};
++        config.finalize() catch |err| {
++            _ = fail("the config is invalid: {t}", .{err}) catch {};
++            std.process.exit(2);
++        };
++        if (config._diagnostics.items().len > 0) {
++            for (config._diagnostics.items()) |diag| {
++                var buf: [1024]u8 = undefined;
++                var w: std.Io.Writer = .fixed(&buf);
++                diag.format(&w) catch {};
++                log.warn("config: {s}", .{w.buffered()});
++            }
++        }
++        // A still picture: no blink, no size from the config, no cgroup,
++        // and an exit is the runtime's, not a message in the cells.
++        config.@"cursor-style-blink" = false;
++        config.@"window-width" = 0;
++        config.@"window-height" = 0;
++        config.@"wait-after-command" = false;
++        if (comptime builtin.target.os.tag == .linux) config.@"linux-cgroup" = .never;
++        self.config = config;
++    }
++
++    pub fn terminate(self: *App) void {
++        self.config.deinit();
++        self.arena.deinit();
++    }
++
++    pub fn wakeup(self: *App) void {
++        _ = self;
++    }
++
++    pub fn keyboardLayout(self: *App) input.KeyboardLayout {
++        _ = self;
++        return .unknown;
++    }
++
++    pub fn performAction(
++        self: *App,
++        target: apprt.Target,
++        comptime action: apprt.Action.Key,
++        value: apprt.Action.Value(action),
++    ) !bool {
++        switch (action) {
++            .set_title => switch (target) {
++                .app => {},
++                .surface => |core| {
++                    const alloc = self.core_app.alloc;
++                    if (core.rt_surface.title) |v| alloc.free(v);
++                    core.rt_surface.title = alloc.dupeSentinel(u8, value.title, 0) catch null;
++                },
++            },
++            else => {},
++        }
++        return false;
++    }
++
++    pub fn performIpc(
++        _: Allocator,
++        _: apprt.ipc.Target,
++        comptime action: apprt.ipc.Action.Key,
++        _: apprt.ipc.Action.Value(action),
++    ) (Allocator.Error || apprt.ipc.Errors)!bool {
++        return false;
++    }
++
++    pub fn run(self: *App) !void {
++        const code = self.shoot() catch |err| code: {
++            log.err("hottyterm +shot failed: {t}", .{err});
++            break :code 3;
++        };
++        if (self.stdin_path) |p| std.Io.Dir.cwd().deleteFile(global.io(), p) catch {};
++        // The program, if still running, ends with the pty.
++        std.process.exit(code);
++    }
++
++    fn command(self: *App) !configpkg.Command {
++        const alloc = self.config.arenaAlloc();
++        const feed_path: []const u8 = switch (self.args.source) {
++            .none => unreachable,
++            .exec => |argv| {
++                const list = try alloc.alloc([:0]const u8, argv.len);
++                for (argv, 0..) |a, i| list[i] = try alloc.dupeSentinel(u8, a, 0);
++                return .{ .direct = list };
++            },
++            .replay => |p| p,
++            .stdin => p: {
++                const io = global.io();
++                var buf: [64 * 1024]u8 = undefined;
++                var reader = std.Io.File.stdin().readerStreaming(io, &buf);
++                const data = try reader.interface.allocRemaining(alloc, .unlimited);
++                const path = try std.fmt.allocPrint(alloc, "{s}/hottyterm-shot-{d}.in", .{ global.tmpDirPath(), std.c.getpid() });
++                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
++                self.stdin_path = path;
++                break :p path;
++            },
++        };
++        var self_buf: [std.posix.PATH_MAX]u8 = undefined;
++        const n = std.c.readlink("/proc/self/exe", &self_buf, self_buf.len);
++        if (n <= 0) return error.NoSelfExe;
++        const abs = if (std.fs.path.isAbsolute(feed_path)) feed_path else abs: {
++            var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
++            _ = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.NoCwd;
++            break :abs try std.fs.path.join(alloc, &.{ std.mem.sliceTo(&cwd_buf, 0), feed_path });
++        };
++        const list = try alloc.alloc([:0]const u8, 3);
++        list[0] = try alloc.dupeSentinel(u8, self_buf[0..@intCast(n)], 0);
++        list[1] = "--feed";
++        list[2] = try alloc.dupeSentinel(u8, abs, 0);
++        return .{ .direct = list };
++    }
++
++    fn now() i96 {
++        return std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++    }
++
++    fn nap() void {
++        std.Io.sleep(global.io(), .fromMilliseconds(2), .awake) catch {};
++    }
++
++    fn noWake() void {}
++
++    /// The whole run: the surface, the shots, the exit status.
++    fn shoot(self: *App) !u8 {
++        const alloc = self.arena.allocator();
++        const a = &self.args;
++        if (self.config.@"background-opacity" < 1) log.info("background-opacity < 1: the PNG has alpha", .{});
++        self.config.command = try self.command();
++        std.Io.Dir.cwd().createDirPath(global.io(), a.dir) catch |err| {
++            _ = fail("--dir {s}: {t}", .{ a.dir, err }) catch {};
++            return 2;
++        };
++        shot.configure(a.when, a.on, &noWake);
++
++        const surface = try self.core_app.alloc.create(Surface);
++        defer self.core_app.alloc.destroy(surface);
++        try surface.init(self, a.scale);
++        defer surface.deinit();
++        // Before the surface goes: its reader may be held at a cut.
++        defer shot.release(true);
++        self.surface = surface;
++        const core = surface.core();
++
++        // CPU frames: there is nothing to import a DMABUF into.
++        core.reportPresentationHealth(.unhealthy);
++        try core.focusCallback(true);
++        // The window's size for the grid asked for.
++        const cell = core.size.cell;
++        const pad = core.size.padding;
++        surface.size = .{
++            .width = a.cols * cell.width + pad.left + pad.right,
++            .height = a.rows * cell.height + pad.top + pad.bottom,
++        };
++        try core.sizeCallback(surface.size);
++
++        const start = now();
++        const deadline = start + @as(i96, a.timeout_ms) * std.time.ns_per_ms;
++        var taken: u32 = 0;
++        var timed_out = false;
++        var latest: ?renderer.Renderer.ExportedFrame = null;
++        defer if (latest) |f| f.deinit();
++        var exited_at: i96 = 0;
++
++        while (true) {
++            self.core_app.tick(self) catch |err| log.warn("tick failed: {t}", .{err});
++            if (core.renderer.takeFrame()) |f| {
++                if (latest) |old| old.deinit();
++                latest = f;
++            }
++            const t = now();
++            if (t >= deadline) {
++                timed_out = true;
++                break;
++            }
++            if (shot.exitCode() != null and exited_at == 0) exited_at = t;
++            // The program's output is over: its pty closed, or it exited a
++            // while ago (a child of its may hold the pty).
++            const over = shot.ended() or (exited_at != 0 and t - exited_at > 500 * std.time.ns_per_ms);
++            const due = switch (a.when) {
++                .seq => shot.pending(),
++                .exit => over,
++                .idle => over or t - @max(shot.lastOutput(), start) >= @as(i96, a.idle_ms) * std.time.ns_per_ms,
++            };
++            if (due) {
++                taken += 1;
++                const path = if (taken == 1 and a.out != null)
++                    a.out.?
++                else
++                    try std.fmt.allocPrint(alloc, "{s}/shot-{d}.png", .{ a.dir, taken });
++                try self.takeShot(core, path, &latest, deadline);
++                const done = taken >= a.shots or a.when != .seq;
++                shot.release(done);
++                if (done) break;
++                continue;
++            }
++            if (a.when == .seq and over and !shot.pending()) break;
++            nap();
++        }
++
++        if (a.json) {
++            var buf: [256]u8 = undefined;
++            const exit_str = if (shot.exitCode()) |c| try std.fmt.bufPrint(&buf, "{d}", .{c}) else "null";
++            var line: std.Io.Writer.Allocating = .init(alloc);
++            try line.writer.print("{{\"shots\":{d},\"exit\":{s},\"timeout\":{}}}\n", .{ taken, exit_str, timed_out });
++            try std.Io.File.stdout().writeStreamingAll(global.io(), line.written());
++        }
++        if (timed_out) log.warn("timed out after {d} ms with {d} of {d} shots", .{ a.timeout_ms, taken, a.shots });
++        return if (taken >= a.shots) 0 else 1;
++    }
++
++    /// Waits for the stream's paints to settle, takes a frame drawn after
++    /// that, and writes it to `path`.
++    fn takeShot(
++        self: *App,
++        core: *CoreSurface,
++        path: []const u8,
++        latest: *?renderer.Renderer.ExportedFrame,
++        deadline: i96,
++    ) !void {
++        const io = global.io();
++        const settle_until = @min(now() + 2 * std.time.ns_per_s, deadline);
++        var settled = false;
++        while (true) {
++            self.core_app.tick(self) catch {};
++            {
++                const state = &core.renderer_state;
++                state.mutex.lockUncancelable(io);
++                defer state.mutex.unlock(io);
++                settled = core.io.terminal_stream.handler.hotty.settled(state.terminal);
++            }
++            if (settled or now() >= settle_until) break;
++            nap();
++        }
++        // Two frames asked for after settling: the second began after the
++        // ask, whatever the first was already drawing.
++        var frame: ?renderer.Renderer.ExportedFrame = null;
++        defer if (frame) |f| f.deinit();
++        if (latest.*) |f| f.deinit();
++        latest.* = null;
++        var asks: u32 = 0;
++        const frame_until = now() + 2 * std.time.ns_per_s;
++        while (asks < 2) {
++            if (frame) |f| f.deinit();
++            frame = null;
++            core.renderer_thread.wakeup.notify() catch {};
++            asks += 1;
++            while (frame == null) {
++                if (now() >= frame_until) return error.NoFrame;
++                self.core_app.tick(self) catch {};
++                frame = core.renderer.takeFrame();
++                if (frame == null) nap();
++            }
++        }
++        const mem = switch (frame.?) {
++            .memory => |m| m,
++            .dmabuf => return error.DmabufFrame,
++        };
++        try writePng(self.arena.allocator(), path, mem.width, mem.height, mem.pixels);
++        const a = &self.args;
++        var line: std.Io.Writer.Allocating = .init(self.arena.allocator());
++        defer line.deinit();
++        if (a.json) {
++            try line.writer.writeAll("{\"path\":");
++            try jsonString(&line.writer, path);
++            try line.writer.print(",\"w\":{d},\"h\":{d},\"cols\":{d},\"rows\":{d},\"scale\":{d},\"settled\":{}}}\n", .{
++                mem.width, mem.height, a.cols, a.rows, a.scale, settled,
++            });
++        } else {
++            try line.writer.print("{s} {d}x{d}\n", .{ path, mem.width, mem.height });
++        }
++        try std.Io.File.stdout().writeStreamingAll(io, line.written());
++    }
++};
++
++fn jsonString(w: *std.Io.Writer, s: []const u8) !void {
++    try w.writeByte('"');
++    for (s) |c| switch (c) {
++        '"' => try w.writeAll("\\\""),
++        '\\' => try w.writeAll("\\\\"),
++        0...0x1f => try w.print("\\u{x:0>4}", .{c}),
++        else => try w.writeByte(c),
++    };
++    try w.writeByte('"');
++}
++
++/// RGBA8, premultiplied, bottom row first (OpenGL's), as PNG: straight
++/// alpha, top row first.
++fn writePng(alloc: Allocator, path: []const u8, w: u32, h: u32, pixels: []const u8) !void {
++    var out: std.Io.Writer.Allocating = .init(alloc);
++    defer out.deinit();
++    const ow = &out.writer;
++    try ow.writeAll("\x89PNG\r\n\x1a\n");
++
++    var ihdr: [13]u8 = undefined;
++    std.mem.writeInt(u32, ihdr[0..4], w, .big);
++    std.mem.writeInt(u32, ihdr[4..8], h, .big);
++    ihdr[8] = 8; // bit depth
++    ihdr[9] = 6; // RGBA
++    ihdr[10] = 0;
++    ihdr[11] = 0;
++    ihdr[12] = 0;
++    try chunk(ow, "IHDR", &ihdr);
++
++    var z: std.Io.Writer.Allocating = try .initCapacity(alloc, 64 * 1024);
++    defer z.deinit();
++    {
++        const window = try alloc.alloc(u8, std.compress.flate.max_window_len);
++        defer alloc.free(window);
++        var c = try std.compress.flate.Compress.init(&z.writer, window, .zlib, .level_6);
++        const row = try alloc.alloc(u8, @as(usize, w) * 4 + 1);
++        defer alloc.free(row);
++        var y: usize = 0;
++        while (y < h) : (y += 1) {
++            const src = pixels[(@as(usize, h) - 1 - y) * w * 4 ..][0 .. @as(usize, w) * 4];
++            row[0] = 0; // no filter
++            var x: usize = 0;
++            while (x < w) : (x += 1) {
++                const p = src[x * 4 ..][0..4];
++                const alpha = p[3];
++                const d = row[1 + x * 4 ..][0..4];
++                if (alpha == 255 or alpha == 0) {
++                    d.* = p.*;
++                } else {
++                    inline for (0..3) |k| d[k] = @intCast(@min(255, (@as(u32, p[k]) * 255 + alpha / 2) / alpha));
++                    d[3] = alpha;
++                }
++            }
++            try c.writer.writeAll(row);
++        }
++        try c.finish();
++    }
++    try chunk(ow, "IDAT", z.written());
++    try chunk(ow, "IEND", "");
++    try std.Io.Dir.cwd().writeFile(global.io(), .{ .sub_path = path, .data = out.written() });
++}
++
++fn chunk(w: *std.Io.Writer, kind: *const [4]u8, data: []const u8) !void {
++    try w.writeInt(u32, @intCast(data.len), .big);
++    try w.writeAll(kind);
++    try w.writeAll(data);
++    var crc = std.hash.Crc32.init();
++    crc.update(kind);
++    crc.update(data);
++    try w.writeInt(u32, crc.final(), .big);
++}
++
++pub const Surface = struct {
++    app: *App,
++    core_surface: CoreSurface,
++    content_scale: apprt.ContentScale,
++    size: apprt.SurfaceSize,
++    title: ?[:0]const u8 = null,
++
++    pub fn init(self: *Surface, app: *App, scale: f32) !void {
++        self.* = .{
++            .app = app,
++            .core_surface = undefined,
++            .content_scale = .{ .x = scale, .y = scale },
++            .size = .{ .width = 800, .height = 600 },
++        };
++        try app.core_app.addSurface(self);
++        errdefer app.core_app.deleteSurface(self);
++        var config = try apprt.surface.newConfig(app.core_app, &app.config, .window);
++        defer config.deinit();
++        try self.core_surface.init(app.core_app.alloc, &config, app.core_app, app, self);
++    }
++
++    pub fn deinit(self: *Surface) void {
++        if (self.title) |v| self.app.core_app.alloc.free(v);
++        self.app.core_app.deleteSurface(self);
++        self.core_surface.deinit();
++    }
++
++    pub fn core(self: *Surface) *CoreSurface {
++        return &self.core_surface;
++    }
++
++    pub fn rtApp(self: *const Surface) *App {
++        return self.app;
++    }
++
++    pub fn close(self: *const Surface, process_alive: bool) void {
++        _ = self;
++        _ = process_alive;
++    }
++
++    pub fn getContentScale(self: *const Surface) !apprt.ContentScale {
++        return self.content_scale;
++    }
++
++    pub fn getSize(self: *const Surface) !apprt.SurfaceSize {
++        return self.size;
++    }
++
++    pub fn getTitle(self: *Surface) ?[:0]const u8 {
++        return self.title;
++    }
++
++    pub fn supportsClipboard(self: *const Surface, clipboard_type: apprt.Clipboard) bool {
++        _ = self;
++        _ = clipboard_type;
++        return false;
++    }
++
++    pub fn clipboardRequest(
++        self: *Surface,
++        clipboard_type: apprt.Clipboard,
++        state: apprt.ClipboardRequest,
++    ) !apprt.ClipboardReadResult {
++        _ = self;
++        _ = clipboard_type;
++        _ = state;
++        return .unavailable;
++    }
++
++    pub fn setClipboard(
++        self: *const Surface,
++        clipboard_type: apprt.Clipboard,
++        contents: []const apprt.ClipboardContent,
++        confirm: bool,
++    ) !void {
++        _ = self;
++        _ = clipboard_type;
++        _ = contents;
++        _ = confirm;
++    }
++
++    pub fn getCursorPos(self: *const Surface) !apprt.CursorPos {
++        _ = self;
++        return .{ .x = -1, .y = -1 };
++    }
++
++    pub fn defaultTermioEnv(self: *const Surface) !std.process.Environ.Map {
++        _ = self;
++        return try global.environMap();
++    }
++
++    pub fn renderDeviceOptions(self: *const Surface) !renderer.Device.Options {
++        _ = self;
++        return .{};
++    }
++};
+diff --git a/src/build/Config.zig b/src/build/Config.zig
+index c3537c24..b71055a0 100644
+--- a/src/build/Config.zig
++++ b/src/build/Config.zig
+@@ -34,6 +34,8 @@ sentry: bool = true,
+ simd: bool = true,
+ i18n: bool = true,
+ wasm_shared: bool = true,
++/// hottyterm: the headless shot runtime (src/apprt/headless.zig).
++hottyterm_headless: bool = false,
+ 
+ /// Ghostty exe properties
+ exe_entrypoint: ExeEntrypoint = .ghostty,
+@@ -232,6 +234,13 @@ pub fn init(b: *std.Build, versions: Versions) !Config {
+         "The app runtime to use. Not all values supported on all platforms.",
+     ) orelse ApprtRuntime.default(target.result);
+ 
++    // hottyterm: with app-runtime=none, an exe on the headless runtime.
++    config.hottyterm_headless = b.option(
++        bool,
++        "hottyterm-headless",
++        "hottyterm: build hottyterm-shot, the headless runtime (with app-runtime=none).",
++    ) orelse false;
++
+     config.renderer = b.option(
+         RendererBackend,
+         "renderer",
+@@ -815,6 +824,7 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
+     step.addOption(ExeEntrypoint, "exe_entrypoint", self.exe_entrypoint);
+     step.addOption(WasmTarget, "wasm_target", self.wasm_target);
+     step.addOption(bool, "wasm_shared", self.wasm_shared);
++    step.addOption(bool, "hottyterm_headless", self.hottyterm_headless); // hottyterm
+ 
+     // Our version. We also add the string version so we don't need
+     // to do any allocations at runtime. This has to be long enough to
+@@ -916,6 +926,7 @@ pub fn fromOptions() Config {
+         .exe_entrypoint = std.meta.stringToEnum(ExeEntrypoint, @tagName(options.exe_entrypoint)).?,
+         .wasm_target = std.meta.stringToEnum(WasmTarget, @tagName(options.wasm_target)).?,
+         .wasm_shared = options.wasm_shared,
++        .hottyterm_headless = options.hottyterm_headless, // hottyterm
+         .i18n = options.i18n,
+     };
+ }
+diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
+index 698a6c95..e1e40419 100644
+--- a/src/build/GhosttyExe.zig
++++ b/src/build/GhosttyExe.zig
+@@ -24,7 +24,10 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
+         // Crashes on x86_64 self-hosted on 0.15.1
+         .use_llvm = true,
+     });
+-    const install_step = b.addInstallArtifact(exe, .{});
++    const install_step = b.addInstallArtifact(exe, .{
++        // hottyterm: the headless runtime installs beside the app (apprt/headless.zig).
++        .dest_sub_path = if (cfg.hottyterm_headless) "hottyterm-shot" else null,
++    });
+ 
+     // Set PIE if requested
+     if (cfg.pie) exe.pie = true;
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+index c502de2c..3dbb4332 100644
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -703,7 +703,7 @@ pub fn add(
+         });
+ 
+         // Link EGL for GTK.
+-        if (self.config.app_runtime == .gtk) {
++        if (self.config.app_runtime == .gtk or self.config.hottyterm_headless) { // hottyterm
+             step.root_module.addCSourceFile(.{
+                 .file = b.path("vendor/glad/src/glad_egl.c"),
+                 .flags = &.{},
+diff --git a/src/build_config.zig b/src/build_config.zig
+index e4bdd0c6..1dcd853a 100644
+--- a/src/build_config.zig
++++ b/src/build_config.zig
+@@ -42,6 +42,7 @@ pub const app_runtime: apprt.Runtime = config.app_runtime;
+ pub const font_backend: font.Backend = config.font_backend;
+ pub const renderer: rendererpkg.Backend = config.renderer;
+ pub const i18n: bool = config.i18n;
++pub const hottyterm_headless: bool = config.hottyterm_headless; // hottyterm
+ 
+ /// The bundle ID for the app. This is used in many places and is currently
+ /// hardcoded here. We could make this configurable in the future if there
+diff --git a/src/cli/ghostty.zig b/src/cli/ghostty.zig
+index 2352797d..dc5f101b 100644
+--- a/src/cli/ghostty.zig
++++ b/src/cli/ghostty.zig
+@@ -23,6 +23,7 @@ const boo = @import("boo.zig");
+ const new_window = @import("new_window.zig");
+ const new_tab = @import("new_tab.zig");
+ const toggle_quick_terminal = @import("toggle_quick_terminal.zig");
++const shot = @import("shot.zig"); // hottyterm
+ const global = @import("../global.zig");
+ 
+ /// Special commands that can be invoked via CLI flags. These are all
+@@ -86,6 +87,9 @@ pub const Action = enum {
+     // Use IPC to tell the running Ghostty to toggle the quick terminal.
+     @"toggle-quick-terminal",
+ 
++    /// hottyterm: take a screenshot of a program with no window.
++    shot,
++
+     pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(Action) {
+         // If we see a "-e" and we haven't seen a command yet, then
+         // we are done looking for commands. This special case enables
+@@ -171,6 +175,7 @@ pub const Action = enum {
+             .@"new-window" => try new_window.run(alloc),
+             .@"new-tab" => try new_tab.run(alloc),
+             .@"toggle-quick-terminal" => try toggle_quick_terminal.run(alloc),
++            .shot => try shot.run(alloc), // hottyterm
+         };
+     }
+ 
+@@ -214,6 +219,7 @@ pub const Action = enum {
+                 .@"new-window" => new_window.Options,
+                 .@"new-tab" => new_tab.Options,
+                 .@"toggle-quick-terminal" => toggle_quick_terminal.Options,
++                .shot => shot.Options, // hottyterm
+             };
+         }
+     }
+diff --git a/src/cli/shot.zig b/src/cli/shot.zig
+new file mode 100644
+index 00000000..af2090cf
+--- /dev/null
++++ b/src/cli/shot.zig
+@@ -0,0 +1,62 @@
++//! hottyterm: `+shot` runs hottyterm-shot, the headless runtime
++//! (apprt/headless.zig), installed next to this executable. Every
++//! argument after `+shot` goes to it as it is.
++const std = @import("std");
++const builtin = @import("builtin");
++const Allocator = std.mem.Allocator;
++const global = @import("../global.zig");
++
++pub const Options = struct {
++    pub fn deinit(self: Options) void {
++        _ = self;
++    }
++
++    /// Enables `-h` and `--help` to work.
++    pub fn help(self: Options) !void {
++        _ = self;
++        return Action.help_error;
++    }
++};
++
++const Action = @import("ghostty.zig").Action;
++
++/// Takes a screenshot of a program, or of terminal bytes, with no window:
++/// the cells and hotty surfaces as a hottyterm window shows them, written
++/// as PNG. `hottyterm +shot --help` lists the flags.
++pub fn run(alloc: Allocator) !u8 {
++    if (comptime builtin.target.os.tag != .linux) {
++        std.log.err("+shot runs on Linux only", .{});
++        return 1;
++    }
++
++    var self_buf: [std.posix.PATH_MAX]u8 = undefined;
++    const n = std.c.readlink("/proc/self/exe", &self_buf, self_buf.len);
++    if (n <= 0) {
++        std.log.err("+shot: cannot find this executable", .{});
++        return 1;
++    }
++    const self_path = self_buf[0..@intCast(n)];
++    const dir = std.fs.path.dirname(self_path) orelse ".";
++    const shot_path = try std.fmt.allocPrintSentinel(alloc, "{s}/hottyterm-shot", .{dir}, 0);
++    defer alloc.free(shot_path);
++
++    var argv: std.ArrayList(?[*:0]const u8) = .empty;
++    defer argv.deinit(alloc);
++    try argv.append(alloc, shot_path.ptr);
++    var it = global.args().iterate();
++    _ = it.next(); // argv0
++    var seen_action = false;
++    while (it.next()) |arg| {
++        if (!seen_action and std.mem.eql(u8, arg, "+shot")) {
++            seen_action = true;
++            continue;
++        }
++        try argv.append(alloc, arg.ptr);
++    }
++    try argv.append(alloc, null);
++
++    const argv_z: [*:null]const ?[*:0]const u8 = @ptrCast(argv.items.ptr);
++    const err = std.posix.errno(std.posix.system.execve(shot_path.ptr, argv_z, std.c.environ));
++    std.log.err("+shot: cannot run {s} (E{t}); this build has no headless runtime", .{ shot_path, err });
++    return 1;
++}
+diff --git a/src/main_ghostty.zig b/src/main_ghostty.zig
+index edc7d28b..7a9e9c7c 100644
+--- a/src/main_ghostty.zig
++++ b/src/main_ghostty.zig
+@@ -65,7 +65,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
+     }
+ 
+     // Execute our action if we have one
+-    if (global.action()) |action| {
++    if (if (comptime build_config.hottyterm_headless) null else global.action()) |action| { // hottyterm: hottyterm-shot's args are its own
+         std.log.info("executing CLI action={}", .{action});
+         std.process.exit(action.run(alloc) catch |err| err: {
+             std.log.err("CLI action failed error={}", .{err});
+@@ -74,7 +74,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
+         return;
+     }
+ 
+-    if (comptime build_config.app_runtime == .none) {
++    if (comptime build_config.app_runtime == .none and !build_config.hottyterm_headless) { // hottyterm
+         const stdout = std.io.getStdOut().writer();
+         try stdout.print("Usage: ghostty +<action> [flags]\n\n", .{});
+         try stdout.print(
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index 238c20cb..0c3f6253 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -1484,7 +1484,7 @@ pub const ReadThread = struct {
+                 pipeline.mutex.lockUncancelable(global.io());
+                 defer pipeline.mutex.unlock(global.io());
+                 while (pipeline.count == 0) {
+-                    if (pipeline.done) return;
++                    if (pipeline.done) return hotty.shot.outputEnded(); // hottyterm
+                     pipeline.batch_ready.waitUncancelable(global.io(), &pipeline.mutex);
+                 }
+                 const slot = pipeline.tail;
+@@ -1494,7 +1494,7 @@ pub const ReadThread = struct {
+             // The batch buffer is owned by this stage until we advance
+             // the tail below, so it is safe to read outside the lock.
+             const t_parse = hotty.trace.now();
+-            io.processOutput(batch);
++            hotty.shot.feed(io, batch); // hottyterm: hottyterm-shot cuts at its trigger
+             hotty.trace.spanN("term.parse", t_parse, batch.len);
+ 
+             {
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index b59b5fb2..bf495eee 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -81,6 +81,9 @@ else
+ /// is a FIFO whose reader is slow or gone; a write to a regular file can't be
+ /// cut short, so on a stalled disk SIGTERM waits for that write to return. A
+ /// second SIGTERM doesn't wait.
++/// hottyterm-shot's cut of the stream (apprt/headless.zig).
++pub const shot = @import("hotty_shot.zig");
++
+ pub const trace = struct {
+     const Status = enum(u8) { unknown, starting, on, off };
+     var status: std.atomic.Value(Status) = .init(.unknown);
+@@ -1425,6 +1428,18 @@ pub const Hotty = struct {
+         return .{ .ctx = self, .reply = onReply, .place = onPlace, .remove = onRemove, .hide = onHide, .clipboard = onClipboard, .paste = onPaste, .edit = onEdit, .menu = onMenu };
+     }
+ 
++    /// hottyterm-shot: whether what the stream asked of the surfaces is
++    /// painted: no synchronized update open, no paint under way or asked
++    /// for, nothing dirty, and the renderer not held for one. The caller
++    /// holds the renderer lock.
++    pub fn settled(self: *Hotty, t: *terminal.Terminal) bool {
++        if (t.modes.get(.synchronized_output)) return false;
++        if (self.painting or self.paint_wanted) return false;
++        if (self.streamHandler().renderer_state.hotty_hold) return false;
++        if (self.host) |h| if (hotty_host_has_dirty(h)) return false;
++        return true;
++    }
++
+     fn streamHandler(self: *Hotty) *StreamHandler {
+         return @fieldParentPtr("hotty", self);
+     }
+diff --git a/src/termio/hotty_shot.zig b/src/termio/hotty_shot.zig
+new file mode 100644
+index 00000000..114a76a2
+--- /dev/null
++++ b/src/termio/hotty_shot.zig
+@@ -0,0 +1,157 @@
++//! hottyterm: what hottyterm-shot (apprt/headless.zig) takes from the
++//! stream. The read thread parses the program's output through `feed`,
++//! which cuts it after each match of the trigger sequence and waits there
++//! until the shot is written, so nothing after the match is parsed before
++//! the picture is taken. In a build without the headless runtime, `feed`
++//! is `processOutput` and every other function does nothing.
++const std = @import("std");
++const build_config = @import("../build_config.zig");
++const global = @import("../global.zig");
++const Termio = @import("Termio.zig");
++
++pub const enabled = build_config.hottyterm_headless;
++
++pub const Mode = enum { exit, idle, seq };
++
++/// The longest trigger sequence.
++pub const max_seq = 256;
++
++var mutex: std.Io.Mutex = .init;
++var cond: std.Io.Condition = .init;
++
++/// Set before the surface starts, read-only after.
++var mode: Mode = .exit;
++var seq_buf: [max_seq]u8 = undefined;
++var seq_len: usize = 0;
++/// For each prefix of the sequence, the longest proper prefix that is
++/// also its suffix (Knuth–Morris–Pratt).
++var seq_fail: [max_seq]u16 = undefined;
++/// The read thread's progress through the sequence.
++var matched: usize = 0;
++
++/// Under `mutex`: a match is waiting for its shot.
++var waiting: bool = false;
++/// Under `mutex`: the run is over, nothing more is parsed.
++var stopped: bool = false;
++
++var ended_flag: std.atomic.Value(bool) = .init(false);
++var exited_code: std.atomic.Value(i64) = .init(-1);
++var last_output_ns: std.atomic.Value(i64) = .init(0);
++var waker: ?*const fn () void = null;
++
++pub fn configure(m: Mode, seq: []const u8, waker_fn: *const fn () void) void {
++    mode = m;
++    waker = waker_fn;
++    seq_len = @min(seq.len, max_seq);
++    @memcpy(seq_buf[0..seq_len], seq[0..seq_len]);
++    if (seq_len == 0) return;
++    seq_fail[0] = 0;
++    var k: usize = 0;
++    var i: usize = 1;
++    while (i < seq_len) : (i += 1) {
++        while (k > 0 and seq_buf[i] != seq_buf[k]) k = seq_fail[k - 1];
++        if (seq_buf[i] == seq_buf[k]) k += 1;
++        seq_fail[i] = @intCast(k);
++    }
++}
++
++fn now() i96 {
++    return std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++}
++
++fn wake() void {
++    if (waker) |w| w();
++}
++
++/// The read thread: parses `batch`, cut after each match of the trigger,
++/// and waits at each until its shot is written.
++pub fn feed(io: *Termio, batch: []const u8) void {
++    if (comptime !enabled) return io.processOutput(batch);
++    last_output_ns.store(@intCast(now()), .release);
++    if (mode != .seq or seq_len == 0) return io.processOutput(batch);
++    var start: usize = 0;
++    for (batch, 0..) |b, i| {
++        while (matched > 0 and b != seq_buf[matched]) matched = seq_fail[matched - 1];
++        if (b == seq_buf[matched]) matched += 1;
++        if (matched < seq_len) continue;
++        matched = seq_fail[seq_len - 1];
++        io.processOutput(batch[start .. i + 1]);
++        start = i + 1;
++        if (!awaitShot()) return;
++    }
++    if (start < batch.len) io.processOutput(batch[start..]);
++}
++
++fn awaitShot() bool {
++    const io = global.io();
++    mutex.lockUncancelable(io);
++    defer mutex.unlock(io);
++    if (stopped) return false;
++    waiting = true;
++    wake();
++    while (waiting and !stopped) cond.waitUncancelable(io, &mutex);
++    return !stopped;
++}
++
++/// Whether a match waits for its shot.
++pub fn pending() bool {
++    if (comptime !enabled) return false;
++    const io = global.io();
++    mutex.lockUncancelable(io);
++    defer mutex.unlock(io);
++    return waiting;
++}
++
++/// The shot a match waited for is written: parsing goes on, or, with
++/// `stop`, ends.
++pub fn release(stop: bool) void {
++    if (comptime !enabled) return;
++    const io = global.io();
++    mutex.lockUncancelable(io);
++    defer mutex.unlock(io);
++    waiting = false;
++    if (stop) stopped = true;
++    cond.broadcast(io);
++}
++
++/// The read thread: the program's output is over (the pty closed).
++pub fn outputEnded() void {
++    if (comptime !enabled) return;
++    ended_flag.store(true, .release);
++    wake();
++}
++
++pub fn ended() bool {
++    return ended_flag.load(.acquire);
++}
++
++/// The surface: the program exited. True when the headless runtime takes
++/// it, and the surface shows nothing about it.
++pub fn childExited(code: u32) bool {
++    if (comptime !enabled) return false;
++    exited_code.store(code, .release);
++    wake();
++    return true;
++}
++
++/// The program's exit status, once it exited.
++pub fn exitCode() ?u32 {
++    const c = exited_code.load(.acquire);
++    return if (c < 0) null else @intCast(c);
++}
++
++/// When the program last wrote, on the awake clock (ns); 0 before.
++pub fn lastOutput() i96 {
++    return last_output_ns.load(.acquire);
++}
++
++test "the trigger is found across batches, and overlapping" {
++    configure(.seq, "\x1b[?2026l", struct {
++        fn f() void {}
++    }.f);
++    try std.testing.expectEqual(@as(u16, 0), seq_fail[0]);
++    configure(.seq, "aab", struct {
++        fn f() void {}
++    }.f);
++    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0 }, seq_fail[0..3]);
++}

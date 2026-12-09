@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 05/47] hottyterm: the click that focuses a terminal clicks too
+Subject: [PATCH 05/48] hottyterm: the click that focuses a terminal clicks too
  (hotty-focus-click)
 
 Ghostty drops the click that gives a terminal focus: on macOS the view
@@ -30,7 +30,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  5 files changed, 40 insertions(+), 1 deletion(-)
 
 diff --git a/macos/Sources/Ghostty/Ghostty.Config.swift b/macos/Sources/Ghostty/Ghostty.Config.swift
-index fb7325d44..ab6979984 100644
+index fb7325d4..ab697998 100644
 --- a/macos/Sources/Ghostty/Ghostty.Config.swift
 +++ b/macos/Sources/Ghostty/Ghostty.Config.swift
 @@ -351,6 +351,16 @@ extension Ghostty {
@@ -51,7 +51,7 @@ index fb7325d44..ab6979984 100644
              let defaultValue = MacOSTitlebarStyle.transparent
              guard let config = self.config else { return defaultValue }
 diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
-index ac095a560..c15b98d34 100644
+index ac095a56..c15b98d3 100644
 --- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 +++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift	
 @@ -708,6 +708,13 @@ extension Ghostty {
@@ -106,7 +106,7 @@ index ac095a560..c15b98d34 100644
          }
  
 diff --git a/src/Surface.zig b/src/Surface.zig
-index bfc9c7c86..bf6f57b27 100644
+index bfc9c7c8..bf6f57b2 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -347,6 +347,7 @@ const DerivedConfig = struct {
@@ -126,7 +126,7 @@ index bfc9c7c86..bf6f57b27 100644
              .scroll_to_bottom = config.@"scroll-to-bottom",
              .notify_on_command_finish = config.@"notify-on-command-finish",
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 8ae340453..9e5db2609 100644
+index 8ae34045..9e5db260 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
 @@ -2988,7 +2988,7 @@ pub const Surface = extern struct {
@@ -139,7 +139,7 @@ index 8ae340453..9e5db2609 100644
              return;
          }
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 6bda70198..851ee4775 100644
+index 6bda7019..851ee477 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
 @@ -3972,6 +3972,16 @@ term: []const u8 = "xterm-ghostty",

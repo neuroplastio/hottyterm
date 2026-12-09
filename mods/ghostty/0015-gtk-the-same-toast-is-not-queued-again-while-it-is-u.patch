@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 15/47] gtk: the same toast is not queued again while it is up
+Subject: [PATCH 15/48] gtk: the same toast is not queued again while it is up
 
 Each clipboard write toasted "Copied to clipboard", and AdwToastOverlay
 shows toasts one at a time, so a program that wrote the clipboard many
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 21 insertions(+), 2 deletions(-)
 
 diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
-index 8823f731c..42c830745 100644
+index 8823f731..42c83074 100644
 --- a/src/apprt/gtk/class/window.zig
 +++ b/src/apprt/gtk/class/window.zig
 @@ -5,6 +5,7 @@ const adw = @import("adw");
