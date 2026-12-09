@@ -29,18 +29,18 @@ cli/shot.zig and termio/hotty_shot.zig.
  build.zig                 |   2 +-
  src/Surface.zig           |   1 +
  src/apprt.zig             |   3 +-
- src/apprt/headless.zig    | 745 ++++++++++++++++++++++++++++++++++++++
+ src/apprt/headless.zig    | 803 ++++++++++++++++++++++++++++++++++++++
  src/build/Config.zig      |  11 +
  src/build/GhosttyExe.zig  |   5 +-
  src/build/SharedDeps.zig  |   2 +-
  src/build_config.zig      |   1 +
  src/cli/ghostty.zig       |   6 +
- src/cli/shot.zig          |  62 ++++
+ src/cli/shot.zig          |  62 +++
  src/main_ghostty.zig      |   4 +-
  src/termio/Exec.zig       |   4 +-
  src/termio/hotty.zig      |  15 +
  src/termio/hotty_shot.zig | 157 ++++++++
- 14 files changed, 1010 insertions(+), 8 deletions(-)
+ 14 files changed, 1068 insertions(+), 8 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/cli/shot.zig
  create mode 100644 src/termio/hotty_shot.zig
@@ -93,10 +93,10 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..f6ce8fec
+index 00000000..b74510c3
 --- /dev/null
 +++ b/src/apprt/headless.zig
-@@ -0,0 +1,745 @@
+@@ -0,0 +1,803 @@
 +//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
 +//! One surface and no window: the program runs in a pty at the size asked
 +//! for, the renderer draws as it does for a window (the surfaceless EGL
@@ -340,9 +340,59 @@ index 00000000..f6ce8fec
 +    return a;
 +}
 +
-+/// `hottyterm-shot --feed FILE`, the program for --replay and `-`: the
-+/// pty raw, so the bytes reach the terminal as they are and its replies
-+/// echo nowhere, then FILE's bytes.
++extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
++
++/// This executable's absolute path.
++fn selfExe(buf: *[std.posix.PATH_MAX]u8) ![:0]const u8 {
++    switch (comptime builtin.target.os.tag) {
++        .macos => {
++            var size: u32 = buf.len;
++            if (std.c._NSGetExecutablePath(buf, &size) != 0) return error.NoSelfExe;
++            return std.mem.sliceTo(@as([*:0]u8, @ptrCast(buf)), 0);
++        },
++        else => {
++            const n = std.c.readlink("/proc/self/exe", buf, buf.len - 1);
++            if (n <= 0) return error.NoSelfExe;
++            buf[@intCast(n)] = 0;
++            return buf[0..@intCast(n) :0];
++        },
++    }
++}
++
++/// `hottyterm-shot --gate COLS ROWS (--feed FILE | --exec PROGRAM...)`,
++/// the child of every run: it waits until its pty has the size asked
++/// for, so nothing is written to the grid the surface starts with, then
++/// feeds FILE or execs PROGRAM.
++fn gateMain(it: anytype) noreturn {
++    const cols = std.fmt.parseInt(u16, it.next() orelse std.process.exit(2), 10) catch std.process.exit(2);
++    const rows = std.fmt.parseInt(u16, it.next() orelse std.process.exit(2), 10) catch std.process.exit(2);
++    const c = @import("pty-c");
++    const pty = @import("../pty.zig");
++    var waited: u32 = 0;
++    while (waited < 3000) : (waited += 1) {
++        var ws: pty.winsize = undefined;
++        if (c.ioctl(0, c.TIOCGWINSZ, @intFromPtr(&ws)) < 0) break;
++        if (ws.ws_col == cols and ws.ws_row == rows) break;
++        std.Io.sleep(global.io(), .fromMilliseconds(1), .awake) catch {};
++    }
++    const kind = it.next() orelse std.process.exit(2);
++    if (std.mem.eql(u8, kind, "--feed")) feedMain(it.next() orelse std.process.exit(2));
++    if (!std.mem.eql(u8, kind, "--exec")) std.process.exit(2);
++    var argv: [256]?[*:0]const u8 = @splat(null);
++    var n: usize = 0;
++    while (it.next()) |arg| : (n += 1) {
++        if (n + 1 >= argv.len) std.process.exit(2);
++        argv[n] = arg.ptr;
++    }
++    if (n == 0) std.process.exit(2);
++    _ = execvp(argv[0].?, @ptrCast(&argv));
++    std.log.err("+shot: cannot run {s}", .{std.mem.span(argv[0].?)});
++    std.process.exit(127);
++}
++
++/// `--feed FILE`, the program for --replay and `-`: the pty raw, so the
++/// bytes reach the terminal as they are and its replies echo nowhere,
++/// then FILE's bytes.
 +fn feedMain(path: []const u8) noreturn {
 +    const io = global.io();
 +    if (std.posix.tcgetattr(0)) |t0| {
@@ -359,6 +409,15 @@ index 00000000..f6ce8fec
 +    const alloc = std.heap.page_allocator;
 +    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited) catch std.process.exit(1);
 +    std.Io.File.stdout().writeStreamingAll(io, data) catch std.process.exit(1);
++    // The terminal answers a cursor position request only once it has
++    // parsed everything before it. Leaving earlier could close the pty
++    // with bytes the terminal has not read yet, which Linux may drop.
++    std.Io.File.stdout().writeStreamingAll(io, "\x1b[6n") catch std.process.exit(1);
++    var buf: [64]u8 = undefined;
++    while (true) {
++        const n = std.posix.read(0, &buf) catch break;
++        if (n == 0 or std.mem.indexOfScalar(u8, buf[0..n], 'R') != null) break;
++    }
 +    std.process.exit(0);
 +}
 +
@@ -373,13 +432,11 @@ index 00000000..f6ce8fec
 +
 +    pub fn init(self: *App, core_app: *CoreApp, opts: struct {}) !void {
 +        _ = opts;
-+        // The feeder of --replay and `-` is this executable too.
++        // The child of a run is this executable too.
 +        {
 +            var it = global.args().iterate();
 +            _ = it.next();
-+            if (it.next()) |first| if (std.mem.eql(u8, first, "--feed")) {
-+                feedMain(it.next() orelse std.process.exit(2));
-+            };
++            if (it.next()) |first| if (std.mem.eql(u8, first, "--gate")) gateMain(&it);
 +        }
 +
 +        self.* = .{
@@ -478,12 +535,18 @@ index 00000000..f6ce8fec
 +
 +    fn command(self: *App) !configpkg.Command {
 +        const alloc = self.config.arenaAlloc();
++        var list: std.ArrayList([:0]const u8) = .empty;
++        var self_buf: [std.posix.PATH_MAX]u8 = undefined;
++        try list.append(alloc, try alloc.dupeSentinel(u8, try selfExe(&self_buf), 0));
++        try list.append(alloc, "--gate");
++        try list.append(alloc, try std.fmt.allocPrintSentinel(alloc, "{d}", .{self.args.cols}, 0));
++        try list.append(alloc, try std.fmt.allocPrintSentinel(alloc, "{d}", .{self.args.rows}, 0));
 +        const feed_path: []const u8 = switch (self.args.source) {
 +            .none => unreachable,
 +            .exec => |argv| {
-+                const list = try alloc.alloc([:0]const u8, argv.len);
-+                for (argv, 0..) |a, i| list[i] = try alloc.dupeSentinel(u8, a, 0);
-+                return .{ .direct = list };
++                try list.append(alloc, "--exec");
++                for (argv) |a| try list.append(alloc, try alloc.dupeSentinel(u8, a, 0));
++                return .{ .direct = list.items };
 +            },
 +            .replay => |p| p,
 +            .stdin => p: {
@@ -497,19 +560,14 @@ index 00000000..f6ce8fec
 +                break :p path;
 +            },
 +        };
-+        var self_buf: [std.posix.PATH_MAX]u8 = undefined;
-+        const n = std.c.readlink("/proc/self/exe", &self_buf, self_buf.len);
-+        if (n <= 0) return error.NoSelfExe;
 +        const abs = if (std.fs.path.isAbsolute(feed_path)) feed_path else abs: {
 +            var cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
 +            _ = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.NoCwd;
 +            break :abs try std.fs.path.join(alloc, &.{ std.mem.sliceTo(&cwd_buf, 0), feed_path });
 +        };
-+        const list = try alloc.alloc([:0]const u8, 3);
-+        list[0] = try alloc.dupeSentinel(u8, self_buf[0..@intCast(n)], 0);
-+        list[1] = "--feed";
-+        list[2] = try alloc.dupeSentinel(u8, abs, 0);
-+        return .{ .direct = list };
++        try list.append(alloc, "--feed");
++        try list.append(alloc, try alloc.dupeSentinel(u8, abs, 0));
++        return .{ .direct = list.items };
 +    }
 +
 +    fn now() i96 {

@@ -11,7 +11,9 @@
 #     surface's colour is in the shot;
 #   - --when seq cuts the stream after each match: two frames in one write
 #     give two shots, the first of them the first frame's alone;
-#   - --shots past the matches exits 1, with the shots taken still written.
+#   - --shots past the matches exits 1, with the shots taken still written;
+#   - the grid is --size from the first byte: a cell written at the last
+#     row and column, by -e and by stdin, lands there.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 FORK="${HOTTYTERM_GHOSTTY:-$(dirname "$HERE")/ghostty}"
@@ -51,6 +53,10 @@ open(os.path.join(out, "surface.bin"), "wb").write(surface.encode())
 two = "\x1b[?2026h\x1b[2J\x1b[HFRAME ONE\x1b[?2026l\x1b[?2026h\x1b[2J\x1b[HFRAME TWO\x1b[?2026l"
 open(os.path.join(out, "two.bin"), "wb").write(two.encode())
 open(os.path.join(out, "one.bin"), "wb").write(two[: two.index("\x1b[?2026l") + 8].encode())
+red = "\x1b[48;2;255;0;0m \x1b[0m"
+grid = "\x1b[H\x1b[2J" + "".join(f"\x1b[{r};1Hrow {r}" for r in range(1, 52)) + \
+    f"\x1b[1;85H{red}\x1b[51;85H{red}\x1b[51;1H"
+open(os.path.join(out, "grid.bin"), "wb").write(grid.encode())
 EOF
 
 # pixel <png> <x> <y>: the pixel's colour as rrggbb.
@@ -95,5 +101,20 @@ run --size 20x3 --when seq --shots 5 --dir "$OUT/more" - <"$OUT/two.bin" >/dev/n
 code=$?
 set -e
 if [ "$code" = 1 ]; then ok "fewer shots than asked exits 1"; else bad "fewer shots than asked exited $code"; fi
+
+# The last column of rows 1 and 51 at 85x51: the PNG is the grid plus the
+# pinned 2px padding, so a cell's middle is 2 + (i + 0.5) * cell.
+corners() {
+  sz=$(python3 -c "import struct;d=open('$1','rb').read();w,h=struct.unpack('>II',d[16:24]);print(w,h)")
+  w=${sz% *}; h=${sz#* }
+  cx=$(( 2 + (w - 4) * 169 / 170 )); top=$(( 2 + (h - 4) / 102 )); bottom=$(( 2 + (h - 4) * 101 / 102 ))
+  echo "$(pixel "$1" $cx $top) $(pixel "$1" $cx $bottom)"
+}
+run --size 85x51 -o "$OUT/grid-stdin.png" - <"$OUT/grid.bin" >/dev/null || bad "the 85x51 stdin shot exited $?"
+run --size 85x51 -o "$OUT/grid-exec.png" -e cat "$OUT/grid.bin" >/dev/null || bad "the 85x51 -e shot exited $?"
+for f in stdin exec; do
+  got=$(corners "$OUT/grid-$f.png")
+  if [ "$got" = "ff0000 ff0000" ]; then ok "the grid is 85x51 from the first byte ($f)"; else bad "85x51 by $f: last cells of rows 1 and 51 are $got"; fi
+done
 
 exit $fail
