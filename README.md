@@ -463,7 +463,8 @@ scripts/perf.sh               # what dash.py costs, per thread (docs/performance
 The binary is `../ghostty/zig-out/bin/hottyterm`. Its application id is its own,
 so it runs next to an installed Ghostty.
 
-On Linux the build also makes `hottyterm-shot`, a headless runtime with no GTK:
+The build also makes `hottyterm-shot`, a headless runtime with no window, next to
+`bin/hottyterm` on Linux and in `hottyterm.app/Contents/MacOS` on macOS:
 `hottyterm +shot` writes what a window would show as PNG, with no display.
 
 ```sh

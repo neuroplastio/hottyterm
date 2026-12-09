@@ -7,42 +7,50 @@ Subject: [PATCH 48/48] hottyterm: +shot, a headless runtime that writes a
 `hottyterm +shot --size COLSxROWS (-e PROGRAM... | --replay FILE | -)`
 runs a program, or feeds terminal bytes, in one surface with no window and
 writes what a window would show as PNG. The runtime is a second build of
-the same tree, `-Dapp-runtime=none -Dhottyterm-headless=true`, installed as
-hottyterm-shot; `+shot` in the app execs it.
+the same tree, `-Dhottyterm-headless=true` (with `-Dapp-runtime=none` on
+Linux), installed as hottyterm-shot; `+shot` in the app execs it.
 
-The renderer draws as it does for a window, on its surfaceless EGL device,
-with CPU frames read back into memory. A shot is taken when the program
-exits or the input ends (default), after an idle time, or at each match of
-a byte sequence (`--on`, default the end of a synchronized update), where
-the read thread stops parsing until the shot is written. Every shot waits
-for the stream to settle: no synchronized update open, no hotty paint in
-flight or asked for, nothing dirty; then it takes a fresh frame.
+The renderer draws as it does for a window and the frame is read back:
+on Linux from its surfaceless EGL device, on macOS from the Metal
+target's IOSurface, turned from Display P3 back to sRGB. A shot is taken
+when the program exits or the input ends (default), after an idle time,
+or at each match of a byte sequence (`--on`, default the end of a
+synchronized update), where the read thread stops parsing until the shot
+is written. Every shot waits for the stream to settle: no synchronized
+update open, no hotty paint in flight or asked for, nothing dirty; then
+it takes a fresh frame. The child waits until its pty has the size asked
+for before it writes.
 
 Upstream hooks: the read thread's processOutput call and its EOF in
-termio/Exec.zig (2 lines), the child-exit message in Surface.zig (1),
-the runtime switch in apprt.zig (2), the build option and its EGL link
-(build.zig, build/Config.zig, build/SharedDeps.zig, build_config.zig,
-build/GhosttyExe.zig), the action in cli/ghostty.zig and its skip in
-main_ghostty.zig. The rest is new files: apprt/headless.zig,
-cli/shot.zig and termio/hotty_shot.zig.
+termio/Exec.zig, and its login(1) wrapper on macOS (3 lines); the
+child-exit message in Surface.zig (1); the runtime switch in apprt.zig
+(2); Metal.zig's view, size and present (26); the build option and its
+links (build.zig, build/Config.zig, build/SharedDeps.zig,
+build_config.zig, build/GhosttyExe.zig); the action in cli/ghostty.zig
+and its skip in main_ghostty.zig. The rest is new files:
+apprt/headless.zig, cli/shot.zig, termio/hotty_shot.zig and
+renderer/metal/Headless.zig.
 ---
- build.zig                 |   2 +-
- src/Surface.zig           |   1 +
- src/apprt.zig             |   3 +-
- src/apprt/headless.zig    | 803 ++++++++++++++++++++++++++++++++++++++
- src/build/Config.zig      |  11 +
- src/build/GhosttyExe.zig  |   5 +-
- src/build/SharedDeps.zig  |   2 +-
- src/build_config.zig      |   1 +
- src/cli/ghostty.zig       |   6 +
- src/cli/shot.zig          |  62 +++
- src/main_ghostty.zig      |   4 +-
- src/termio/Exec.zig       |   4 +-
- src/termio/hotty.zig      |  15 +
- src/termio/hotty_shot.zig | 157 ++++++++
- 14 files changed, 1068 insertions(+), 8 deletions(-)
+ build.zig                       |   2 +-
+ src/Surface.zig                 |   1 +
+ src/apprt.zig                   |   3 +-
+ src/apprt/headless.zig          | 810 ++++++++++++++++++++++++++++++++
+ src/build/Config.zig            |  11 +
+ src/build/GhosttyExe.zig        |  17 +-
+ src/build/SharedDeps.zig        |   2 +-
+ src/build_config.zig            |   1 +
+ src/cli/ghostty.zig             |   6 +
+ src/cli/shot.zig                |  74 +++
+ src/main_ghostty.zig            |   4 +-
+ src/renderer/Metal.zig          |  26 +
+ src/renderer/metal/Headless.zig | 122 +++++
+ src/termio/Exec.zig             |   6 +-
+ src/termio/hotty.zig            |  15 +
+ src/termio/hotty_shot.zig       | 157 +++++++
+ 16 files changed, 1247 insertions(+), 10 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/cli/shot.zig
+ create mode 100644 src/renderer/metal/Headless.zig
  create mode 100644 src/termio/hotty_shot.zig
 
 diff --git a/build.zig b/build.zig
@@ -93,10 +101,10 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..b74510c3
+index 00000000..86c31f3f
 --- /dev/null
 +++ b/src/apprt/headless.zig
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,810 @@
 +//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
 +//! One surface and no window: the program runs in a pty at the size asked
 +//! for, the renderer draws as it does for a window (the surfaceless EGL
@@ -476,6 +484,8 @@ index 00000000..b74510c3
 +        config.@"window-width" = 0;
 +        config.@"window-height" = 0;
 +        config.@"wait-after-command" = false;
++        // Frames are drawn when asked for, never at a display's pace.
++        config.@"window-vsync" = false;
 +        if (comptime builtin.target.os.tag == .linux) config.@"linux-cgroup" = .never;
 +        self.config = config;
 +    }
@@ -711,10 +721,7 @@ index 00000000..b74510c3
 +                if (frame == null) nap();
 +            }
 +        }
-+        const mem = switch (frame.?) {
-+            .memory => |m| m,
-+            .dmabuf => return error.DmabufFrame,
-+        };
++        const mem = memoryOf(frame.?) orelse return error.DmabufFrame;
 +        try writePng(self.arena.allocator(), path, mem.width, mem.height, mem.pixels);
 +        const a = &self.args;
 +        var line: std.Io.Writer.Allocating = .init(self.arena.allocator());
@@ -731,6 +738,14 @@ index 00000000..b74510c3
 +        try std.Io.File.stdout().writeStreamingAll(io, line.written());
 +    }
 +};
++
++/// A frame's pixels in memory, if that is what it is: OpenGL can export a
++/// DMABUF instead, Metal's headless frames are memory alone.
++fn memoryOf(frame: anytype) ?@TypeOf(frame).Memory {
++    return switch (frame) {
++        inline else => |v, tag| if (comptime tag == .memory) v else null,
++    };
++}
 +
 +fn jsonString(w: *std.Io.Writer, s: []const u8) !void {
 +    try w.writeByte('"');
@@ -944,7 +959,7 @@ index c3537c24..b71055a0 100644
      };
  }
 diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
-index 698a6c95..e1e40419 100644
+index 698a6c95..477ae22a 100644
 --- a/src/build/GhosttyExe.zig
 +++ b/src/build/GhosttyExe.zig
 @@ -24,7 +24,10 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
@@ -959,8 +974,27 @@ index 698a6c95..e1e40419 100644
  
      // Set PIE if requested
      if (cfg.pie) exe.pie = true;
+@@ -44,7 +47,17 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
+     }
+     // A packaged build keeps the library in lib/ next to bin/.
+     if (cfg.target.result.os.tag == .linux) exe.root_module.addRPathSpecial("$ORIGIN/../lib");
+-    exe.root_module.linkSystemLibrary("hotty_blitz", .{});
++    if (cfg.target.result.os.tag.isDarwin()) {
++        // On macOS only hottyterm-shot is this exe: static, one file to
++        // put in the app, with what the Rust library links.
++        exe.root_module.linkSystemLibrary("hotty_blitz", .{ .preferred_link_mode = .static });
++        exe.root_module.linkSystemLibrary("iconv", .{});
++        exe.root_module.linkSystemLibrary("objc", .{});
++        exe.root_module.linkFramework("Foundation", .{});
++        exe.root_module.linkFramework("CoreText", .{});
++        exe.root_module.linkFramework("CoreGraphics", .{});
++        exe.root_module.linkFramework("CoreFoundation", .{});
++    } else exe.root_module.linkSystemLibrary("hotty_blitz", .{});
+ 
+     // Check for possible issues
+     try checkNixShell(exe, cfg);
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index c502de2c..3dbb4332 100644
+index c502de2c..e34e0eb1 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -703,7 +703,7 @@ pub fn add(
@@ -968,7 +1002,7 @@ index c502de2c..3dbb4332 100644
  
          // Link EGL for GTK.
 -        if (self.config.app_runtime == .gtk) {
-+        if (self.config.app_runtime == .gtk or self.config.hottyterm_headless) { // hottyterm
++        if (self.config.app_runtime == .gtk or (self.config.hottyterm_headless and self.config.target.result.os.tag == .linux)) { // hottyterm
              step.root_module.addCSourceFile(.{
                  .file = b.path("vendor/glad/src/glad_egl.c"),
                  .flags = &.{},
@@ -1024,10 +1058,10 @@ index 2352797d..dc5f101b 100644
      }
 diff --git a/src/cli/shot.zig b/src/cli/shot.zig
 new file mode 100644
-index 00000000..af2090cf
+index 00000000..ff2e9cac
 --- /dev/null
 +++ b/src/cli/shot.zig
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,74 @@
 +//! hottyterm: `+shot` runs hottyterm-shot, the headless runtime
 +//! (apprt/headless.zig), installed next to this executable. Every
 +//! argument after `+shot` goes to it as it is.
@@ -1054,18 +1088,30 @@ index 00000000..af2090cf
 +/// the cells and hotty surfaces as a hottyterm window shows them, written
 +/// as PNG. `hottyterm +shot --help` lists the flags.
 +pub fn run(alloc: Allocator) !u8 {
-+    if (comptime builtin.target.os.tag != .linux) {
-+        std.log.err("+shot runs on Linux only", .{});
++    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
++        std.log.err("+shot runs on Linux and macOS only", .{});
 +        return 1;
 +    }
 +
 +    var self_buf: [std.posix.PATH_MAX]u8 = undefined;
-+    const n = std.c.readlink("/proc/self/exe", &self_buf, self_buf.len);
-+    if (n <= 0) {
-+        std.log.err("+shot: cannot find this executable", .{});
-+        return 1;
-+    }
-+    const self_path = self_buf[0..@intCast(n)];
++    const self_path: []const u8 = switch (comptime builtin.target.os.tag) {
++        .macos => path: {
++            var size: u32 = self_buf.len;
++            if (std.c._NSGetExecutablePath(&self_buf, &size) != 0) {
++                std.log.err("+shot: cannot find this executable", .{});
++                return 1;
++            }
++            break :path std.mem.sliceTo(&self_buf, 0);
++        },
++        else => path: {
++            const n = std.c.readlink("/proc/self/exe", &self_buf, self_buf.len);
++            if (n <= 0) {
++                std.log.err("+shot: cannot find this executable", .{});
++                return 1;
++            }
++            break :path self_buf[0..@intCast(n)];
++        },
++    };
 +    const dir = std.fs.path.dirname(self_path) orelse ".";
 +    const shot_path = try std.fmt.allocPrintSentinel(alloc, "{s}/hottyterm-shot", .{dir}, 0);
 +    defer alloc.free(shot_path);
@@ -1112,8 +1158,208 @@ index edc7d28b..7a9e9c7c 100644
          const stdout = std.io.getStdOut().writer();
          try stdout.print("Usage: ghostty +<action> [flags]\n\n", .{});
          try stdout.print(
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+index 82f395a2..21134078 100644
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -19,6 +19,8 @@ const mtl = @import("metal/api.zig");
+ const IOSurfaceLayer = @import("metal/IOSurfaceLayer.zig");
+ const HottyLayers = @import("metal/HottyLayers.zig"); // hottyterm
+ const hotty_layers = @import("hotty_layers.zig"); // hottyterm
++const build_config = @import("../build_config.zig"); // hottyterm
++const Headless = @import("metal/Headless.zig"); // hottyterm
+ pub const Device = @import("metal/Device.zig");
+ 
+ pub const GraphicsAPI = Metal;
+@@ -54,6 +56,9 @@ hotty: ?*HottyLayers = null,
+ /// The shared render device.
+ device: *const Device,
+ 
++/// hottyterm: hottyterm-shot's frame size, with no layer to read it from.
++headless_size: [2]u32 = .{ 0, 0 },
++
+ /// MTLCommandQueue
+ queue: objc.Object,
+ 
+@@ -80,6 +85,14 @@ pub fn init(
+     const queue = mtl_device.msgSend(objc.Object, objc.sel("newCommandQueue"), .{});
+     errdefer queue.release();
+ 
++    // hottyterm: hottyterm-shot has no view; its frames go to memory.
++    if (comptime build_config.hottyterm_headless) return .{
++        .layer = try IOSurfaceLayer.init(),
++        .device = device,
++        .queue = queue,
++        .blending = opts.config.blending,
++    };
++
+     const ViewInfo = struct {
+         view: objc.Object,
+         scaleFactor: f64,
+@@ -213,6 +226,7 @@ pub fn initShaders(
+ 
+ /// Get the current size of the runtime surface.
+ pub fn surfaceSize(self: *const Metal) !struct { width: u32, height: u32 } {
++    if (comptime build_config.hottyterm_headless) return .{ .width = self.headless_size[0], .height = self.headless_size[1] }; // hottyterm
+     const bounds = self.layer.layer.getProperty(graphics.Rect, "bounds");
+     const scale = self.layer.layer.getProperty(f64, "contentsScale");
+ 
+@@ -231,6 +245,14 @@ pub fn surfaceSize(self: *const Metal) !struct { width: u32, height: u32 } {
+     };
+ }
+ 
++/// hottyterm: the renderer's size is hottyterm-shot's frame size.
++pub fn setViewport(self: *Metal, width: u32, height: u32) void {
++    self.headless_size = .{ width, height };
++}
++
++/// hottyterm: hottyterm-shot's frames, in memory (metal/Headless.zig).
++pub const ExportedFrame = if (build_config.hottyterm_headless) Headless.ExportedFrame else void;
++
+ /// Initialize a new render target which can be presented by this API.
+ pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
+     return Target.init(.{
+@@ -250,6 +272,10 @@ pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
+ 
+ /// Present the provided target.
+ pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
++    if (comptime build_config.hottyterm_headless) { // hottyterm
++        const renderer: *Renderer = @alignCast(@fieldParentPtr("api", self));
++        return renderer.pushFrame(try Headless.read(target.surface, target.width, target.height));
++    }
+     if (self.hotty) |h| h.stage(target.surface, target.hotty_geometry.items);
+     if (sync) {
+         self.layer.setSurfaceSync(target.surface, self.hotty);
+diff --git a/src/renderer/metal/Headless.zig b/src/renderer/metal/Headless.zig
+new file mode 100644
+index 00000000..537b7cc8
+--- /dev/null
++++ b/src/renderer/metal/Headless.zig
+@@ -0,0 +1,122 @@
++//! hottyterm: the frames of hottyterm-shot on macOS (apprt/headless.zig).
++//! There is no view and no layer to show them: a finished target's
++//! IOSurface is read back into memory, in the layout OpenGL's frames have
++//! (RGBA8, premultiplied, bottom row first), and in sRGB. The renderer
++//! always draws in Display P3 (shaders.metal's load_color); the frames are
++//! turned back, so a shot has the same colours on every platform.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const macos = @import("macos");
++const IOSurface = macos.iosurface.IOSurface;
++
++extern "c" fn IOSurfaceLock(buffer: *IOSurface, options: u32, seed: ?*u32) i32;
++extern "c" fn IOSurfaceUnlock(buffer: *IOSurface, options: u32, seed: ?*u32) i32;
++extern "c" fn IOSurfaceGetBaseAddress(buffer: *IOSurface) ?[*]u8;
++extern "c" fn IOSurfaceGetBytesPerRow(buffer: *IOSurface) usize;
++const lock_read_only: u32 = 1;
++
++/// A finished frame, as OpenGL.ExportedFrame's `memory`.
++pub const ExportedFrame = union(enum) {
++    memory: Memory,
++
++    /// RGBA8 pixel data with premultiplied alpha, tightly packed
++    /// (`width * 4` bytes per row), bottom row first, in CPU memory.
++    pub const Memory = struct {
++        width: u32,
++        height: u32,
++        pixels: []u8,
++        alloc: Allocator,
++
++        pub fn deinit(self: Memory) void {
++            self.alloc.free(self.pixels);
++        }
++    };
++
++    pub fn deinit(self: ExportedFrame) void {
++        switch (self) {
++            .memory => |v| v.deinit(),
++        }
++    }
++};
++
++/// Reads `surface`, BGRA8 premultiplied in Display P3, once the GPU has
++/// finished with it (the command buffer's completion).
++pub fn read(surface: *IOSurface, width: usize, height: usize) !ExportedFrame {
++    const alloc = std.heap.c_allocator;
++    const pixels = try alloc.alloc(u8, width * height * 4);
++    errdefer alloc.free(pixels);
++
++    if (IOSurfaceLock(surface, lock_read_only, null) != 0) return error.IOSurfaceLock;
++    defer _ = IOSurfaceUnlock(surface, lock_read_only, null);
++    const base = IOSurfaceGetBaseAddress(surface) orelse return error.IOSurfaceLock;
++    const stride = IOSurfaceGetBytesPerRow(surface);
++
++    var t: Tables = undefined;
++    t.init();
++    for (0..height) |y| {
++        const src = base[y * stride ..][0 .. width * 4];
++        const dst = pixels[(height - 1 - y) * width * 4 ..][0 .. width * 4];
++        for (0..width) |x| {
++            const p = src[x * 4 ..][0..4];
++            const a = p[3];
++            const d = dst[x * 4 ..][0..4];
++            if (a == 0) {
++                d.* = .{ 0, 0, 0, 0 };
++                continue;
++            }
++            // BGRA, premultiplied: straight, linear, sRGB, encoded, and
++            // premultiplied again.
++            var rgb: [3]f32 = undefined;
++            inline for (.{ 2, 1, 0 }, 0..) |k, i| {
++                const v: u32 = if (a == 255) p[k] else @min(255, (@as(u32, p[k]) * 255 + a / 2) / a);
++                rgb[i] = t.decode[v];
++            }
++            const out = [3]f32{
++                1.2249401 * rgb[0] - 0.2249404 * rgb[1],
++                -0.0420569 * rgb[0] + 1.0420571 * rgb[1],
++                -0.0196376 * rgb[0] - 0.0786361 * rgb[1] + 1.0982735 * rgb[2],
++            };
++            inline for (0..3) |i| {
++                const lin = std.math.clamp(out[i], 0, 1);
++                const v: u32 = t.encode[@intFromFloat(@round(lin * (encode_len - 1)))];
++                d[i] = @intCast(if (a == 255) v else (v * a + 127) / 255);
++            }
++            d[3] = a;
++        }
++    }
++
++    return .{ .memory = .{
++        .width = @intCast(width),
++        .height = @intCast(height),
++        .pixels = pixels,
++        .alloc = alloc,
++    } };
++}
++
++const encode_len = 4096;
++
++/// The sRGB transfer function both ways, for 8-bit values in and out.
++const Tables = struct {
++    decode: [256]f32,
++    encode: [encode_len]u8,
++
++    fn init(self: *Tables) void {
++        for (&self.decode, 0..) |*v, i| {
++            const c = @as(f32, @floatFromInt(i)) / 255;
++            v.* = if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
++        }
++        for (&self.encode, 0..) |*v, i| {
++            const l = @as(f32, @floatFromInt(i)) / (encode_len - 1);
++            const c = if (l <= 0.0031308) l * 12.92 else 1.055 * std.math.pow(f32, l, 1 / 2.4) - 0.055;
++            v.* = @intFromFloat(@round(std.math.clamp(c, 0, 1) * 255));
++        }
++    }
++};
++
++test "an sRGB grey goes through P3 and back unchanged" {
++    var t: Tables = undefined;
++    t.init();
++    for ([_]u8{ 0, 1, 17, 128, 200, 255 }) |v| {
++        try std.testing.expectEqual(v, t.encode[@intFromFloat(@round(t.decode[v] * (encode_len - 1)))]);
++    }
++}
 diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
-index 238c20cb..0c3f6253 100644
+index 238c20cb..0cf612e8 100644
 --- a/src/termio/Exec.zig
 +++ b/src/termio/Exec.zig
 @@ -1484,7 +1484,7 @@ pub const ReadThread = struct {
@@ -1134,6 +1380,15 @@ index 238c20cb..0c3f6253 100644
              hotty.trace.spanN("term.parse", t_parse, batch.len);
  
              {
+@@ -1853,7 +1853,7 @@ fn execCommand(
+     // If we're on macOS, we have to use `login(1)` to get all of
+     // the proper environment variables set, a login shell, and proper
+     // hushlogin behavior.
+-    if (comptime builtin.target.os.tag.isDarwin()) darwin: {
++    if (comptime builtin.target.os.tag.isDarwin() and !hotty.shot.enabled) darwin: { // hottyterm: no login banner in a shot
+         const passwd = passwdpkg.get(alloc) catch |err| {
+             log.warn("failed to read passwd, not using a login shell err={}", .{err});
+             break :darwin;
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
 index b59b5fb2..bf495eee 100644
 --- a/src/termio/hotty.zig

@@ -46,6 +46,12 @@ echo "== GhosttyKit"
 cd "$FORK"
 HOTTY_BLITZ_LIB="$LIB" HOTTYTERM_LABEL="$LABEL" HOTTYTERM_EMOJI_SBIX="$SBIX" "$ZIG" build -Doptimize=ReleaseFast -Dcpu=baseline -Demit-macos-app=false -Dxcframework-target=native
 
+echo "== hottyterm-shot"
+# The headless runtime `hottyterm +shot` runs (mods/ghostty/shot.md), next
+# to the app's executable in Contents/MacOS.
+HOTTY_BLITZ_LIB="$LIB" HOTTYTERM_LABEL="$LABEL" "$ZIG" build -Doptimize=ReleaseFast -Dcpu=baseline \
+  -Dhottyterm-headless=true -Demit-xcframework=false -Demit-macos-app=false -p .zig-cache/shot
+
 echo "== the app"
 # hotty-blitz goes into the app's own link, not into GhosttyKit's archive:
 # no upstream build change, and libtool's warnings about Rust's empty
@@ -67,6 +73,7 @@ rm -rf "$APP"
 cp -R build/ReleaseLocal/Ghostty.app "$APP"
 
 # The licence and the third-party notices go into the app's resources.
+cp "$FORK/.zig-cache/shot/bin/hottyterm-shot" "$APP/Contents/MacOS/hottyterm-shot"
 cp "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 python3 "$HERE/scripts/notices.py" --platform macos-arm64 --target aarch64-apple-darwin \
   --fork "$FORK" --blitz "$BLITZ" \

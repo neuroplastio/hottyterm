@@ -23,8 +23,10 @@ find_dir() {  # find_dir <file inside> <candidates...>
   return 1
 }
 HOTTY="$(find_dir SPEC.md "${HOTTY_DIR:-}" "$(dirname "$HERE")/../hotty/main")" || { echo "no hotty checkout: set HOTTY_DIR" >&2; exit 1; }
-GTK="$FORK/zig-out/bin/hottyterm"
-SHOT="$FORK/zig-out/bin/hottyterm-shot"
+# HOTTYTERM_BIN and HOTTYTERM_SHOT name other builds: on macOS the app's
+# executable and the hottyterm-shot beside it.
+GTK="${HOTTYTERM_BIN:-$FORK/zig-out/bin/hottyterm}"
+SHOT="${HOTTYTERM_SHOT:-$(dirname "$GTK")/hottyterm-shot}"
 [ -x "$SHOT" ] || { echo "not built: make build" >&2; exit 1; }
 
 OUT="$HERE/out/shot"; rm -rf "$OUT"; mkdir -p "$OUT"
@@ -75,6 +77,12 @@ print("%02x%02x%02x" % tuple(p))
 EOF
 }
 
+# near <rrggbb> <rrggbb>: within 4 per channel (macOS draws in Display P3,
+# turned back to sRGB for the PNG).
+near() {
+  python3 -c "import sys; a, b = bytes.fromhex(sys.argv[1]), bytes.fromhex(sys.argv[2]); sys.exit(max(abs(x - y) for x, y in zip(a, b)) > 4)" "$1" "$2"
+}
+
 fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
@@ -89,7 +97,7 @@ if cmp -s "$OUT/a.png" "$OUT/b.png"; then ok "the same bytes give the same PNG";
 cw=$(python3 -c "import struct;d=open('$OUT/a.png','rb').read();w,h=struct.unpack('>II',d[16:24]);print(w,h)")
 w=${cw% *}; h=${cw#* }
 px=$(pixel "$OUT/a.png" $((w * 6 / 40)) $((h * 7 / 16)))
-if [ "$px" = ff00ff ]; then ok "the end of input waited for the surface's paint"; else bad "no surface at the end of input (pixel $px)"; fi
+if near "$px" ff00ff; then ok "the end of input waited for the surface's paint"; else bad "no surface at the end of input (pixel $px)"; fi
 
 run --size 20x3 --when seq --shots 2 --dir "$OUT" - <"$OUT/two.bin" >/dev/null || bad "the seq run exited $?"
 run --size 20x3 -o "$OUT/one.png" - <"$OUT/one.bin" >/dev/null || true
@@ -114,7 +122,7 @@ run --size 85x51 -o "$OUT/grid-stdin.png" - <"$OUT/grid.bin" >/dev/null || bad "
 run --size 85x51 -o "$OUT/grid-exec.png" -e cat "$OUT/grid.bin" >/dev/null || bad "the 85x51 -e shot exited $?"
 for f in stdin exec; do
   got=$(corners "$OUT/grid-$f.png")
-  if [ "$got" = "ff0000 ff0000" ]; then ok "the grid is 85x51 from the first byte ($f)"; else bad "85x51 by $f: last cells of rows 1 and 51 are $got"; fi
+  if near "${got% *}" ff0000 && near "${got#* }" ff0000; then ok "the grid is 85x51 from the first byte ($f)"; else bad "85x51 by $f: last cells of rows 1 and 51 are $got"; fi
 done
 
 exit $fail

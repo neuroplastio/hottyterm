@@ -220,6 +220,12 @@ jobs:
       - id: blitz
         run: echo "sha=$(git -C hotty-blitz/main rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # hotty's Python client writes the +shot test's frames.
+      - uses: actions/checkout@v7
+        with:
+          repository: neuroplastio/hotty
+          path: hotty/main
+
       - name: Xcode
         run: xcodebuild -version
 
@@ -259,6 +265,22 @@ jobs:
         env:
           HOTTY_BLITZ_DIR: ${{ github.workspace }}/hotty-blitz/main
         run: hottyterm/main/scripts/build-macos.sh
+
+      # hottyterm +shot, headless with Metal: the Linux test, on the app.
+      - name: Shot test
+        env:
+          HOTTY_DIR: ${{ github.workspace }}/hotty/main
+        run: |
+          app=hottyterm/main/out/hottyterm.app
+          exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
+          HOTTYTERM_BIN="$PWD/$app/Contents/MacOS/$exe" hottyterm/main/scripts/shot-test.sh
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: shot-test-macos
+          path: hottyterm/main/out/shot
+          retention-days: 7
 
       - name: Save caches
         if: ${{ !cancelled() }}
