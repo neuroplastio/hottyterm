@@ -1232,7 +1232,7 @@ index 82f395a2..21134078 100644
          self.layer.setSurfaceSync(target.surface, self.hotty);
 diff --git a/src/renderer/metal/Headless.zig b/src/renderer/metal/Headless.zig
 new file mode 100644
-index 00000000..537b7cc8
+index 00000000..d3ffee22
 --- /dev/null
 +++ b/src/renderer/metal/Headless.zig
 @@ -0,0 +1,122 @@
@@ -1345,7 +1345,7 @@ index 00000000..537b7cc8
 +        }
 +        for (&self.encode, 0..) |*v, i| {
 +            const l = @as(f32, @floatFromInt(i)) / (encode_len - 1);
-+            const c = if (l <= 0.0031308) l * 12.92 else 1.055 * std.math.pow(f32, l, 1 / 2.4) - 0.055;
++            const c = if (l <= 0.0031308) l * 12.92 else 1.055 * std.math.pow(f32, l, 1.0 / 2.4) - 0.055;
 +            v.* = @intFromFloat(@round(std.math.clamp(c, 0, 1) * 255));
 +        }
 +    }
