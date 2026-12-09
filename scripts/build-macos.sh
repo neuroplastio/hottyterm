@@ -49,7 +49,7 @@ HOTTY_BLITZ_LIB="$LIB" HOTTYTERM_LABEL="$LABEL" HOTTYTERM_EMOJI_SBIX="$SBIX" "$Z
 echo "== hottyterm-shot"
 # The headless runtime `hottyterm +shot` runs (mods/ghostty/shot.md), next
 # to the app's executable in Contents/MacOS.
-HOTTY_BLITZ_LIB="$LIB" HOTTYTERM_LABEL="$LABEL" "$ZIG" build -Doptimize=ReleaseFast -Dcpu=baseline \
+HOTTY_BLITZ_LIB="$LIB" HOTTYTERM_LABEL="$LABEL" HOTTYTERM_EMOJI_SBIX="$SBIX" "$ZIG" build -Doptimize=ReleaseFast -Dcpu=baseline \
   -Dhottyterm-headless=true -Demit-xcframework=false -Demit-macos-app=false -p .zig-cache/shot
 
 echo "== the app"
