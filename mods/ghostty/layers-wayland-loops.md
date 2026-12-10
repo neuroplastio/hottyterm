@@ -12,8 +12,9 @@ GLib timer for the window. A fade is its two images, the high one at the
 curve's opacity through `wp_alpha_modifier_v1`, set at each frame
 callback. A flipbook's commits wait for their frame callback too, so a
 hidden window plays nothing. Each is padded to whole surface units, as the
-layer is. A layer plays loops only while it is a subsurface: one GTK draws
-gives them back, and hotty-blitz delivers its whole frame again and paints
+layer is. A layer plays loops only while it is a subsurface with no layer over
+it (Hyprland draws nested subsurfaces over every other layer): one GTK
+draws, or one under another, gives them back, and hotty-blitz delivers its whole frame again and paints
 them itself; once it is a subsurface again, the refused offer is asked for
 again (`Layers.setPlayable`). Without the alpha modifier, fades are
 refused. It binds `wp_alpha_modifier_v1` with the registry Ghostty keeps

@@ -8,12 +8,12 @@ Negotiate the optional feedback callback, retain versioned buffers and atomicall
 ---
  src/apprt/gtk/class/render_surface.zig | 290 +-------
  src/apprt/gtk/hotty_gl_layers.zig      | 660 ++++++++++++++++++
- src/apprt/gtk/hotty_subsurfaces.zig    |  10 +-
+ src/apprt/gtk/hotty_subsurfaces.zig    |  11 +-
  src/renderer/hotty_layers.zig          | 927 +++++++++++++++++++++++--
  src/termio/Termio.zig                  |  12 +-
  src/termio/hotty.zig                   | 124 +++-
  src/termio/hotty_ready.zig             | 129 ++++
- 7 files changed, 1814 insertions(+), 338 deletions(-)
+ 7 files changed, 1815 insertions(+), 338 deletions(-)
  create mode 100644 src/apprt/gtk/hotty_gl_layers.zig
  create mode 100644 src/termio/hotty_ready.zig
 
@@ -1061,10 +1061,10 @@ index 00000000..511a07d0
 +    }
 +};
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
-index 83e88f98..76387ed4 100644
+index 6662bb10..01a4d557 100644
 --- a/src/apprt/gtk/hotty_subsurfaces.zig
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
-@@ -340,7 +340,7 @@ fn notify(ctx: *anyopaque) bool {
+@@ -362,7 +362,7 @@ fn notify(ctx: *anyopaque) bool {
  /// is drawing, and sets `gtk_draws[i]` for each one GTK must draw itself.
  /// With `allowed` false, GTK draws them all. True if a subsurface shows.
  /// Main thread, in the render surface's snapshot.
@@ -1073,18 +1073,19 @@ index 83e88f98..76387ed4 100644
      self.lock();
      defer self.unlock();
      for (self.subs.values()) |s| s.seen = false;
-@@ -373,7 +373,9 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
+@@ -396,7 +396,10 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
          } else for (self.drawn.items) |d| {
-             if (d.overlaps(visible)) break true;
+             if (d.overlaps(p.visible)) break true;
          } else false;
 -        if (!allowed or !own_size or covered or frame.scale120 == 0) {
++        const i = p - self.plan.items.ptr;
 +        if (!allowed or !own_size or covered or frame.scale120 == 0 or
 +            (i < force_gtk.len and force_gtk[i]))
 +        {
-             self.hide(s, .gtk);
-             self.drawn.append(alloc, at.meet(whole)) catch {};
+             self.drawn.append(alloc, p.at) catch {};
              continue;
-@@ -1313,7 +1315,7 @@ pub const Host = struct {
+         }
+@@ -1373,7 +1376,7 @@ pub const Host = struct {
      /// places the layers of `geometry` a subsurface can show, in the
      /// `w`×`h` frame drawn `(ox, oy)` CSS from the widget's top left; GTK
      /// draws the rest (`gtkDraws`).
@@ -1093,15 +1094,15 @@ index 83e88f98..76387ed4 100644
          self.gtk_draws.resize(alloc, geometry.len) catch self.gtk_draws.clearRetainingCapacity();
          @memset(self.gtk_draws.items, true);
          if (geometry.len == 0 and self.subs == null) return;
-@@ -1343,7 +1345,7 @@ pub const Host = struct {
+@@ -1403,7 +1406,7 @@ pub const Host = struct {
              .scale120 = @intFromFloat(@round(layout.scale * 120)),
              .clip = clip(widget, ox, oy, layout.scale),
-             .cover = if (self.unsure) &everything else self.cover.items,
+             .cover = if (!self.unsure) self.cover.items else if (self.unsureCover(widget, ox, oy, layout.scale)) self.cover_unsure.items else &everything,
 -        }, self.offload_off, self.gtk_draws.items);
 +        }, self.offload_off and !force_all, force_gtk, self.gtk_draws.items);
      }
  
-     /// The subsurfaces for `widget`'s window, made the first time. Null
+     /// How far past its layout a widget may draw (a shadow, an outline),
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
 index 514dd164..c2ae45ee 100644
 --- a/src/renderer/hotty_layers.zig

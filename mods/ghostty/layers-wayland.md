@@ -15,13 +15,13 @@ synchronized for that frame and back to desync after GDK commits. A buffer
 holds only what shows, clipped to the frame and to the widgets around it,
 and padded to whole surface units at a fractional scale so that each of
 its pixels lands on one device pixel. A layer GTK draws something over
-(a widget painted after the terminal whose last render node meets it: the
-search bar, toasts, dialogs, the unfocused-split dim, a floating window's
-corners) stays a GL texture (`layers-gtk.md`) until it is clear, as does
-one shown at another size; where those widgets are laid out is compared
-in each frame's layout phase, so one that appears is under no layer even
-in the frame that first paints it; GTK's offload of the terminal is off while a
-layer is a subsurface, so no subsurface of GTK's sits above them. It binds
+(a widget painted after the terminal: the search bar, toasts, dialogs, the
+link preview, the unfocused-split dim, a floating window's corners) stays
+a GL texture (`layers-gtk.md`) until it is clear, as does one shown at
+another size, and so does a lower layer under it, since GTK's pixels are
+under every subsurface. A widget that appears or moves hands GTK, in the
+frame that first paints it, only the layers it may cover. GTK's offload
+of the terminal is off while a layer is a subsurface. It binds
 `wl_subcompositor`, `wl_shm` and `wp_viewporter` with the registry Ghostty
 keeps. X11 is unchanged.
 

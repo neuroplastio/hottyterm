@@ -29,18 +29,18 @@ not only the last change.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/apprt/gtk/hotty_subsurfaces.zig        | 481 ++++++++++++++++++++-
+ src/apprt/gtk/hotty_subsurfaces.zig        | 500 ++++++++++++++++++++-
  src/apprt/gtk/winproto/wayland/Globals.zig |   2 +
  src/build/SharedDeps.zig                   |   2 +
  src/renderer/hotty_layers.zig              | 152 +++++++
  src/termio/hotty.zig                       |  16 +
- 5 files changed, 642 insertions(+), 11 deletions(-)
+ 5 files changed, 660 insertions(+), 12 deletions(-)
 
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
-index 4e6fce3b..83e88f98 100644
+index ebd87e8c..6662bb10 100644
 --- a/src/apprt/gtk/hotty_subsurfaces.zig
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
-@@ -10,11 +10,24 @@
+@@ -10,11 +10,25 @@
  //! show. Buffers are wl_shm, made by either thread and destroyed only by
  //! the main thread, which dispatches their releases. `mutex` keeps the two
  //! threads apart; the store's lock is taken under it, never the other way.
@@ -53,9 +53,10 @@ index 4e6fce3b..83e88f98 100644
 +//! of a loop waits for its frame callback before the next, so a hidden
 +//! window, which gets none, plays nothing. hotty-blitz paints nothing
 +//! meanwhile. A layer GTK draws gives its loops back
-+//! (`Layers.setPlayable`), unless GTK draws every layer for one frame only
-+//! because an overlay came or went (`Host.unsure`): that frame shows a loop
-+//! as it was at the handover, and the next one, which it asks for, decides.
++//! (`Layers.setPlayable`), unless GTK draws it for one frame only because
++//! an overlay that may cover it came or went (`Host.unsure`): that frame
++//! shows a loop as it was at the handover, and the next one, which it asks
++//! for, decides.
  const Subsurfaces = @This();
  
  const std = @import("std");
@@ -65,7 +66,7 @@ index 4e6fce3b..83e88f98 100644
  const gobject = @import("gobject");
  const graphene = @import("graphene");
  const gtk = @import("gtk");
-@@ -28,6 +41,7 @@ const Application = @import("class/application.zig").Application;
+@@ -28,6 +42,7 @@ const Application = @import("class/application.zig").Application;
  const scale_util = @import("scale.zig");
  
  const Geometry = hotty_layers.Geometry;
@@ -73,7 +74,16 @@ index 4e6fce3b..83e88f98 100644
  const Rect = hotty_layers.Rect;
  const Region = hotty_layers.Region;
  
-@@ -104,6 +118,8 @@ compositor: *wl.Compositor,
+@@ -92,6 +107,8 @@ const Placed = struct {
+     at: Box,
+     visible: Box,
+     by: enum { off, gtk, sub },
++    /// A layer above it shows over it.
++    under: bool = false,
+ };
+ 
+ /// Where the terminal's frame shows, for `place`.
+@@ -115,6 +132,8 @@ compositor: *wl.Compositor,
  subcompositor: *wl.Subcompositor,
  viewporter: *wp.Viewporter,
  shm: *wl.Shm,
@@ -82,7 +92,7 @@ index 4e6fce3b..83e88f98 100644
  /// The window's surface.
  parent: *wl.Surface,
  store: *hotty_layers.Layers,
-@@ -115,9 +131,16 @@ order: std.ArrayListUnmanaged(*Sub) = .empty,
+@@ -126,11 +145,20 @@ order: std.ArrayListUnmanaged(*Sub) = .empty,
  next_order: std.ArrayListUnmanaged(*Sub) = .empty,
  /// Hidden in the frame under way, destroyed after it (`afterPaint`).
  gone: std.ArrayListUnmanaged(*Sub) = .empty,
@@ -91,6 +101,10 @@ index 4e6fce3b..83e88f98 100644
 +gone_plays: std.ArrayListUnmanaged(*Play) = .empty,
  /// Layers GTK draws in the frame under way, in its pixels.
  drawn: std.ArrayListUnmanaged(Box) = .empty,
++/// Every layer that shows in the frame under way, in its pixels.
++shown: std.ArrayListUnmanaged(Box) = .empty,
+ /// What `place` decided for each layer of the frame under way.
+ plan: std.ArrayListUnmanaged(Placed) = .empty,
  changed: std.ArrayListUnmanaged(Rect) = .empty,
 +/// The flipbooks' timer (a GLib source, 0 for none), and when it is due on
 +/// `hotty_layers.clock`.
@@ -99,10 +113,12 @@ index 4e6fce3b..83e88f98 100644
  
  const State = enum {
      /// GTK draws it (or nothing does yet).
-@@ -152,6 +175,42 @@ const Sub = struct {
+@@ -165,6 +193,44 @@ const Sub = struct {
      owed: bool = false,
      /// In the frame `place` is placing.
      seen: bool = false,
++    /// A layer above it shows over it, so it plays no loops (`place`).
++    under: bool = false,
 +    /// The loops played over its pixels (held), and where they play.
 +    loops: ?*Loops = null,
 +    plays: std.ArrayListUnmanaged(*Play) = .empty,
@@ -142,7 +158,7 @@ index 4e6fce3b..83e88f98 100644
  };
  
  const Layout = struct {
-@@ -203,10 +262,16 @@ pub fn create(widget: *gtk.Widget, store: *hotty_layers.Layers) ?*Subsurfaces {
+@@ -216,10 +282,16 @@ pub fn create(widget: *gtk.Widget, store: *hotty_layers.Layers) ?*Subsurfaces {
          .subcompositor = w.globals.get(.subcompositor) orelse return fail(self),
          .viewporter = w.globals.get(.viewporter) orelse return fail(self),
          .shm = w.globals.get(.shm) orelse return fail(self),
@@ -159,7 +175,7 @@ index 4e6fce3b..83e88f98 100644
      return self;
  }
  
-@@ -228,14 +293,20 @@ pub fn isFor(self: *const Subsurfaces, widget: *gtk.Widget) bool {
+@@ -241,15 +313,22 @@ pub fn isFor(self: *const Subsurfaces, widget: *gtk.Widget) bool {
  pub fn destroy(self: *Subsurfaces) void {
      self.store.setNotifier(null);
      self.lock();
@@ -178,9 +194,46 @@ index 4e6fce3b..83e88f98 100644
      self.gone.deinit(alloc);
 +    self.gone_plays.deinit(alloc);
      self.drawn.deinit(alloc);
++    self.shown.deinit(alloc);
+     self.plan.deinit(alloc);
      hotty_layers.Layers.freeRects(&self.changed);
      alloc.destroy(self);
-@@ -342,8 +413,10 @@ pub fn hideAll(self: *Subsurfaces) void {
+@@ -325,8 +404,12 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
+     }
+     // Top first: GTK draws in the window's surface, under every subsurface,
+     // so a layer under one GTK draws goes to GTK too, else it would show
+-    // over it (a pane's bar over a toast or a dialog above it).
++    // over it (a pane's bar over a toast or a dialog above it). And a
++    // layer under another plays no loops: their surfaces are its surface's
++    // own, which some compositors (Hyprland) draw over every layer's,
++    // whatever the order of the layers.
+     self.drawn.clearRetainingCapacity();
++    self.shown.clearRetainingCapacity();
+     var top = self.plan.items.len;
+     while (top > 0) {
+         top -= 1;
+@@ -337,7 +420,11 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
+             p.by = .gtk;
+             break;
+         };
++        p.under = for (self.shown.items) |d| {
++            if (d.overlaps(p.visible)) break true;
++        } else false;
+         if (p.by == .gtk) self.drawn.append(alloc, p.at) catch {};
++        self.shown.append(alloc, p.at) catch {};
+     }
+     for (geometry, self.plan.items, gtk_draws) |g, p, *draws| {
+         draws.* = p.by == .gtk;
+@@ -346,6 +433,8 @@ pub fn place(self: *Subsurfaces, geometry: []const Geometry, frame: Frame, allow
+             .off => self.hide(s, .off),
+             .gtk => self.hide(s, .gtk),
+             .sub => {
++                if (s.state != .shown or p.under != s.under) self.store.setPlayable(s.image_id, !p.under);
++                s.under = p.under;
+                 self.show(s, g, p.visible, frame);
+                 self.next_order.append(alloc, s) catch {};
+             },
+@@ -382,8 +471,10 @@ pub fn hideAll(self: *Subsurfaces) void {
  }
  
  /// After GTK committed the frame `place` placed: the subsurfaces go back
@@ -193,7 +246,7 @@ index 4e6fce3b..83e88f98 100644
      self.lock();
      defer self.unlock();
      var any = false;
-@@ -354,10 +427,13 @@ pub fn afterPaint(self: *Subsurfaces) void {
+@@ -394,10 +485,13 @@ pub fn afterPaint(self: *Subsurfaces) void {
              any = true;
          }
          self.reap(s);
@@ -208,15 +261,7 @@ index 4e6fce3b..83e88f98 100644
      if (any) _ = self.display.flush();
  }
  
-@@ -424,6 +500,7 @@ fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) vo
-     };
-     const x = @divExact(ax0, d) * mi;
-     const y = @divExact(ay0, d) * mi;
-+    if (s.state != .shown) self.store.setPlayable(s.image_id, true);
-     if (s.state != .shown or !std.meta.eql(layout, s.layout)) {
-         if (!s.synced) {
-             s.subsurface.setSync();
-@@ -450,12 +527,16 @@ fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) vo
+@@ -490,12 +584,16 @@ fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) vo
  /// Stops showing `s`, in step with GTK's commit; GTK draws it from now
  /// on, or nothing does.
  fn hide(self: *Subsurfaces, s: *Sub, state: State) void {
@@ -234,7 +279,7 @@ index 4e6fce3b..83e88f98 100644
          s.surface.attach(null, 0, 0);
          s.surface.commit();
      }
-@@ -469,21 +550,28 @@ fn hide(self: *Subsurfaces, s: *Sub, state: State) void {
+@@ -509,21 +607,28 @@ fn hide(self: *Subsurfaces, s: *Sub, state: State) void {
  fn refresh(self: *Subsurfaces, s: *Sub) void {
      const t = self.store.take(s.image_id, s.version, &self.changed) orelse return;
      defer t.buffer.release();
@@ -269,7 +314,7 @@ index 4e6fce3b..83e88f98 100644
          s.owed = true;
          return;
      };
-@@ -492,10 +580,28 @@ fn refresh(self: *Subsurfaces, s: *Sub) void {
+@@ -532,10 +637,28 @@ fn refresh(self: *Subsurfaces, s: *Sub) void {
      for (changed) |r| unite(&bounds, writeRect(b, s.layout, t, r));
      b.stale.rects.clearRetainingCapacity();
      for (s.buffers.items) |o| if (o != b and !o.retired) for (changed) |r| o.stale.add(r);
@@ -298,7 +343,7 @@ index 4e6fce3b..83e88f98 100644
      s.surface.attach(b.wl_buffer, 0, 0);
      if (bounds) |r| {
          // In surface units, rounded out.
-@@ -508,6 +614,8 @@ fn refresh(self: *Subsurfaces, s: *Sub) void {
+@@ -548,6 +671,8 @@ fn refresh(self: *Subsurfaces, s: *Sub) void {
          s.surface.damage(x0, y0, x1 - x0, y1 - y0);
      }
      s.surface.commit();
@@ -307,7 +352,7 @@ index 4e6fce3b..83e88f98 100644
  }
  
  /// Takes and lets go of `s`'s new pixels, which nothing shows.
-@@ -627,6 +735,10 @@ fn destroyBuffer(self: *Subsurfaces, s: *Sub, b: *Buffer) void {
+@@ -667,6 +792,10 @@ fn destroyBuffer(self: *Subsurfaces, s: *Sub, b: *Buffer) void {
  
  /// Main thread.
  fn destroySub(self: *Subsurfaces, s: *Sub) void {
@@ -318,7 +363,7 @@ index 4e6fce3b..83e88f98 100644
      while (s.buffers.items.len > 0) self.destroyBuffer(s, s.buffers.items[0]);
      s.buffers.deinit(alloc);
      s.viewport.destroy();
-@@ -635,6 +747,313 @@ fn destroySub(self: *Subsurfaces, s: *Sub) void {
+@@ -675,6 +804,313 @@ fn destroySub(self: *Subsurfaces, s: *Sub) void {
      alloc.destroy(s);
  }
  
@@ -632,7 +677,7 @@ index 4e6fce3b..83e88f98 100644
  /// Rect `r` of the image `t` (premultiplied RGBA) into `b` (premultiplied
  /// ARGB8888, that is BGRA in memory), where `layout` puts it and within
  /// its clip. The part of `b` written.
-@@ -976,7 +1395,7 @@ pub const Host = struct {
+@@ -1052,7 +1488,7 @@ pub const Host = struct {
      fn onClockAfterPaint(_: *gdk.FrameClock, self: *Host) callconv(.c) void {
          const subs = self.subs orelse return;
          const widget = self.widget orelse return;
@@ -641,7 +686,7 @@ index 4e6fce3b..83e88f98 100644
          const layers = self.gtk_draws.items.len > 0;
          if (layers != self.offload_off) {
              // GTK drew every layer in this frame (`place` without
-@@ -1023,3 +1442,43 @@ test "bgra swaps red and blue" {
+@@ -1099,3 +1535,43 @@ test "bgra swaps red and blue" {
      bgra(&dst, &src, src.len);
      for (dst) |v| try std.testing.expectEqual(@as(u32, 0x80102040), v);
  }

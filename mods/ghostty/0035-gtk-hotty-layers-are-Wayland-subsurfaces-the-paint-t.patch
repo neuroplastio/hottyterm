@@ -31,10 +31,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/apprt/gtk.zig                          |    1 +
  src/apprt/gtk/class/render_surface.zig     |   29 +-
- src/apprt/gtk/hotty_subsurfaces.zig        | 1025 ++++++++++++++++++++
+ src/apprt/gtk/hotty_subsurfaces.zig        | 1101 ++++++++++++++++++++
  src/apprt/gtk/winproto/wayland/Globals.zig |    8 +
  src/build/SharedDeps.zig                   |    5 +
- 5 files changed, 1064 insertions(+), 4 deletions(-)
+ 5 files changed, 1140 insertions(+), 4 deletions(-)
  create mode 100644 src/apprt/gtk/hotty_subsurfaces.zig
 
 diff --git a/src/apprt/gtk.zig b/src/apprt/gtk.zig
@@ -157,10 +157,10 @@ index 1cca4bc9..b1be1b04 100644
  
 diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
 new file mode 100644
-index 00000000..4e6fce3b
+index 00000000..ebd87e8c
 --- /dev/null
 +++ b/src/apprt/gtk/hotty_subsurfaces.zig
-@@ -0,0 +1,1025 @@
+@@ -0,0 +1,1101 @@
 +//! hottyterm: hotty layers (renderer/hotty_layers.zig) as Wayland
 +//! subsurfaces of the window's surface, which the compositor composites.
 +//! The thread that painted a layer commits its pixels (`notify`), and GTK
@@ -246,6 +246,17 @@ index 00000000..4e6fce3b
 +    }
 +};
 +
++/// A layer of the frame `place` places: where it is, what shows of it, and
++/// who draws it.
++const Placed = struct {
++    /// Its subsurface, unless GTK draws it for want of one or because it
++    /// is the same image again.
++    s: ?*Sub,
++    at: Box,
++    visible: Box,
++    by: enum { off, gtk, sub },
++};
++
 +/// Where the terminal's frame shows, for `place`.
 +pub const Frame = struct {
 +    /// Its size, and its top left on the window's surface, in device
@@ -280,6 +291,8 @@ index 00000000..4e6fce3b
 +gone: std.ArrayListUnmanaged(*Sub) = .empty,
 +/// Layers GTK draws in the frame under way, in its pixels.
 +drawn: std.ArrayListUnmanaged(Box) = .empty,
++/// What `place` decided for each layer of the frame under way.
++plan: std.ArrayListUnmanaged(Placed) = .empty,
 +changed: std.ArrayListUnmanaged(Rect) = .empty,
 +
 +const State = enum {
@@ -400,6 +413,7 @@ index 00000000..4e6fce3b
 +    self.next_order.deinit(alloc);
 +    self.gone.deinit(alloc);
 +    self.drawn.deinit(alloc);
++    self.plan.deinit(alloc);
 +    hotty_layers.Layers.freeRects(&self.changed);
 +    alloc.destroy(self);
 +}
@@ -440,39 +454,65 @@ index 00000000..4e6fce3b
 +    self.next_order.clearRetainingCapacity();
 +    const whole: Box = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(frame.w), .y1 = @intCast(frame.h) };
 +    const shows = whole.meet(frame.clip);
-+    for (geometry, 0..) |g, i| {
-+        gtk_draws[i] = true;
++    self.plan.resize(alloc, geometry.len) catch {
++        // GTK draws them all.
++        @memset(gtk_draws, true);
++        for (self.subs.values()) |s| self.hide(s, .gtk);
++        self.order.clearRetainingCapacity();
++        return false;
++    };
++    // Bottom first: what a subsurface can show.
++    for (geometry, self.plan.items) |g, *p| {
 +        const at: Box = .{ .x0 = g.x, .y0 = g.y, .x1 = g.x + @as(i32, @intCast(g.w)), .y1 = g.y + @as(i32, @intCast(g.h)) };
-+        const s = self.sub(g.image_id) orelse {
-+            self.drawn.append(alloc, at.meet(whole)) catch {};
-+            continue;
-+        };
-+        if (s.seen) {
-+            // The same image twice: GTK draws the second.
-+            self.drawn.append(alloc, at.meet(whole)) catch {};
-+            continue;
-+        }
++        p.* = .{ .s = null, .at = at.meet(whole), .visible = at.meet(shows), .by = .gtk };
++        const s = self.sub(g.image_id) orelse continue;
++        // The same image twice: GTK draws the second.
++        if (s.seen) continue;
 +        s.seen = true;
-+        const visible = at.meet(shows);
-+        if (visible.empty() or g.source_w == 0 or g.source_h == 0) {
-+            self.hide(s, .off);
-+            gtk_draws[i] = false;
++        p.s = s;
++        if (p.visible.empty() or g.source_w == 0 or g.source_h == 0) {
++            p.by = .off;
 +            continue;
 +        }
 +        const own_size = g.w == g.source_w and g.h == g.source_h;
 +        const covered = for (frame.cover) |c| {
-+            if (c.overlaps(visible)) break true;
++            if (c.overlaps(p.visible)) break true;
 +        } else for (self.drawn.items) |d| {
-+            if (d.overlaps(visible)) break true;
++            if (d.overlaps(p.visible)) break true;
 +        } else false;
 +        if (!allowed or !own_size or covered or frame.scale120 == 0) {
-+            self.hide(s, .gtk);
-+            self.drawn.append(alloc, at.meet(whole)) catch {};
++            self.drawn.append(alloc, p.at) catch {};
 +            continue;
 +        }
-+        self.show(s, g, visible, frame);
-+        self.next_order.append(alloc, s) catch {};
-+        gtk_draws[i] = false;
++        p.by = .sub;
++    }
++    // Top first: GTK draws in the window's surface, under every subsurface,
++    // so a layer under one GTK draws goes to GTK too, else it would show
++    // over it (a pane's bar over a toast or a dialog above it).
++    self.drawn.clearRetainingCapacity();
++    var top = self.plan.items.len;
++    while (top > 0) {
++        top -= 1;
++        const p = &self.plan.items[top];
++        if (p.by == .off) continue;
++        if (p.by == .sub) for (self.drawn.items) |d| {
++            if (!d.overlaps(p.visible)) continue;
++            p.by = .gtk;
++            break;
++        };
++        if (p.by == .gtk) self.drawn.append(alloc, p.at) catch {};
++    }
++    for (geometry, self.plan.items, gtk_draws) |g, p, *draws| {
++        draws.* = p.by == .gtk;
++        const s = p.s orelse continue;
++        switch (p.by) {
++            .off => self.hide(s, .off),
++            .gtk => self.hide(s, .gtk),
++            .sub => {
++                self.show(s, g, p.visible, frame);
++                self.next_order.append(alloc, s) catch {};
++            },
++        }
 +    }
 +    // Gone from the frame: hidden with it, destroyed after.
 +    var k: usize = 0;
@@ -978,15 +1018,17 @@ index 00000000..4e6fce3b
 +    /// What GTK draws over the frame, as of its last paint (`cover`).
 +    cover: std.ArrayListUnmanaged(Box) = .empty,
 +    cover_next: std.ArrayListUnmanaged(Box) = .empty,
++    /// What may cover the frame under way while `unsure` (`unsureCover`).
++    cover_unsure: std.ArrayListUnmanaged(Box) = .empty,
 +    /// `cover` was read with the widgets where `outline` says.
 +    cover_read: bool = false,
 +    /// Where the widgets `cover` reads were laid out at the last paint, and
 +    /// are in the frame under way (`outline`).
 +    outline: std.ArrayListUnmanaged(Outline) = .empty,
 +    outline_next: std.ArrayListUnmanaged(Outline) = .empty,
-+    /// GTK drew every layer in the frame under way: a widget over the
-+    /// frame appeared, moved or went, and what it draws is known only once
-+    /// GTK has painted it.
++    /// A widget over the frame appeared, moved or went, and what it draws
++    /// is known only once GTK has painted it: GTK draws every layer it may
++    /// cover in the frame under way (`unsureCover`).
 +    unsure: bool = false,
 +    /// Where the frame was placed on the window's surface.
 +    origin: [2]i32 = .{ 0, 0 },
@@ -1019,6 +1061,7 @@ index 00000000..4e6fce3b
 +        self.gtk_draws.clearAndFree(alloc);
 +        self.cover.clearAndFree(alloc);
 +        self.cover_next.clearAndFree(alloc);
++        self.cover_unsure.clearAndFree(alloc);
 +        self.outline.clearAndFree(alloc);
 +        self.outline_next.clearAndFree(alloc);
 +    }
@@ -1069,8 +1112,8 @@ index 00000000..4e6fce3b
 +        self.origin = .{ x, y };
 +        if (self.gtk_draws.items.len != geometry.len) return;
 +        // A widget over the frame appeared, moved or went since the last
-+        // paint: GTK draws every layer until it has painted the widget,
-+        // and `cover` can read what it drew.
++        // paint: GTK draws the layers it may cover until it has painted the
++        // widget, and `cover` can read what it drew.
 +        outline(widget, &self.outline_next);
 +        self.unsure = !Outline.eql(self.outline.items, self.outline_next.items);
 +        if (!self.unsure and !self.cover_read) {
@@ -1086,8 +1129,41 @@ index 00000000..4e6fce3b
 +            .y = y,
 +            .scale120 = @intFromFloat(@round(layout.scale * 120)),
 +            .clip = clip(widget, ox, oy, layout.scale),
-+            .cover = if (self.unsure) &everything else self.cover.items,
++            .cover = if (!self.unsure) self.cover.items else if (self.unsureCover(widget, ox, oy, layout.scale)) self.cover_unsure.items else &everything,
 +        }, self.offload_off, self.gtk_draws.items);
++    }
++
++    /// How far past its layout a widget may draw (a shadow, an outline),
++    /// in CSS pixels, when what it draws can't be read.
++    const ink_margin = 32;
++
++    /// While `unsure`: what the last paint drew over the frame (a widget
++    /// gone was there), and what each widget that appeared or moved draws
++    /// now, or where it is laid out, `ink_margin` wider. False without a
++    /// last paint's `cover`: then anything may cover the frame. A link's
++    /// preview, which comes and goes as the pointer crosses links, hands
++    /// only the layers under it to GTK, not every layer of the window.
++    fn unsureCover(self: *Host, rs: *gtk.Widget, dx: f64, dy: f64, scale: f64) bool {
++        if (!self.cover_read) return false;
++        self.cover_unsure.clearRetainingCapacity();
++        self.cover_unsure.appendSlice(alloc, self.cover.items) catch return false;
++        for (self.outline_next.items) |o| {
++            const same = for (self.outline.items) |p| {
++                if (std.meta.eql(o, p)) break true;
++            } else false;
++            if (same) continue;
++            const w: *gtk.Widget = @ptrFromInt(o.widget);
++            if (w != rs.getNative().?.as(gtk.Widget)) if (drawnBy(rs, w)) |drawn| {
++                self.cover_unsure.append(alloc, Box.ofCss(drawn, dx, dy, scale)) catch return false;
++                continue;
++            };
++            const r: graphene.Rect = .{
++                .f_origin = .{ .f_x = o.x - ink_margin, .f_y = o.y - ink_margin },
++                .f_size = .{ .f_width = o.w + 2 * ink_margin, .f_height = o.h + 2 * ink_margin },
++            };
++            self.cover_unsure.append(alloc, Box.ofCss(r, dx, dy, scale)) catch return false;
++        }
++        return true;
 +    }
 +
 +    /// The subsurfaces for `widget`'s window, made the first time. Null
