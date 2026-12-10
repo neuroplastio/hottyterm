@@ -34,21 +34,21 @@ renderer/metal/Headless.zig.
  build.zig                       |   2 +-
  src/Surface.zig                 |   1 +
  src/apprt.zig                   |   3 +-
- src/apprt/headless.zig          | 831 ++++++++++++++++++++++++++++++++
+ src/apprt/headless.zig          | 841 ++++++++++++++++++++++++++++++++
  src/build/Config.zig            |  11 +
- src/build/GhosttyExe.zig        |  19 +-
+ src/build/GhosttyExe.zig        |  21 +-
  src/build/SharedDeps.zig        |   2 +-
  src/build_config.zig            |   1 +
  src/cli/ghostty.zig             |   6 +
  src/cli/shot.zig                |  74 +++
  src/global.zig                  |   2 +-
- src/main_ghostty.zig            |   9 +-
+ src/main_ghostty.zig            |  12 +-
  src/renderer/Metal.zig          |  26 +
  src/renderer/metal/Headless.zig | 122 +++++
  src/termio/Exec.zig             |   6 +-
  src/termio/hotty.zig            |  15 +
  src/termio/hotty_shot.zig       | 157 ++++++
- 17 files changed, 1276 insertions(+), 11 deletions(-)
+ 17 files changed, 1291 insertions(+), 11 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/cli/shot.zig
  create mode 100644 src/renderer/metal/Headless.zig
@@ -102,10 +102,10 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..f59aeb0a
+index 00000000..d3f5aa2d
 --- /dev/null
 +++ b/src/apprt/headless.zig
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,841 @@
 +//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
 +//! One surface and no window: the program runs in a pty at the size asked
 +//! for, the renderer draws as it does for a window (the surfaceless EGL
@@ -352,6 +352,11 @@ index 00000000..f59aeb0a
 +    return a;
 +}
 +
++/// Set in the environment of a run's child (gateMain), which logs nothing
++/// to stderr (main_ghostty.zig): its stderr is the pty the shot shows.
++pub const child_env = "HOTTYTERM_SHOT_CHILD";
++
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 +extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 +
 +/// This executable's absolute path.
@@ -397,6 +402,7 @@ index 00000000..f59aeb0a
 +        argv[n] = arg.ptr;
 +    }
 +    if (n == 0) std.process.exit(2);
++    _ = unsetenv(child_env);
 +    _ = execvp(argv[0].?, @ptrCast(&argv));
 +    std.log.err("+shot: cannot run {s}", .{std.mem.span(argv[0].?)});
 +    std.process.exit(127);
@@ -929,7 +935,11 @@ index 00000000..f59aeb0a
 +
 +    pub fn defaultTermioEnv(self: *const Surface) !std.process.Environ.Map {
 +        _ = self;
-+        return try global.environMap();
++        var env = try global.environMap();
++        // The child is this executable (gateMain) until it execs the
++        // program: its stderr is the pty, so it must log nothing there.
++        try env.put(child_env, "1");
++        return env;
 +    }
 +
 +    pub fn renderDeviceOptions(self: *const Surface) !renderer.Device.Options {
@@ -981,7 +991,7 @@ index c3537c24..b71055a0 100644
      };
  }
 diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
-index 698a6c95..676ccae8 100644
+index 698a6c95..9c29b91e 100644
 --- a/src/build/GhosttyExe.zig
 +++ b/src/build/GhosttyExe.zig
 @@ -24,7 +24,10 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
@@ -996,7 +1006,7 @@ index 698a6c95..676ccae8 100644
  
      // Set PIE if requested
      if (cfg.pie) exe.pie = true;
-@@ -44,7 +47,19 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
+@@ -44,7 +47,21 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
      }
      // A packaged build keeps the library in lib/ next to bin/.
      if (cfg.target.result.os.tag == .linux) exe.root_module.addRPathSpecial("$ORIGIN/../lib");
@@ -1013,6 +1023,8 @@ index 698a6c95..676ccae8 100644
 +        exe.root_module.linkFramework("CoreFoundation", .{});
 +        // The renderer's, which the app gets from Xcode.
 +        exe.root_module.linkFramework("Metal", .{});
++        // NSEvent, for the double-click interval.
++        exe.root_module.linkFramework("AppKit", .{});
 +    } else exe.root_module.linkSystemLibrary("hotty_blitz", .{});
  
      // Check for possible issues
@@ -1174,7 +1186,7 @@ index 8b0612ee..455bfd9c 100644
          /// on macOS.
          macos: bool = builtin.target.os.tag.isDarwin(),
 diff --git a/src/main_ghostty.zig b/src/main_ghostty.zig
-index edc7d28b..0289d27b 100644
+index edc7d28b..e1129fd5 100644
 --- a/src/main_ghostty.zig
 +++ b/src/main_ghostty.zig
 @@ -65,7 +65,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
@@ -1195,14 +1207,17 @@ index edc7d28b..0289d27b 100644
          const stdout = std.io.getStdOut().writer();
          try stdout.print("Usage: ghostty +<action> [flags]\n\n", .{});
          try stdout.print(
-@@ -155,6 +155,11 @@ fn logFn(
+@@ -155,6 +155,14 @@ fn logFn(
          // skip if we are not logging to stderr
          if (!global.logging().stderr) break :stderr;
  
 +        // hottyterm: hottyterm-shot is a command: its stderr has warnings
-+        // and errors, and the rest with HOTTYTERM_SHOT_VERBOSE set.
-+        if (comptime build_config.hottyterm_headless and (level == .info or level == .debug))
-+            if (std.c.getenv("HOTTYTERM_SHOT_VERBOSE") == null) break :stderr;
++        // and errors, and the rest with HOTTYTERM_SHOT_VERBOSE set. A run's
++        // child logs nothing there: its stderr is the pty.
++        if (comptime build_config.hottyterm_headless) {
++            if (std.c.getenv("HOTTYTERM_SHOT_CHILD") != null) break :stderr;
++            if ((level == .info or level == .debug) and std.c.getenv("HOTTYTERM_SHOT_VERBOSE") == null) break :stderr;
++        }
 +
          // Lock so we are thread-safe
          var buf: [64]u8 = undefined;

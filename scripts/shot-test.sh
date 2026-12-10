@@ -90,8 +90,9 @@ bad() { echo "FAIL $*"; fail=1; }
 if [ -x "$GTK" ] && "$GTK" +shot --help >/dev/null 2>&1; then ok "+shot --help exits 0"; else bad "+shot --help did not exit 0"; fi
 
 run --size 40x8 -o "$OUT/a.png" - <"$OUT/surface.bin" >/dev/null || bad "the surface shot exited $?"
-run --size 40x8 -o "$OUT/b.png" --replay "$OUT/surface.bin" >/dev/null || bad "the replayed shot exited $?"
-if cmp -s "$OUT/a.png" "$OUT/b.png"; then ok "the same bytes give the same PNG"; else bad "two shots of the same bytes differ"; fi
+# Verbose, so a log line that reached the pty would show in the picture.
+HOTTYTERM_SHOT_VERBOSE=1 run --size 40x8 -o "$OUT/b.png" --replay "$OUT/surface.bin" >/dev/null || bad "the replayed shot exited $?"
+if cmp -s "$OUT/a.png" "$OUT/b.png"; then ok "the same bytes give the same PNG, verbose or not"; else bad "two shots of the same bytes differ"; fi
 
 # The placement is rows 1-4, columns 0-19: column 6, row 3.5 is magenta.
 cw=$(python3 -c "import struct;d=open('$OUT/a.png','rb').read();w,h=struct.unpack('>II',d[16:24]);print(w,h)")
