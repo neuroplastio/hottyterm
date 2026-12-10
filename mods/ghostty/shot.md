@@ -20,7 +20,8 @@ requests, each on a fresh surface.
 
 Hooks in upstream files: `termio/Exec.zig` (3 lines), `Surface.zig` (1),
 `apprt.zig` (2), `renderer/Metal.zig` (26: no view, the size, present to
-memory), the build option and links (`build.zig`, `build/Config.zig`,
+memory), `renderer/metal/Frame.zig` (2) and `renderer/generic.zig` (1):
+frames in draw order, the build option and links (`build.zig`, `build/Config.zig`,
 `build/SharedDeps.zig`, `build_config.zig`, `build/GhosttyExe.zig`), the
 CLI action (`cli/ghostty.zig`, `main_ghostty.zig`). The rest is new:
 `apprt/headless.zig`, `apprt/headless_serve.zig`, `cli/shot.zig`, `termio/hotty_shot.zig`,

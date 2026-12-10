@@ -45,11 +45,13 @@ renderer/metal/Headless.zig.
  src/global.zig                  |   2 +-
  src/main_ghostty.zig            |  12 +-
  src/renderer/Metal.zig          |  26 +
+ src/renderer/generic.zig        |   3 +-
+ src/renderer/metal/Frame.zig    |   4 +-
  src/renderer/metal/Headless.zig | 122 ++++
  src/termio/Exec.zig             |   6 +-
  src/termio/hotty.zig            |  15 +
  src/termio/hotty_shot.zig       | 168 ++++++
- 18 files changed, 2136 insertions(+), 11 deletions(-)
+ 20 files changed, 2141 insertions(+), 13 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/apprt/headless_serve.zig
  create mode 100644 src/cli/shot.zig
@@ -2136,6 +2138,35 @@ index 82f395a2..21134078 100644
      if (self.hotty) |h| h.stage(target.surface, target.hotty_geometry.items);
      if (sync) {
          self.layer.setSurfaceSync(target.surface, self.hotty);
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 70d78620..59e1f7a6 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -1848,7 +1848,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 self.cells_rebuilt or
+                 self.images_rebuilt or
+                 self.animationWake() != null or
+-                sync;
++                sync or
++                @import("../build_config.zig").hottyterm_headless; // hottyterm: a shot asks for a frame
+ 
+             if (!needs_redraw) {
+                 // Ask our caller to resync the display link once the draw
+diff --git a/src/renderer/metal/Frame.zig b/src/renderer/metal/Frame.zig
+index 388b4f9e..a1720a73 100644
+--- a/src/renderer/metal/Frame.zig
++++ b/src/renderer/metal/Frame.zig
+@@ -105,7 +105,9 @@ pub inline fn renderPass(
+ /// Complete this frame and present the target.
+ ///
+ /// If `sync` is true, this will block until the frame is presented.
+-pub inline fn complete(self: *Self, sync: bool) void {
++pub inline fn complete(self: *Self, sync_arg: bool) void {
++    // hottyterm: hottyterm-shot's frames are presented in the order drawn.
++    const sync = sync_arg or @import("../../build_config.zig").hottyterm_headless;
+     // If we don't need to complete synchronously,
+     // we add our block as a completion handler.
+     //
 diff --git a/src/renderer/metal/Headless.zig b/src/renderer/metal/Headless.zig
 new file mode 100644
 index 00000000..d3ffee22
