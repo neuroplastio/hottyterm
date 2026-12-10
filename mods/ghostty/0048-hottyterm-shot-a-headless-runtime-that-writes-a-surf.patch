@@ -36,7 +36,7 @@ renderer/metal/Headless.zig.
  src/apprt.zig                   |   3 +-
  src/apprt/headless.zig          | 810 ++++++++++++++++++++++++++++++++
  src/build/Config.zig            |  11 +
- src/build/GhosttyExe.zig        |  17 +-
+ src/build/GhosttyExe.zig        |  19 +-
  src/build/SharedDeps.zig        |   2 +-
  src/build_config.zig            |   1 +
  src/cli/ghostty.zig             |   6 +
@@ -47,7 +47,7 @@ renderer/metal/Headless.zig.
  src/termio/Exec.zig             |   6 +-
  src/termio/hotty.zig            |  15 +
  src/termio/hotty_shot.zig       | 157 +++++++
- 16 files changed, 1247 insertions(+), 10 deletions(-)
+ 16 files changed, 1249 insertions(+), 10 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/cli/shot.zig
  create mode 100644 src/renderer/metal/Headless.zig
@@ -959,7 +959,7 @@ index c3537c24..b71055a0 100644
      };
  }
 diff --git a/src/build/GhosttyExe.zig b/src/build/GhosttyExe.zig
-index 698a6c95..477ae22a 100644
+index 698a6c95..676ccae8 100644
 --- a/src/build/GhosttyExe.zig
 +++ b/src/build/GhosttyExe.zig
 @@ -24,7 +24,10 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
@@ -974,7 +974,7 @@ index 698a6c95..477ae22a 100644
  
      // Set PIE if requested
      if (cfg.pie) exe.pie = true;
-@@ -44,7 +47,17 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
+@@ -44,7 +47,19 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
      }
      // A packaged build keeps the library in lib/ next to bin/.
      if (cfg.target.result.os.tag == .linux) exe.root_module.addRPathSpecial("$ORIGIN/../lib");
@@ -989,6 +989,8 @@ index 698a6c95..477ae22a 100644
 +        exe.root_module.linkFramework("CoreText", .{});
 +        exe.root_module.linkFramework("CoreGraphics", .{});
 +        exe.root_module.linkFramework("CoreFoundation", .{});
++        // The renderer's, which the app gets from Xcode.
++        exe.root_module.linkFramework("Metal", .{});
 +    } else exe.root_module.linkSystemLibrary("hotty_blitz", .{});
  
      // Check for possible issues
