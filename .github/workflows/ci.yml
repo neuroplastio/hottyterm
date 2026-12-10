@@ -328,8 +328,11 @@ jobs:
           scripts/versions.sh >> "$GITHUB_OUTPUT"
           echo "ghostty=$(grep -v '^#' ghostty-ref | head -1)" >> "$GITHUB_OUTPUT"
 
+      # The builds alone: the run's other artifacts (shot-test-macos) are
+      # not for the release.
       - uses: actions/download-artifact@v7
         with:
+          pattern: hottyterm-*
           path: dist
           merge-multiple: true
 
