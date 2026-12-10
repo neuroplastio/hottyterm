@@ -270,6 +270,8 @@ jobs:
       - name: Shot test
         env:
           HOTTY_DIR: ${{ github.workspace }}/hotty/main
+          # The whole log, with each shot's reason, in out/shot/stderr.log.
+          HOTTYTERM_SHOT_VERBOSE: "1"
         run: |
           app=hottyterm/main/out/hottyterm.app
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"

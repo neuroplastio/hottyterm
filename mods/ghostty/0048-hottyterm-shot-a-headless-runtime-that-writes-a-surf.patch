@@ -34,20 +34,21 @@ renderer/metal/Headless.zig.
  build.zig                       |   2 +-
  src/Surface.zig                 |   1 +
  src/apprt.zig                   |   3 +-
- src/apprt/headless.zig          | 810 ++++++++++++++++++++++++++++++++
+ src/apprt/headless.zig          | 831 ++++++++++++++++++++++++++++++++
  src/build/Config.zig            |  11 +
  src/build/GhosttyExe.zig        |  19 +-
  src/build/SharedDeps.zig        |   2 +-
  src/build_config.zig            |   1 +
  src/cli/ghostty.zig             |   6 +
  src/cli/shot.zig                |  74 +++
- src/main_ghostty.zig            |   4 +-
+ src/global.zig                  |   2 +-
+ src/main_ghostty.zig            |   9 +-
  src/renderer/Metal.zig          |  26 +
  src/renderer/metal/Headless.zig | 122 +++++
  src/termio/Exec.zig             |   6 +-
  src/termio/hotty.zig            |  15 +
- src/termio/hotty_shot.zig       | 157 +++++++
- 16 files changed, 1249 insertions(+), 10 deletions(-)
+ src/termio/hotty_shot.zig       | 157 ++++++
+ 17 files changed, 1276 insertions(+), 11 deletions(-)
  create mode 100644 src/apprt/headless.zig
  create mode 100644 src/cli/shot.zig
  create mode 100644 src/renderer/metal/Headless.zig
@@ -101,10 +102,10 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..86c31f3f
+index 00000000..f59aeb0a
 --- /dev/null
 +++ b/src/apprt/headless.zig
-@@ -0,0 +1,810 @@
+@@ -0,0 +1,831 @@
 +//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
 +//! One surface and no window: the program runs in a pty at the size asked
 +//! for, the renderer draws as it does for a window (the surfaceless EGL
@@ -170,6 +171,9 @@ index 00000000..86c31f3f
 +    \\Each file written prints `<path> <w>x<h>`; with --json, an object
 +    \\{"path","w","h","cols","rows","scale","settled"}, and last
 +    \\{"shots","exit","timeout"}.
++    \\
++    \\Warnings and errors go to stderr; HOTTYTERM_SHOT_VERBOSE=1 adds the rest
++    \\of the log, with each shot's reason and the grid it saw.
 +    \\
 +    \\Exit status: 0 when every requested shot was written, 1 when fewer were
 +    \\(a timeout, or the input ended first), 2 for a usage or config error,
@@ -484,6 +488,7 @@ index 00000000..86c31f3f
 +        config.@"window-width" = 0;
 +        config.@"window-height" = 0;
 +        config.@"wait-after-command" = false;
++        config.@"shell-integration" = .none;
 +        // Frames are drawn when asked for, never at a display's pace.
 +        config.@"window-vsync" = false;
 +        if (comptime builtin.target.os.tag == .linux) config.@"linux-cgroup" = .never;
@@ -622,6 +627,9 @@ index 00000000..86c31f3f
 +            .height = a.rows * cell.height + pad.top + pad.bottom,
 +        };
 +        try core.sizeCallback(surface.size);
++        log.info("surface {d}x{d} px, cell {d}x{d}, for {d}x{d} cells", .{
++            surface.size.width, surface.size.height, cell.width, cell.height, a.cols, a.rows,
++        });
 +
 +        const start = now();
 +        const deadline = start + @as(i96, a.timeout_ms) * std.time.ns_per_ms;
@@ -652,6 +660,11 @@ index 00000000..86c31f3f
 +                .idle => over or t - @max(shot.lastOutput(), start) >= @as(i96, a.idle_ms) * std.time.ns_per_ms,
 +            };
 +            if (due) {
++                log.info("shot {d}: when={t} ended={} exit={?d} pending={} after {d} ms", .{
++                    taken + 1,      a.when,
++                    shot.ended(),   shot.exitCode(),
++                    shot.pending(), @divTrunc(t - start, std.time.ns_per_ms),
++                });
 +                taken += 1;
 +                const path = if (taken == 1 and a.out != null)
 +                    a.out.?
@@ -722,6 +735,15 @@ index 00000000..86c31f3f
 +            }
 +        }
 +        const mem = memoryOf(frame.?) orelse return error.DmabufFrame;
++        {
++            const state = &core.renderer_state;
++            state.mutex.lockUncancelable(io);
++            defer state.mutex.unlock(io);
++            const t = state.terminal;
++            log.info("frame {d}x{d}, settled={}, grid {d}x{d}, cursor {d},{d}", .{
++                mem.width, mem.height, settled, t.cols, t.rows, t.screens.active.cursor.x, t.screens.active.cursor.y,
++            });
++        }
 +        try writePng(self.arena.allocator(), path, mem.width, mem.height, mem.pixels);
 +        const a = &self.args;
 +        var line: std.Io.Writer.Allocating = .init(self.arena.allocator());
@@ -1138,8 +1160,21 @@ index 00000000..ff2e9cac
 +    std.log.err("+shot: cannot run {s} (E{t}); this build has no headless runtime", .{ shot_path, err });
 +    return 1;
 +}
+diff --git a/src/global.zig b/src/global.zig
+index 8b0612ee..455bfd9c 100644
+--- a/src/global.zig
++++ b/src/global.zig
+@@ -395,7 +395,7 @@ pub const GlobalState = struct {
+     pub const Logging = packed struct {
+         /// Whether to log to stderr. For lib mode we always disable stderr
+         /// logging by default. Otherwise it's enabled by default.
+-        stderr: bool = build_config.app_runtime != .none,
++        stderr: bool = build_config.app_runtime != .none or build_config.hottyterm_headless, // hottyterm
+         /// Whether to log to macOS's unified logging. Enabled by default
+         /// on macOS.
+         macos: bool = builtin.target.os.tag.isDarwin(),
 diff --git a/src/main_ghostty.zig b/src/main_ghostty.zig
-index edc7d28b..7a9e9c7c 100644
+index edc7d28b..0289d27b 100644
 --- a/src/main_ghostty.zig
 +++ b/src/main_ghostty.zig
 @@ -65,7 +65,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
@@ -1160,6 +1195,18 @@ index edc7d28b..7a9e9c7c 100644
          const stdout = std.io.getStdOut().writer();
          try stdout.print("Usage: ghostty +<action> [flags]\n\n", .{});
          try stdout.print(
+@@ -155,6 +155,11 @@ fn logFn(
+         // skip if we are not logging to stderr
+         if (!global.logging().stderr) break :stderr;
+ 
++        // hottyterm: hottyterm-shot is a command: its stderr has warnings
++        // and errors, and the rest with HOTTYTERM_SHOT_VERBOSE set.
++        if (comptime build_config.hottyterm_headless and (level == .info or level == .debug))
++            if (std.c.getenv("HOTTYTERM_SHOT_VERBOSE") == null) break :stderr;
++
+         // Lock so we are thread-safe
+         var buf: [64]u8 = undefined;
+         const stderr = std.debug.lockStderr(&buf);
 diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
 index 82f395a2..21134078 100644
 --- a/src/renderer/Metal.zig

@@ -118,8 +118,8 @@ corners() {
   cx=$(( 2 + (w - 4) * 169 / 170 )); top=$(( 2 + (h - 4) / 102 )); bottom=$(( 2 + (h - 4) * 101 / 102 ))
   echo "$(pixel "$1" $cx $top) $(pixel "$1" $cx $bottom)"
 }
-run --size 85x51 -o "$OUT/grid-stdin.png" - <"$OUT/grid.bin" >/dev/null || bad "the 85x51 stdin shot exited $?"
-run --size 85x51 -o "$OUT/grid-exec.png" -e cat "$OUT/grid.bin" >/dev/null || bad "the 85x51 -e shot exited $?"
+run --size 85x51 --json -o "$OUT/grid-stdin.png" - <"$OUT/grid.bin" >"$OUT/grid-stdin.json" || bad "the 85x51 stdin shot exited $?"
+run --size 85x51 --json -o "$OUT/grid-exec.png" -e cat "$OUT/grid.bin" >"$OUT/grid-exec.json" || bad "the 85x51 -e shot exited $?"
 for f in stdin exec; do
   got=$(corners "$OUT/grid-$f.png")
   if near "${got% *}" ff0000 && near "${got#* }" ff0000; then ok "the grid is 85x51 from the first byte ($f)"; else bad "85x51 by $f: last cells of rows 1 and 51 are $got"; fi
