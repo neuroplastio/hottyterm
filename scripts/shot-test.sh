@@ -13,7 +13,10 @@
 #     give two shots, the first of them the first frame's alone;
 #   - --shots past the matches exits 1, with the shots taken still written;
 #   - the grid is --size from the first byte: a cell written at the last
-#     row and column, by -e and by stdin, lands there.
+#     row and column, by -e and by stdin, lands there;
+#   - --serve gives the same PNGs for the same bytes, replies an error's
+#     code, lets a second server exit 0, and leaves after --idle
+#     (scripts/shot-serve-test.py).
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 FORK="${HOTTYTERM_GHOSTTY:-$(dirname "$HERE")/ghostty}"
@@ -125,5 +128,8 @@ for f in stdin exec; do
   got=$(corners "$OUT/grid-$f.png")
   if near "${got% *}" ff0000 && near "${got#* }" ff0000; then ok "the grid is 85x51 from the first byte ($f)"; else bad "85x51 by $f: last cells of rows 1 and 51 are $got"; fi
 done
+
+# --serve: the same bytes over the socket give the same PNGs.
+python3 -I "$HERE/scripts/shot-serve-test.py" "$SHOT" "$OUT" || fail=1
 
 exit $fail

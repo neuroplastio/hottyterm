@@ -34,7 +34,8 @@ renderer/metal/Headless.zig.
  build.zig                       |   2 +-
  src/Surface.zig                 |   1 +
  src/apprt.zig                   |   3 +-
- src/apprt/headless.zig          | 841 ++++++++++++++++++++++++++++++++
+ src/apprt/headless.zig          | 972 ++++++++++++++++++++++++++++++++
+ src/apprt/headless_serve.zig    | 703 +++++++++++++++++++++++
  src/build/Config.zig            |  11 +
  src/build/GhosttyExe.zig        |  21 +-
  src/build/SharedDeps.zig        |   2 +-
@@ -44,12 +45,13 @@ renderer/metal/Headless.zig.
  src/global.zig                  |   2 +-
  src/main_ghostty.zig            |  12 +-
  src/renderer/Metal.zig          |  26 +
- src/renderer/metal/Headless.zig | 122 +++++
+ src/renderer/metal/Headless.zig | 122 ++++
  src/termio/Exec.zig             |   6 +-
  src/termio/hotty.zig            |  15 +
- src/termio/hotty_shot.zig       | 157 ++++++
- 17 files changed, 1291 insertions(+), 11 deletions(-)
+ src/termio/hotty_shot.zig       | 168 ++++++
+ 18 files changed, 2136 insertions(+), 11 deletions(-)
  create mode 100644 src/apprt/headless.zig
+ create mode 100644 src/apprt/headless_serve.zig
  create mode 100644 src/cli/shot.zig
  create mode 100644 src/renderer/metal/Headless.zig
  create mode 100644 src/termio/hotty_shot.zig
@@ -102,10 +104,10 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..d3f5aa2d
+index 00000000..26a6c8bb
 --- /dev/null
 +++ b/src/apprt/headless.zig
-@@ -0,0 +1,841 @@
+@@ -0,0 +1,972 @@
 +//! hottyterm: the headless runtime of hottyterm-shot (`hottyterm +shot`).
 +//! One surface and no window: the program runs in a pty at the size asked
 +//! for, the renderer draws as it does for a window (the surfaceless EGL
@@ -130,6 +132,8 @@ index 00000000..d3f5aa2d
 +const renderer = @import("../renderer.zig");
 +const hotty = @import("../termio/hotty.zig");
 +const shot = hotty.shot;
++const file_load = @import("../config/file_load.zig");
++const serve = @import("headless_serve.zig");
 +
 +const log = std.log.scoped(.headless);
 +
@@ -137,6 +141,8 @@ index 00000000..d3f5aa2d
 +
 +const usage =
 +    \\Usage: hottyterm +shot --size COLSxROWS [options] (-e PROGRAM [ARGS...] | --replay FILE | -)
++    \\       hottyterm +shot --serve SOCKET [--idle DUR] [--scale S] [--config FILE]...
++    \\                       [--config-default-files=false]
 +    \\
 +    \\Runs PROGRAM, or feeds terminal bytes, in a hottyterm surface with no
 +    \\window, and writes what a hottyterm window would show as PNG: the cells
@@ -179,7 +185,30 @@ index 00000000..d3f5aa2d
 +    \\(a timeout, or the input ended first), 2 for a usage or config error,
 +    \\3 when rendering failed.
 +    \\
++    \\--serve SOCKET stays running and takes shots over a unix socket (mode
++    \\0600), so each one skips the start-up. It prints `listening SOCKET` once
++    \\the socket accepts. If a server already listens there it exits 0; a
++    \\stale socket file is replaced. With no request for --idle DUR (default
++    \\15m; 0 for never) it removes the socket and exits. Your config is read
++    \\again before a request when one of its files changed.
++    \\
++    \\Requests are msgpack-RPC, served one at a time in the order they arrive,
++    \\each on a fresh surface:
++    \\  [0, id, "shot", {"cols", "rows", "bytes", "path", "scale"?, "on"?, "timeout_ms"?}]
++    \\bytes (bin) are fed as by --replay, at most 64 MiB; path is absolute; on
++    \\(bin) shoots at its first match, else the shot waits for the end of bytes;
++    \\timeout_ms defaults to 30000. The reply:
++    \\  [1, id, nil, {"path", "w", "h", "settled"}]
++    \\  [1, id, {"code", "msg"}, nil]
++    \\with code usage, too_large, timeout, no_match (bytes ended before on),
++    \\render or io.
++    \\
 +;
++
++/// The largest grid, and the longest trigger sequence.
++pub const max_cols = 2000;
++pub const max_rows = 1000;
++pub const max_on = shot.max_seq;
 +
 +const Source = union(enum) {
 +    none,
@@ -203,6 +232,9 @@ index 00000000..d3f5aa2d
 +    dir: []const u8 = ".",
 +    json: bool = false,
 +    source: Source = .none,
++    /// --serve SOCKET: hottyterm-shot as a server (headless_serve.zig).
++    serve: ?[]const u8 = null,
++    serve_idle_ms: u64 = 15 * 60_000,
 +};
 +
 +const UsageError = error{Usage};
@@ -267,6 +299,9 @@ index 00000000..d3f5aa2d
 +    while (it.next()) |arg| try list.append(alloc, arg);
 +    const argv = list.items;
 +    var when_set = false;
++    var idle_set = false;
++    // The first flag only a one-shot run takes, for --serve's error.
++    var one_shot: ?[]const u8 = null;
 +    var i: usize = 0;
 +    while (i < argv.len) : (i += 1) {
 +        const arg = argv[i];
@@ -289,6 +324,9 @@ index 00000000..d3f5aa2d
 +                return inl orelse value(v, j, n);
 +            }
 +        }.f;
++        for ([_][]const u8{ "--size", "--when", "--on", "--shots", "--timeout", "-o", "--dir", "--json", "--replay", "-", "-e" }) |f| {
++            if (one_shot == null and std.mem.eql(u8, name, f)) one_shot = f;
++        }
 +        if (std.mem.eql(u8, name, "-h") or std.mem.eql(u8, name, "--help")) {
 +            std.Io.File.stdout().writeStreamingAll(global.io(), usage) catch {};
 +            std.process.exit(0);
@@ -297,7 +335,7 @@ index 00000000..d3f5aa2d
 +            const x = std.mem.indexOfAny(u8, v, "xX") orelse return fail("--size is COLSxROWS, not {s}", .{v});
 +            a.cols = std.fmt.parseInt(u32, v[0..x], 10) catch return fail("--size is COLSxROWS, not {s}", .{v});
 +            a.rows = std.fmt.parseInt(u32, v[x + 1 ..], 10) catch return fail("--size is COLSxROWS, not {s}", .{v});
-+            if (a.cols == 0 or a.rows == 0 or a.cols > 2000 or a.rows > 1000) return fail("--size {s} is out of range", .{v});
++            if (a.cols == 0 or a.rows == 0 or a.cols > max_cols or a.rows > max_rows) return fail("--size {s} is out of range", .{v});
 +        } else if (std.mem.eql(u8, name, "--scale")) {
 +            const v = try val(argv, &i, name, inline_value);
 +            a.scale = std.fmt.parseFloat(f32, v) catch return fail("--scale is a number, not {s}", .{v});
@@ -334,6 +372,12 @@ index 00000000..d3f5aa2d
 +            a.out = try value(argv, &i, name);
 +        } else if (std.mem.eql(u8, name, "--dir")) {
 +            a.dir = try val(argv, &i, name, inline_value);
++        } else if (std.mem.eql(u8, name, "--serve")) {
++            a.serve = try val(argv, &i, name, inline_value);
++        } else if (std.mem.eql(u8, name, "--idle")) {
++            const v = try val(argv, &i, name, inline_value);
++            a.serve_idle_ms = parseDuration(v) orelse return fail("--idle is like 30s, 15m or 0, not {s}", .{v});
++            idle_set = true;
 +        } else if (std.mem.eql(u8, name, "--json")) {
 +            a.json = true;
 +        } else if (std.mem.eql(u8, name, "--replay")) {
@@ -346,6 +390,11 @@ index 00000000..d3f5aa2d
 +            break;
 +        } else return fail("unknown argument {s} (see --help)", .{arg});
 +    }
++    if (a.serve != null) {
++        if (one_shot) |f| return fail("{s} is not for --serve: each request gives its own", .{f});
++        return a;
++    }
++    if (idle_set) return fail("--idle is for --serve", .{});
 +    if (a.cols == 0) return fail("--size COLSxROWS is required", .{});
 +    if (a.source == .none) return fail("give -e PROGRAM, --replay FILE or -", .{});
 +    if (a.when != .seq) a.shots = 1;
@@ -447,6 +496,19 @@ index 00000000..d3f5aa2d
 +    surface: ?*Surface = null,
 +    /// A temporary file holding stdin's bytes, for `-`.
 +    stdin_path: ?[]const u8 = null,
++    /// With --serve: the shot of the request is kept here, not printed.
++    serving: bool = false,
++    served: ?Served = null,
++    /// The run failed writing the PNG, not rendering it.
++    io_failed: bool = false,
++    timed_out: bool = false,
++    /// The config files' paths and modification times, hashed.
++    config_stamp: u64 = 0,
++    /// Why the config last failed to load.
++    config_error: [512]u8 = undefined,
++    config_error_len: usize = 0,
++
++    pub const Served = struct { w: u32, h: u32, settled: bool };
 +
 +    pub fn init(self: *App, core_app: *CoreApp, opts: struct {}) !void {
 +        _ = opts;
@@ -466,20 +528,35 @@ index 00000000..d3f5aa2d
 +        const alloc = self.arena.allocator();
 +        self.args = parseArgs(alloc) catch std.process.exit(2);
 +
-+        var config = Config.default(core_app.alloc) catch std.process.exit(2);
-+        if (self.args.default_files) config.loadDefaultFiles(core_app.alloc) catch |err| {
-+            _ = fail("loading your config failed: {t}", .{err}) catch {};
++        self.config = self.loadConfig() catch {
++            std.Io.File.stderr().writeStreamingAll(global.io(), self.configError()) catch {};
 +            std.process.exit(2);
 +        };
-+        for (self.args.configs.items) |path| config.loadFile(core_app.alloc, path) catch |err| {
-+            _ = fail("loading --config {s} failed: {t}", .{ path, err }) catch {};
-+            std.process.exit(2);
-+        };
-+        config.loadRecursiveFiles(core_app.alloc) catch {};
-+        config.finalize() catch |err| {
-+            _ = fail("the config is invalid: {t}", .{err}) catch {};
-+            std.process.exit(2);
-+        };
++        self.config_stamp = self.configStamp();
++    }
++
++    fn configFail(self: *App, comptime fmt: []const u8, args: anytype) error{Config} {
++        const msg = std.fmt.bufPrint(&self.config_error, "hottyterm +shot: " ++ fmt ++ "\n", args) catch "hottyterm +shot: the config failed to load\n";
++        self.config_error_len = msg.len;
++        return error.Config;
++    }
++
++    pub fn configError(self: *const App) []const u8 {
++        return self.config_error[0..self.config_error_len];
++    }
++
++    /// Your config, the --config files over it, and what a still picture
++    /// needs over both.
++    fn loadConfig(self: *App) error{Config}!Config {
++        const alloc = self.core_app.alloc;
++        var config = Config.default(alloc) catch |err| return self.configFail("the default config failed: {t}", .{err});
++        errdefer config.deinit();
++        if (self.args.default_files) config.loadDefaultFiles(alloc) catch |err|
++            return self.configFail("loading your config failed: {t}", .{err});
++        for (self.args.configs.items) |path| config.loadFile(alloc, path) catch |err|
++            return self.configFail("loading --config {s} failed: {t}", .{ path, err });
++        config.loadRecursiveFiles(alloc) catch {};
++        config.finalize() catch |err| return self.configFail("the config is invalid: {t}", .{err});
 +        if (config._diagnostics.items().len > 0) {
 +            for (config._diagnostics.items()) |diag| {
 +                var buf: [1024]u8 = undefined;
@@ -498,7 +575,51 @@ index 00000000..d3f5aa2d
 +        // Frames are drawn when asked for, never at a display's pace.
 +        config.@"window-vsync" = false;
 +        if (comptime builtin.target.os.tag == .linux) config.@"linux-cgroup" = .never;
++        return config;
++    }
++
++    /// A hash of every config file's path and modification time: the
++    /// default files, --config, and the config-file includes last loaded.
++    fn configStamp(self: *App) u64 {
++        const alloc = self.core_app.alloc;
++        var h = std.hash.Wyhash.init(0);
++        const stamp = struct {
++            fn f(hh: *std.hash.Wyhash, path: []const u8) void {
++                hh.update(path);
++                const st = std.Io.Dir.cwd().statFile(global.io(), path, .{}) catch {
++                    hh.update("-");
++                    return;
++                };
++                hh.update(std.mem.asBytes(&st.mtime.nanoseconds));
++                hh.update(std.mem.asBytes(&st.size));
++            }
++        }.f;
++        if (self.args.default_files) {
++            const fns = .{ file_load.defaultXdgPath, file_load.legacyDefaultXdgPath } ++
++                if (builtin.target.os.tag == .macos) .{ file_load.legacyDefaultAppSupportPath, file_load.preferredAppSupportPath } else .{};
++            inline for (fns) |f| if (f(alloc)) |path| {
++                defer alloc.free(path);
++                stamp(&h, path);
++            } else |_| {};
++        }
++        for (self.args.configs.items) |path| stamp(&h, path);
++        for (self.config.@"config-file".value.items) |item| stamp(&h, switch (item) {
++            inline else => |path| path,
++        });
++        return h.final();
++    }
++
++    /// Loads the config again if one of its files changed since. The
++    /// stamp is taken before loading, so a change made while loading is
++    /// seen next time; new includes make one more reload.
++    pub fn reloadConfig(self: *App) error{Config}!void {
++        const stamp = self.configStamp();
++        if (stamp == self.config_stamp) return;
++        const config = try self.loadConfig();
++        self.config.deinit();
 +        self.config = config;
++        self.config_stamp = stamp;
++        log.info("config reloaded", .{});
 +    }
 +
 +    pub fn terminate(self: *App) void {
@@ -545,7 +666,8 @@ index 00000000..d3f5aa2d
 +    }
 +
 +    pub fn run(self: *App) !void {
-+        const code = self.shoot() catch |err| code: {
++        if (self.args.serve) |path| serve.run(self, path);
++        const code = self.shoot(self.config.arenaAlloc()) catch |err| code: {
 +            log.err("hottyterm +shot failed: {t}", .{err});
 +            break :code 3;
 +        };
@@ -554,8 +676,7 @@ index 00000000..d3f5aa2d
 +        std.process.exit(code);
 +    }
 +
-+    fn command(self: *App) !configpkg.Command {
-+        const alloc = self.config.arenaAlloc();
++    fn command(self: *App, alloc: Allocator) !configpkg.Command {
 +        var list: std.ArrayList([:0]const u8) = .empty;
 +        var self_buf: [std.posix.PATH_MAX]u8 = undefined;
 +        try list.append(alloc, try alloc.dupeSentinel(u8, try selfExe(&self_buf), 0));
@@ -601,16 +722,20 @@ index 00000000..d3f5aa2d
 +
 +    fn noWake() void {}
 +
-+    /// The whole run: the surface, the shots, the exit status.
-+    fn shoot(self: *App) !u8 {
-+        const alloc = self.arena.allocator();
++    /// The whole run: the surface, the shots, the exit status. `alloc`
++    /// holds the run's command line until the run is over.
++    pub fn shoot(self: *App, alloc: Allocator) !u8 {
 +        const a = &self.args;
 +        if (self.config.@"background-opacity" < 1) log.info("background-opacity < 1: the PNG has alpha", .{});
-+        self.config.command = try self.command();
++        self.config.command = try self.command(alloc);
++        defer if (self.serving) {
++            self.config.command = null;
++        };
 +        std.Io.Dir.cwd().createDirPath(global.io(), a.dir) catch |err| {
 +            _ = fail("--dir {s}: {t}", .{ a.dir, err }) catch {};
 +            return 2;
 +        };
++        shot.reset();
 +        shot.configure(a.when, a.on, &noWake);
 +
 +        const surface = try self.core_app.alloc.create(Surface);
@@ -686,6 +811,7 @@ index 00000000..d3f5aa2d
 +            nap();
 +        }
 +
++        self.timed_out = timed_out;
 +        if (a.json) {
 +            var buf: [256]u8 = undefined;
 +            const exit_str = if (shot.exitCode()) |c| try std.fmt.bufPrint(&buf, "{d}", .{c}) else "null";
@@ -750,9 +876,16 @@ index 00000000..d3f5aa2d
 +                mem.width, mem.height, settled, t.cols, t.rows, t.screens.active.cursor.x, t.screens.active.cursor.y,
 +            });
 +        }
-+        try writePng(self.arena.allocator(), path, mem.width, mem.height, mem.pixels);
++        writePng(self.core_app.alloc, path, mem.width, mem.height, mem.pixels) catch |err| {
++            self.io_failed = true;
++            return err;
++        };
++        if (self.serving) {
++            self.served = .{ .w = mem.width, .h = mem.height, .settled = settled };
++            return;
++        }
 +        const a = &self.args;
-+        var line: std.Io.Writer.Allocating = .init(self.arena.allocator());
++        var line: std.Io.Writer.Allocating = .init(self.core_app.alloc);
 +        defer line.deinit();
 +        if (a.json) {
 +            try line.writer.writeAll("{\"path\":");
@@ -945,6 +1078,715 @@ index 00000000..d3f5aa2d
 +    pub fn renderDeviceOptions(self: *const Surface) !renderer.Device.Options {
 +        _ = self;
 +        return .{};
++    }
++};
+diff --git a/src/apprt/headless_serve.zig b/src/apprt/headless_serve.zig
+new file mode 100644
+index 00000000..5b64d596
+--- /dev/null
++++ b/src/apprt/headless_serve.zig
+@@ -0,0 +1,703 @@
++//! hottyterm: `hottyterm +shot --serve SOCKET`, hottyterm-shot kept
++//! running so a shot skips the start-up (fonts, config, renderer device).
++//! Requests are msgpack-RPC on a unix socket:
++//!
++//!   [0, id, "shot", {cols, rows, bytes, path, scale?, on?, timeout_ms?}]
++//!   [1, id, nil, {path, w, h, settled}]  or  [1, id, {code, msg}, nil]
++//!
++//! A thread per connection decodes its requests as they stream in (bytes
++//! go straight to a temporary file) and queues them; the main thread takes
++//! them in arrival order, each on a fresh surface, and writes the replies.
++const std = @import("std");
++const global = @import("../global.zig");
++const headless = @import("headless.zig");
++const App = headless.App;
++
++const log = std.log.scoped(.headless_serve);
++
++/// The most `bytes` a request may carry.
++pub const max_bytes = 64 << 20;
++/// The most keys a request's params may have.
++const max_keys = 32;
++/// The longest path, method and key.
++const max_path = 4096;
++
++const alloc = std.heap.c_allocator;
++
++extern "c" fn socket(domain: c_int, ty: c_int, protocol: c_int) c_int;
++
++pub const Code = enum { usage, too_large, timeout, no_match, render, io };
++
++const Fail = struct {
++    code: Code,
++    buf: [200]u8 = undefined,
++    len: usize = 0,
++
++    fn init(code: Code, comptime fmt: []const u8, args: anytype) Fail {
++        var f: Fail = .{ .code = code };
++        f.len = if (std.fmt.bufPrint(&f.buf, fmt, args)) |m| m.len else |_| 0;
++        return f;
++    }
++
++    fn msg(f: *const Fail) []const u8 {
++        return f.buf[0..f.len];
++    }
++};
++
++/// A reply to a client that left fails with EPIPE: SIGPIPE is ignored
++/// (global.zig).
++const Conn = struct {
++    fd: c_int,
++    /// The reader thread's, and one per queued request.
++    refs: std.atomic.Value(u32) = .init(1),
++
++    fn ref(c: *Conn) void {
++        _ = c.refs.fetchAdd(1, .acq_rel);
++    }
++
++    fn unref(c: *Conn) void {
++        if (c.refs.fetchSub(1, .acq_rel) != 1) return;
++        _ = std.c.close(c.fd);
++        alloc.destroy(c);
++    }
++};
++
++const Req = struct {
++    conn: *Conn,
++    id: i64 = 0,
++    /// Set when the request can't be served; the reply says why.
++    fail: ?Fail = null,
++    cols: u64 = 0,
++    rows: u64 = 0,
++    scale: ?f64 = null,
++    on: ?[]u8 = null,
++    path: ?[]u8 = null,
++    timeout_ms: u64 = 30_000,
++    /// The temporary file holding `bytes`.
++    bytes_path: ?[]u8 = null,
++
++    fn deinit(r: *Req) void {
++        if (r.bytes_path) |p| {
++            std.Io.Dir.cwd().deleteFile(global.io(), p) catch {};
++            alloc.free(p);
++        }
++        if (r.on) |v| alloc.free(v);
++        if (r.path) |v| alloc.free(v);
++        r.conn.unref();
++        alloc.destroy(r);
++    }
++
++    fn failOnce(r: *Req, f: Fail) void {
++        if (r.fail == null) r.fail = f;
++    }
++};
++
++var queue_mutex: std.Io.Mutex = .init;
++var queue: std.ArrayList(*Req) = .empty;
++var queue_head: usize = 0;
++/// A byte here wakes the main thread: a request was queued.
++var wake_fds: [2]c_int = .{ -1, -1 };
++var file_seq: std.atomic.Value(u32) = .init(0);
++
++fn push(r: *Req) !void {
++    const io = global.io();
++    queue_mutex.lockUncancelable(io);
++    defer queue_mutex.unlock(io);
++    try queue.append(alloc, r);
++    _ = std.c.write(wake_fds[1], "x", 1);
++}
++
++fn pop() ?*Req {
++    const io = global.io();
++    queue_mutex.lockUncancelable(io);
++    defer queue_mutex.unlock(io);
++    if (queue_head == queue.items.len) {
++        queue.clearRetainingCapacity();
++        queue_head = 0;
++        return null;
++    }
++    defer queue_head += 1;
++    return queue.items[queue_head];
++}
++
++fn now() i96 {
++    return std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++}
++
++fn cloexec(fd: c_int) void {
++    _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
++}
++
++/// Serves until --idle passes with no request, then removes the socket
++/// and exits.
++pub fn run(app: *App, path: []const u8) noreturn {
++    const io = global.io();
++    app.serving = true;
++    const fd = listen(path) catch |err| switch (err) {
++        error.Running => {
++            log.info("a server already listens on {s}", .{path});
++            std.process.exit(0);
++        },
++        else => {
++            var buf: [600]u8 = undefined;
++            const msg = std.fmt.bufPrint(&buf, "hottyterm +shot: --serve {s}: {t}\n", .{ path, err }) catch "hottyterm +shot: --serve failed\n";
++            std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
++            std.process.exit(2);
++        },
++    };
++    if (std.c.pipe(&wake_fds) != 0) std.process.exit(3);
++    cloexec(wake_fds[0]);
++    cloexec(wake_fds[1]);
++    {
++        var buf: [600]u8 = undefined;
++        const line = std.fmt.bufPrint(&buf, "listening {s}\n", .{path}) catch "listening\n";
++        std.Io.File.stdout().writeStreamingAll(io, line) catch {};
++    }
++
++    var reply: std.ArrayList(u8) = .empty;
++    const idle_ns = @as(i96, app.args.serve_idle_ms) * std.time.ns_per_ms;
++    var last = now();
++    while (true) {
++        while (pop()) |r| {
++            handle(app, r, &reply);
++            last = now();
++        }
++        var timeout: i32 = -1;
++        if (idle_ns > 0) {
++            const left = idle_ns - (now() - last);
++            if (left <= 0) break;
++            timeout = @intCast(@min(@divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms), std.math.maxInt(i32)));
++        }
++        var fds = [_]std.posix.pollfd{
++            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
++            .{ .fd = wake_fds[0], .events = std.posix.POLL.IN, .revents = 0 },
++        };
++        _ = std.posix.poll(&fds, timeout) catch {};
++        if (fds[1].revents != 0) {
++            var buf: [64]u8 = undefined;
++            _ = std.c.read(wake_fds[0], &buf, buf.len);
++        }
++        if (fds[0].revents & std.posix.POLL.IN != 0) accept(fd);
++    }
++    log.info("idle for {d} ms: exiting", .{app.args.serve_idle_ms});
++    // No new connections, then what was queued meanwhile.
++    var name: [max_path + 1]u8 = undefined;
++    if (path.len < name.len) {
++        @memcpy(name[0..path.len], path);
++        name[path.len] = 0;
++        _ = std.c.unlink(@ptrCast(&name));
++    }
++    _ = std.c.close(fd);
++    while (pop()) |r| handle(app, r, &reply);
++    std.process.exit(0);
++}
++
++const ListenError = error{ Running, PathTooLong, NotASocket, Socket, Bind, Listen };
++
++fn listen(path: []const u8) ListenError!c_int {
++    var addr: std.c.sockaddr.un = undefined;
++    @memset(std.mem.asBytes(&addr), 0);
++    addr.family = std.c.AF.UNIX;
++    if (path.len >= addr.path.len) return error.PathTooLong;
++    @memcpy(addr.path[0..path.len], path);
++    if (comptime @hasField(std.c.sockaddr.un, "len")) addr.len = @sizeOf(std.c.sockaddr.un);
++    const name: [*:0]const u8 = @ptrCast(&addr.path);
++
++    if (reachable(&addr)) return error.Running;
++    var tries: u32 = 0;
++    while (tries < 2) : (tries += 1) {
++        const fd = socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
++        if (fd < 0) return error.Socket;
++        cloexec(fd);
++        const old = std.c.umask(0o077);
++        const rc = std.c.bind(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
++        _ = std.c.umask(old);
++        if (rc == 0) {
++            _ = std.c.chmod(name, 0o600);
++            if (std.c.listen(fd, 64) != 0) {
++                _ = std.c.close(fd);
++                return error.Listen;
++            }
++            return fd;
++        }
++        const e = std.posix.errno(rc);
++        _ = std.c.close(fd);
++        if (e != .ADDRINUSE) return error.Bind;
++        // Another server won the race, or the file is a stale socket.
++        if (reachable(&addr)) return error.Running;
++        const st = std.Io.Dir.cwd().statFile(global.io(), path, .{ .follow_symlinks = false }) catch return error.Bind;
++        if (st.kind != .unix_domain_socket) return error.NotASocket;
++        _ = std.c.unlink(name);
++    }
++    return error.Bind;
++}
++
++/// Whether a server accepts on `addr`.
++fn reachable(addr: *const std.c.sockaddr.un) bool {
++    const fd = socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
++    if (fd < 0) return false;
++    defer _ = std.c.close(fd);
++    return std.c.connect(fd, @ptrCast(addr), @sizeOf(std.c.sockaddr.un)) == 0;
++}
++
++fn accept(listener: c_int) void {
++    const fd = std.c.accept(listener, null, null);
++    if (fd < 0) return;
++    cloexec(fd);
++    const conn = alloc.create(Conn) catch {
++        _ = std.c.close(fd);
++        return;
++    };
++    conn.* = .{ .fd = fd };
++    const t = std.Thread.spawn(.{}, readConn, .{conn}) catch {
++        conn.unref();
++        return;
++    };
++    t.detach();
++}
++
++/// A connection's thread: decodes its requests and queues them.
++fn readConn(conn: *Conn) void {
++    defer conn.unref();
++    var buf: [64 * 1024]u8 = undefined;
++    const file: std.Io.File = .{ .handle = conn.fd, .flags = .{ .nonblocking = false } };
++    var fr = file.readerStreaming(global.io(), &buf);
++    const r = &fr.interface;
++    while (true) {
++        // A message starts here: the end of the stream is a clean close.
++        _ = r.peekByte() catch return;
++        const req = alloc.create(Req) catch return;
++        req.* = .{ .conn = conn };
++        conn.ref();
++        const queued = readRequest(r, req) catch |err| {
++            log.warn("closing a connection: {t}", .{err});
++            req.deinit();
++            return;
++        };
++        if (!queued) {
++            req.deinit();
++            continue;
++        }
++        push(req) catch {
++            req.deinit();
++            return;
++        };
++    }
++}
++
++const DecodeError = std.Io.Reader.Error || error{ Protocol, OutOfMemory };
++
++/// One message into `req`: false for a notification, which has no reply.
++/// An error leaves the stream where no message starts: the connection ends.
++fn readRequest(r: *std.Io.Reader, req: *Req) DecodeError!bool {
++    const top = try head(r);
++    if (top.kind != .array) return error.Protocol;
++    const kind = try head(r);
++    if (kind.kind != .uint) return error.Protocol;
++    switch (kind.n) {
++        0 => if (top.n != 4) return error.Protocol,
++        2 => {
++            if (top.n != 3) return error.Protocol;
++            try skipN(r, 2);
++            return false;
++        },
++        else => return error.Protocol,
++    }
++    const id = try head(r);
++    req.id = switch (id.kind) {
++        .uint => std.math.cast(i64, id.n) orelse return error.Protocol,
++        .int => id.i,
++        else => return error.Protocol,
++    };
++    var method_buf: [32]u8 = undefined;
++    const method = try readStr(r, &method_buf);
++    var params = try head(r);
++    // A list of one map, as generic msgpack-RPC clients send, or the map.
++    if (params.kind == .array and params.n == 1) params = try head(r) else if (params.kind == .array) {
++        try skipBody(r, params);
++        req.failOnce(.init(.usage, "params is a map", .{}));
++        return true;
++    }
++    if (params.kind != .map) {
++        try skipBody(r, params);
++        req.failOnce(.init(.usage, "params is a map", .{}));
++        return true;
++    }
++    if (method != .ok or !std.mem.eql(u8, method.ok, "shot")) {
++        try skipN(r, params.n * 2);
++        req.failOnce(.init(.usage, "the method is shot", .{}));
++        return true;
++    }
++    if (params.n > max_keys) return error.Protocol;
++    var i: u64 = 0;
++    while (i < params.n) : (i += 1) {
++        var key_buf: [32]u8 = undefined;
++        const key = switch (try readStr(r, &key_buf)) {
++            .ok => |k| k,
++            else => {
++                try skipN(r, 1);
++                continue;
++            },
++        };
++        try readField(r, req, key);
++    }
++    return true;
++}
++
++fn readField(r: *std.Io.Reader, req: *Req, key: []const u8) DecodeError!void {
++    const eql = std.mem.eql;
++    if (eql(u8, key, "cols") or eql(u8, key, "rows") or eql(u8, key, "timeout_ms")) {
++        const v = try readUint(r) orelse {
++            req.failOnce(.init(.usage, "{s} is a count", .{key}));
++            return;
++        };
++        if (eql(u8, key, "cols")) req.cols = v else if (eql(u8, key, "rows")) req.rows = v else req.timeout_ms = v;
++    } else if (eql(u8, key, "scale")) {
++        req.scale = try readFloat(r) orelse {
++            req.failOnce(.init(.usage, "scale is a number", .{}));
++            return;
++        };
++    } else if (eql(u8, key, "path")) {
++        var buf: [max_path]u8 = undefined;
++        switch (try readStr(r, &buf)) {
++            .ok => |s| {
++                if (req.path) |old| alloc.free(old);
++                req.path = try alloc.dupe(u8, s);
++            },
++            .long => req.failOnce(.init(.too_large, "path is over {d} bytes", .{max_path})),
++            .wrong => req.failOnce(.init(.usage, "path is a string", .{})),
++        }
++    } else if (eql(u8, key, "on")) {
++        var buf: [headless.max_on]u8 = undefined;
++        switch (try readStr(r, &buf)) {
++            .ok => |s| {
++                if (s.len == 0) {
++                    req.failOnce(.init(.usage, "on is 1 to {d} bytes", .{headless.max_on}));
++                    return;
++                }
++                if (req.on) |old| alloc.free(old);
++                req.on = try alloc.dupe(u8, s);
++            },
++            .long => req.failOnce(.init(.usage, "on is 1 to {d} bytes", .{headless.max_on})),
++            .wrong => req.failOnce(.init(.usage, "on is bin", .{})),
++        }
++    } else if (eql(u8, key, "bytes")) {
++        try readBytes(r, req);
++    } else {
++        try skipN(r, 1);
++    }
++}
++
++/// `bytes` straight into a temporary file, never whole in memory.
++fn readBytes(r: *std.Io.Reader, req: *Req) DecodeError!void {
++    const h = try head(r);
++    if (h.kind != .bin and h.kind != .str) {
++        try skipBody(r, h);
++        req.failOnce(.init(.usage, "bytes is bin", .{}));
++        return;
++    }
++    if (h.n > max_bytes) {
++        try r.discardAll64(h.n);
++        req.failOnce(.init(.too_large, "bytes is over 64 MiB", .{}));
++        return;
++    }
++    const io = global.io();
++    if (req.bytes_path == null) req.bytes_path = try std.fmt.allocPrint(alloc, "{s}/hottyterm-shot-{d}-{d}.in", .{
++        global.tmpDirPath(), std.c.getpid(), file_seq.fetchAdd(1, .monotonic),
++    });
++    var file: ?std.Io.File = std.Io.Dir.cwd().createFile(io, req.bytes_path.?, .{}) catch null;
++    defer if (file) |f| f.close(io);
++    if (file == null) req.failOnce(.init(.io, "the bytes' temporary file can't be written", .{}));
++    var left = h.n;
++    while (left > 0) {
++        const chunk = try r.take(@intCast(@min(left, r.buffer.len)));
++        left -= chunk.len;
++        if (file) |f| f.writeStreamingAll(io, chunk) catch {
++            req.failOnce(.init(.io, "the bytes' temporary file can't be written", .{}));
++            f.close(io);
++            file = null;
++        };
++    }
++}
++
++fn handle(app: *App, req: *Req, reply: *std.ArrayList(u8)) void {
++    defer req.deinit();
++    const result = shotFor(app, req);
++    reply.clearRetainingCapacity();
++    encodeReply(reply, req, result) catch return;
++    const file: std.Io.File = .{ .handle = req.conn.fd, .flags = .{ .nonblocking = false } };
++    file.writeStreamingAll(global.io(), reply.items) catch |err| log.info("a reply was not sent: {t}", .{err});
++}
++
++const Result = union(enum) {
++    ok: App.Served,
++    fail: Fail,
++};
++
++fn shotFor(app: *App, req: *Req) Result {
++    if (req.fail) |f| return .{ .fail = f };
++    const path = req.path orelse return .{ .fail = .init(.usage, "path is required", .{}) };
++    if (!std.fs.path.isAbsolute(path)) return .{ .fail = .init(.usage, "path is absolute", .{}) };
++    if (req.bytes_path == null) return .{ .fail = .init(.usage, "bytes is required", .{}) };
++    if (req.cols == 0 or req.rows == 0) return .{ .fail = .init(.usage, "cols and rows are required, from 1", .{}) };
++    if (req.cols > headless.max_cols or req.rows > headless.max_rows)
++        return .{ .fail = .init(.too_large, "the grid is at most {d}x{d}", .{ headless.max_cols, headless.max_rows }) };
++    const scale: f32 = if (req.scale) |s| @floatCast(s) else app.args.scale;
++    if (!(scale > 0.1 and scale <= 8)) return .{ .fail = .init(.usage, "scale is over 0.1, at most 8", .{}) };
++    app.reloadConfig() catch {
++        const msg = std.mem.trimEnd(u8, app.configError(), "\n");
++        return .{ .fail = .init(.usage, "{s}", .{msg[@min(msg.len, "hottyterm +shot: ".len)..]}) };
++    };
++
++    const base = app.args;
++    defer app.args = base;
++    app.args.cols = @intCast(req.cols);
++    app.args.rows = @intCast(req.rows);
++    app.args.scale = scale;
++    app.args.when = if (req.on != null) .seq else .exit;
++    app.args.on = req.on orelse app.args.on;
++    app.args.shots = 1;
++    app.args.timeout_ms = req.timeout_ms;
++    app.args.out = path;
++    app.args.json = false;
++    app.args.source = .{ .replay = req.bytes_path.? };
++    app.served = null;
++    app.io_failed = false;
++    app.timed_out = false;
++
++    var arena: std.heap.ArenaAllocator = .init(alloc);
++    defer arena.deinit();
++    const code = app.shoot(arena.allocator()) catch |err| return .{
++        .fail = if (app.io_failed) .init(.io, "writing {s}: {t}", .{ path, err }) else .init(.render, "{t}", .{err}),
++    };
++    if (code == 0) if (app.served) |s| return .{ .ok = s };
++    if (app.timed_out) return .{ .fail = .init(.timeout, "no shot in {d} ms", .{req.timeout_ms}) };
++    if (req.on != null) return .{ .fail = .init(.no_match, "the bytes ended before a match of on", .{}) };
++    return .{ .fail = .init(.render, "no shot was taken", .{}) };
++}
++
++fn encodeReply(w: *std.ArrayList(u8), req: *const Req, result: Result) !void {
++    try enc.array(w, 4);
++    try enc.uint(w, 1);
++    try enc.int(w, req.id);
++    switch (result) {
++        .ok => |s| {
++            try enc.nil(w);
++            try enc.map(w, 4);
++            try enc.str(w, "path");
++            try enc.str(w, req.path.?);
++            try enc.str(w, "w");
++            try enc.uint(w, s.w);
++            try enc.str(w, "h");
++            try enc.uint(w, s.h);
++            try enc.str(w, "settled");
++            try enc.boolean(w, s.settled);
++        },
++        .fail => |f| {
++            try enc.map(w, 2);
++            try enc.str(w, "code");
++            try enc.str(w, @tagName(f.code));
++            try enc.str(w, "msg");
++            try enc.str(w, f.msg());
++            try enc.nil(w);
++        },
++    }
++}
++
++// msgpack, as much as the requests and replies need.
++
++const Head = struct {
++    kind: Kind,
++    /// An unsigned value, or a length (str, bin, ext data, array, map).
++    n: u64 = 0,
++    /// A negative value.
++    i: i64 = 0,
++    f: f64 = 0,
++    b: bool = false,
++
++    const Kind = enum { nil, boolean, uint, int, float, str, bin, ext, array, map };
++};
++
++/// A value's header: for str, bin and ext the body follows, for an array
++/// or a map its items.
++fn head(r: *std.Io.Reader) DecodeError!Head {
++    const b = try r.takeByte();
++    return switch (b) {
++        0x00...0x7f => .{ .kind = .uint, .n = b },
++        0x80...0x8f => .{ .kind = .map, .n = b & 0x0f },
++        0x90...0x9f => .{ .kind = .array, .n = b & 0x0f },
++        0xa0...0xbf => .{ .kind = .str, .n = b & 0x1f },
++        0xc0 => .{ .kind = .nil },
++        0xc2, 0xc3 => .{ .kind = .boolean, .b = b == 0xc3 },
++        0xc4 => .{ .kind = .bin, .n = try r.takeInt(u8, .big) },
++        0xc5 => .{ .kind = .bin, .n = try r.takeInt(u16, .big) },
++        0xc6 => .{ .kind = .bin, .n = try r.takeInt(u32, .big) },
++        0xc7 => ext(r, try r.takeInt(u8, .big)),
++        0xc8 => ext(r, try r.takeInt(u16, .big)),
++        0xc9 => ext(r, try r.takeInt(u32, .big)),
++        0xca => .{ .kind = .float, .f = @as(f32, @bitCast(try r.takeInt(u32, .big))) },
++        0xcb => .{ .kind = .float, .f = @bitCast(try r.takeInt(u64, .big)) },
++        0xcc => .{ .kind = .uint, .n = try r.takeInt(u8, .big) },
++        0xcd => .{ .kind = .uint, .n = try r.takeInt(u16, .big) },
++        0xce => .{ .kind = .uint, .n = try r.takeInt(u32, .big) },
++        0xcf => .{ .kind = .uint, .n = try r.takeInt(u64, .big) },
++        0xd0 => signed(try r.takeInt(i8, .big)),
++        0xd1 => signed(try r.takeInt(i16, .big)),
++        0xd2 => signed(try r.takeInt(i32, .big)),
++        0xd3 => signed(try r.takeInt(i64, .big)),
++        0xd4 => ext(r, 1),
++        0xd5 => ext(r, 2),
++        0xd6 => ext(r, 4),
++        0xd7 => ext(r, 8),
++        0xd8 => ext(r, 16),
++        0xd9 => .{ .kind = .str, .n = try r.takeInt(u8, .big) },
++        0xda => .{ .kind = .str, .n = try r.takeInt(u16, .big) },
++        0xdb => .{ .kind = .str, .n = try r.takeInt(u32, .big) },
++        0xdc => .{ .kind = .array, .n = try r.takeInt(u16, .big) },
++        0xdd => .{ .kind = .array, .n = try r.takeInt(u32, .big) },
++        0xde => .{ .kind = .map, .n = try r.takeInt(u16, .big) },
++        0xdf => .{ .kind = .map, .n = try r.takeInt(u32, .big) },
++        0xe0...0xff => .{ .kind = .int, .i = @as(i8, @bitCast(b)) },
++        0xc1 => error.Protocol,
++    };
++}
++
++fn ext(r: *std.Io.Reader, len: u64) DecodeError!Head {
++    _ = try r.takeByte(); // its type
++    return .{ .kind = .ext, .n = len };
++}
++
++fn signed(v: i64) Head {
++    return if (v >= 0) .{ .kind = .uint, .n = @intCast(v) } else .{ .kind = .int, .i = v };
++}
++
++fn skipBody(r: *std.Io.Reader, h: Head) DecodeError!void {
++    switch (h.kind) {
++        .str, .bin, .ext => try r.discardAll64(h.n),
++        .array => try skipN(r, h.n),
++        .map => try skipN(r, h.n *| 2),
++        else => {},
++    }
++}
++
++/// Skips `n` values, nested ones included, with no recursion and no
++/// allocation: every item costs a byte of input.
++fn skipN(r: *std.Io.Reader, n: u64) DecodeError!void {
++    var pending = n;
++    while (pending > 0) {
++        pending -= 1;
++        const h = try head(r);
++        switch (h.kind) {
++            .str, .bin, .ext => try r.discardAll64(h.n),
++            .array => pending +|= h.n,
++            .map => pending +|= h.n *| 2,
++            else => {},
++        }
++    }
++}
++
++fn readUint(r: *std.Io.Reader) DecodeError!?u64 {
++    const h = try head(r);
++    if (h.kind == .uint) return h.n;
++    try skipBody(r, h);
++    return null;
++}
++
++fn readFloat(r: *std.Io.Reader) DecodeError!?f64 {
++    const h = try head(r);
++    return switch (h.kind) {
++        .float => h.f,
++        .uint => @floatFromInt(h.n),
++        else => {
++            try skipBody(r, h);
++            return null;
++        },
++    };
++}
++
++const Str = union(enum) { ok: []u8, long, wrong };
++
++/// A str or bin into `buf`.
++fn readStr(r: *std.Io.Reader, buf: []u8) DecodeError!Str {
++    const h = try head(r);
++    if (h.kind != .str and h.kind != .bin) {
++        try skipBody(r, h);
++        return .wrong;
++    }
++    if (h.n > buf.len) {
++        try r.discardAll64(h.n);
++        return .long;
++    }
++    const s = buf[0..@intCast(h.n)];
++    try r.readSliceAll(s);
++    return .{ .ok = s };
++}
++
++const enc = struct {
++    fn array(w: *std.ArrayList(u8), n: u32) !void {
++        if (n < 16) return w.append(alloc, 0x90 | @as(u8, @intCast(n)));
++        try w.append(alloc, 0xdd);
++        try be(w, u32, n);
++    }
++
++    fn map(w: *std.ArrayList(u8), n: u32) !void {
++        if (n < 16) return w.append(alloc, 0x80 | @as(u8, @intCast(n)));
++        try w.append(alloc, 0xdf);
++        try be(w, u32, n);
++    }
++
++    fn str(w: *std.ArrayList(u8), s: []const u8) !void {
++        if (s.len < 32) {
++            try w.append(alloc, 0xa0 | @as(u8, @intCast(s.len)));
++        } else if (s.len <= 0xff) {
++            try w.append(alloc, 0xd9);
++            try w.append(alloc, @intCast(s.len));
++        } else if (s.len <= 0xffff) {
++            try w.append(alloc, 0xda);
++            try be(w, u16, @intCast(s.len));
++        } else {
++            try w.append(alloc, 0xdb);
++            try be(w, u32, @intCast(s.len));
++        }
++        try w.appendSlice(alloc, s);
++    }
++
++    fn uint(w: *std.ArrayList(u8), v: u64) !void {
++        if (v < 0x80) return w.append(alloc, @intCast(v));
++        if (v <= 0xff) {
++            try w.append(alloc, 0xcc);
++            return w.append(alloc, @intCast(v));
++        }
++        if (v <= 0xffff) {
++            try w.append(alloc, 0xcd);
++            return be(w, u16, @intCast(v));
++        }
++        if (v <= 0xffff_ffff) {
++            try w.append(alloc, 0xce);
++            return be(w, u32, @intCast(v));
++        }
++        try w.append(alloc, 0xcf);
++        try be(w, u64, v);
++    }
++
++    fn int(w: *std.ArrayList(u8), v: i64) !void {
++        if (v >= 0) return uint(w, @intCast(v));
++        if (v >= -32) return w.append(alloc, @bitCast(@as(i8, @intCast(v))));
++        try w.append(alloc, 0xd3);
++        try be(w, i64, v);
++    }
++
++    fn boolean(w: *std.ArrayList(u8), v: bool) !void {
++        try w.append(alloc, if (v) 0xc3 else 0xc2);
++    }
++
++    fn nil(w: *std.ArrayList(u8)) !void {
++        try w.append(alloc, 0xc0);
++    }
++
++    fn be(w: *std.ArrayList(u8), comptime T: type, v: T) !void {
++        var b: [@sizeOf(T)]u8 = undefined;
++        std.mem.writeInt(T, &b, v, .big);
++        try w.appendSlice(alloc, &b);
 +    }
 +};
 diff --git a/src/build/Config.zig b/src/build/Config.zig
@@ -1488,10 +2330,10 @@ index b59b5fb2..bf495eee 100644
      }
 diff --git a/src/termio/hotty_shot.zig b/src/termio/hotty_shot.zig
 new file mode 100644
-index 00000000..114a76a2
+index 00000000..959561d8
 --- /dev/null
 +++ b/src/termio/hotty_shot.zig
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,168 @@
 +//! hottyterm: what hottyterm-shot (apprt/headless.zig) takes from the
 +//! stream. The read thread parses the program's output through `feed`,
 +//! which cuts it after each match of the trigger sequence and waits there
@@ -1532,6 +2374,17 @@ index 00000000..114a76a2
 +var exited_code: std.atomic.Value(i64) = .init(-1);
 +var last_output_ns: std.atomic.Value(i64) = .init(0);
 +var waker: ?*const fn () void = null;
++
++/// Before a surface starts (--serve runs one after another): no match,
++/// no output, no exit seen yet.
++pub fn reset() void {
++    matched = 0;
++    waiting = false;
++    stopped = false;
++    ended_flag.store(false, .release);
++    exited_code.store(-1, .release);
++    last_output_ns.store(0, .release);
++}
 +
 +pub fn configure(m: Mode, seq: []const u8, waker_fn: *const fn () void) void {
 +    mode = m;

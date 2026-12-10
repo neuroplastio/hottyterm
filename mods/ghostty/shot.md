@@ -15,14 +15,15 @@ device, on macOS from the Metal target's IOSurface, turned from Display
 P3 back to sRGB. A shot comes at exit or end of input, after an idle
 time, or at each match of a byte sequence (`--on`), where the read
 thread stops parsing until it is written; each waits until the output so
-far is painted.
+far is painted. `--serve SOCKET` keeps it running for msgpack-RPC
+requests, each on a fresh surface.
 
 Hooks in upstream files: `termio/Exec.zig` (3 lines), `Surface.zig` (1),
 `apprt.zig` (2), `renderer/Metal.zig` (26: no view, the size, present to
 memory), the build option and links (`build.zig`, `build/Config.zig`,
 `build/SharedDeps.zig`, `build_config.zig`, `build/GhosttyExe.zig`), the
 CLI action (`cli/ghostty.zig`, `main_ghostty.zig`). The rest is new:
-`apprt/headless.zig`, `cli/shot.zig`, `termio/hotty_shot.zig`,
+`apprt/headless.zig`, `apprt/headless_serve.zig`, `cli/shot.zig`, `termio/hotty_shot.zig`,
 `renderer/metal/Headless.zig`.
 
 **Why we carry it:** plx and the hotty stack need pictures of exactly

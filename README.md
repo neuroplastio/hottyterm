@@ -476,6 +476,12 @@ hottyterm +shot --size 80x24 --shots 3 --dir out -e prog      # at each \e[?2026
 A shot waits until the output so far is painted, the end of input too, and
 `hottyterm +shot --help` (exit 0) is how a caller tells it is there.
 
+`hottyterm +shot --serve SOCKET` stays running and takes msgpack-RPC requests on a
+unix socket, `[0, id, "shot", {cols, rows, bytes, path, on?, scale?, timeout_ms?}]`,
+each on a fresh surface: a shot without the start-up, about 55 ms against 135 ms
+cold. It exits after 15 minutes with no request (`--idle`); `+shot --help` has the
+rest.
+
 A local build always builds hotty-blitz at the commit in `hotty-blitz-ref`,
 which CI and every release build, never a checkout as it is. `scripts/build.sh`
 clones that repository at the commit, with the forks from its `mods/`, into
