@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 22/49] hottyterm: backdrops under the cells, and placements
+Subject: [PATCH 21/48] hottyterm: backdrops under the cells, and placements
  that last
 
 This is, in order:
@@ -1083,10 +1083,10 @@ index 493acc5b..865c9a1f 100644
 +    try t.expectEqual(pin, storage.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }).?.location.pin);
 +}
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 0330e175..e96fc429 100644
+index 88dadd93..19c1c625 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -528,7 +528,7 @@ pub const StreamHandler = struct {
+@@ -529,7 +529,7 @@ pub const StreamHandler = struct {
          switch (result) {
              .unknown => return,
              .kitty => |*kitty_cmd| {

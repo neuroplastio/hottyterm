@@ -1,6 +1,6 @@
 ---
 title: Present held canvas feedback with GTK and retained GL textures
-patch: 0042-gtk-present-a-held-canvas-from-three-retained-paint-.patch
+patch: 0041-gtk-present-a-held-canvas-from-three-retained-paint-.patch
 upstream-fit: no
 ---
 

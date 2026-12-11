@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 18/49] hottyterm: stage stamps for the latency rig
+Subject: [PATCH 18/48] hottyterm: stage stamps for the latency rig
  (HOTTY_TRACE)
 
 With HOTTY_TRACE=<dir>, the terminal writes hottyterm-<pid>.jsonl in the
@@ -32,7 +32,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  7 files changed, 703 insertions(+), 49 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 68c90a97..ba600683 100644
+index b95bc64a..69997437 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1665,7 +1665,7 @@ fn modsChanged(self: *Surface, mods: input.Mods) void {
@@ -44,7 +44,7 @@ index 68c90a97..ba600683 100644
              defer self.renderer_state.mutex.unlock(global.io());
              self.renderer_state.mouse.mods = self.mouseModsWithCapture(self.mouse.mods);
  
-@@ -2272,7 +2272,7 @@ pub fn imePoint(self: *const Surface) apprt.IMEPos {
+@@ -2297,7 +2297,7 @@ pub fn imePoint(self: *const Surface) apprt.IMEPos {
  /// Same as `imePoint`, but divides our sizes by the given scale instead
  /// of the content scale.
  pub fn imePointScaled(self: *const Surface, scale: apprt.ContentScale) apprt.IMEPos {
@@ -53,7 +53,7 @@ index 68c90a97..ba600683 100644
      const cursor = self.renderer_state.terminal.screens.active.cursor;
      const preedit_width: usize = if (self.renderer_state.preedit) |preedit| preedit.width() else 0;
      self.renderer_state.mutex.unlock(global.io());
-@@ -2726,7 +2726,7 @@ pub fn preeditCallback(self: *Surface, preedit_: ?[]const u8) !void {
+@@ -2762,7 +2762,7 @@ pub fn preeditCallback(self: *Surface, preedit_: ?[]const u8) !void {
      crash.sentry.thread_state = self.crashThreadState();
      defer crash.sentry.thread_state = null;
  
@@ -62,7 +62,7 @@ index 68c90a97..ba600683 100644
      defer self.renderer_state.mutex.unlock(global.io());
  
      // We clear our selection when ANY OF:
-@@ -2846,6 +2846,7 @@ pub fn keyCallback(
+@@ -2882,6 +2882,7 @@ pub fn keyCallback(
      self: *Surface,
      event_orig: input.KeyEvent,
  ) !InputEffect {
@@ -70,7 +70,7 @@ index 68c90a97..ba600683 100644
      // log.warn("text keyCallback event={}", .{event_orig});
  
      // Apply key remappings to transform modifiers before any processing.
-@@ -2897,7 +2898,7 @@ pub fn keyCallback(
+@@ -2933,7 +2934,7 @@ pub fn keyCallback(
      )) |v| return v;
      // If we allow KAM and KAM is enabled then we do nothing.
      if (self.config.vt_kam_allowed) {
@@ -79,7 +79,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
          if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
      }
-@@ -2933,7 +2934,7 @@ pub fn keyCallback(
+@@ -2969,7 +2970,7 @@ pub fn keyCallback(
          {
              // Refresh our link state
              const pos = self.rt_surface.getCursorPos() catch break :mouse_mods;
@@ -88,7 +88,7 @@ index 68c90a97..ba600683 100644
              defer self.renderer_state.mutex.unlock(global.io());
              self.mouseRefreshLinks(
                  pos,
-@@ -3030,7 +3031,7 @@ pub fn keyCallback(
+@@ -3066,7 +3067,7 @@ pub fn keyCallback(
      // some data to send to the pty, then we move the viewport down to the
      // bottom. We also clear the selection for any key other then modifiers.
      if (!event.key.modifier()) {
@@ -97,7 +97,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          if (self.config.selection_clear_on_typing or
-@@ -3463,7 +3464,7 @@ fn encodeKey(
+@@ -3497,7 +3498,7 @@ fn encodeKey(
  }
  
  pub fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
@@ -106,7 +106,7 @@ index 68c90a97..ba600683 100644
      defer self.renderer_state.mutex.unlock(global.io());
      const t = &self.io.terminal;
  
-@@ -3610,7 +3611,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
+@@ -3644,7 +3645,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
  
      // Update the focus state and notify the terminal
      {
@@ -115,7 +115,7 @@ index 68c90a97..ba600683 100644
          self.io.terminal.flags.focused = focused;
          self.renderer_state.mutex.unlock(global.io());
          self.queueIo(.{ .focused = focused }, .unlocked);
-@@ -3653,6 +3654,7 @@ pub fn scrollCallback(
+@@ -3744,6 +3745,7 @@ pub fn scrollCallback(
      yoff: f64,
      scroll_mods: input.ScrollMods,
  ) !void {
@@ -123,7 +123,7 @@ index 68c90a97..ba600683 100644
      // log.info("SCROLL: xoff={} yoff={} mods={}", .{ xoff, yoff, scroll_mods });
  
      // Crash metadata in case we crash in here
-@@ -3747,7 +3749,7 @@ pub fn scrollCallback(
+@@ -3805,7 +3807,7 @@ pub fn scrollCallback(
      // log.info("SCROLL: delta_y={} delta_x={}", .{ y.delta, x.delta });
  
      {
@@ -132,7 +132,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          // If we have an active mouse reporting mode, clear the selection.
-@@ -3874,7 +3876,7 @@ fn isMouseReporting(self: *const Surface) bool {
+@@ -3932,7 +3934,7 @@ fn isMouseReporting(self: *const Surface) bool {
  }
  
  pub fn mouseReportingActive(self: *Surface) bool {
@@ -141,7 +141,7 @@ index 68c90a97..ba600683 100644
      defer self.renderer_state.mutex.unlock(global.io());
      return self.isMouseReporting();
  }
-@@ -3976,7 +3978,7 @@ pub fn mouseShiftCapture(self: *const Surface, lock: bool) bool { // hottyterm:
+@@ -4034,7 +4036,7 @@ pub fn mouseShiftCapture(self: *const Surface, lock: bool) bool { // hottyterm:
  /// Returns true if the mouse is currently captured by the terminal
  /// (i.e. reporting events).
  pub fn mouseCaptured(self: *Surface) bool {
@@ -150,7 +150,7 @@ index 68c90a97..ba600683 100644
      defer self.renderer_state.mutex.unlock(global.io());
      return self.io.terminal.flags.mouse_event != .none;
  }
-@@ -3990,6 +3992,7 @@ pub fn mouseButtonCallback(
+@@ -4048,6 +4050,7 @@ pub fn mouseButtonCallback(
      button: input.MouseButton,
      mods: input.Mods,
  ) !bool {
@@ -158,7 +158,7 @@ index 68c90a97..ba600683 100644
      // Crash metadata in case we crash in here
      crash.sentry.thread_state = self.crashThreadState();
      defer crash.sentry.thread_state = null;
-@@ -4017,7 +4020,7 @@ pub fn mouseButtonCallback(
+@@ -4075,7 +4078,7 @@ pub fn mouseButtonCallback(
      // program reports the mouse.
      if (hotty.cellLinkButton(self, action, button)) |open| {
          if (open) {
@@ -167,7 +167,7 @@ index 68c90a97..ba600683 100644
              defer self.renderer_state.mutex.unlock(global.io());
              const pos = try self.rt_surface.getCursorPos();
              if (self.processLinks(pos)) |_| {} else |err| log.warn("error processing links err={}", .{err});
-@@ -4064,7 +4067,7 @@ pub fn mouseButtonCallback(
+@@ -4122,7 +4125,7 @@ pub fn mouseButtonCallback(
      }
  
      if (button == .left and action == .release) {
@@ -176,7 +176,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          // The selection gesture tracks whether a press became a drag by
-@@ -4140,7 +4143,7 @@ pub fn mouseButtonCallback(
+@@ -4198,7 +4201,7 @@ pub fn mouseButtonCallback(
  
      // Report mouse events if enabled
      {
@@ -185,7 +185,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
          if (self.isMouseReporting()) report: {
              // If we have shift-pressed and we aren't allowed to capture it,
-@@ -4180,7 +4183,7 @@ pub fn mouseButtonCallback(
+@@ -4238,7 +4241,7 @@ pub fn mouseButtonCallback(
      // For left button clicks we always record some information for
      // selection/highlighting purposes.
      if (button == .left and action == .press) click: {
@@ -194,7 +194,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
          const t: *terminal.Terminal = self.renderer_state.terminal;
          const screen: *terminal.Screen = self.renderer_state.terminal.screens.active;
-@@ -4280,7 +4283,7 @@ pub fn mouseButtonCallback(
+@@ -4338,7 +4341,7 @@ pub fn mouseButtonCallback(
      // want to be careful in the future we can add a function to apprts
      // that let's us know.
      if (button == .right and action == .press) sel: {
@@ -203,7 +203,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          // Get our viewport pin
-@@ -4727,7 +4730,7 @@ pub fn mousePressureCallback(
+@@ -4785,7 +4788,7 @@ pub fn mousePressureCallback(
      if (self.mouse.click_state[left_idx] == .press and
          stage == .deep)
      select: {
@@ -212,7 +212,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          const sel = self.mouse.selection_gesture.deepPress(
-@@ -4767,6 +4770,7 @@ pub fn cursorPosCallback(
+@@ -4825,6 +4828,7 @@ pub fn cursorPosCallback(
      pos: apprt.CursorPos,
      mods: ?input.Mods,
  ) !void {
@@ -220,7 +220,7 @@ index 68c90a97..ba600683 100644
      // Crash metadata in case we crash in here
      crash.sentry.thread_state = self.crashThreadState();
      defer crash.sentry.thread_state = null;
-@@ -4796,7 +4800,7 @@ pub fn cursorPosCallback(
+@@ -4854,7 +4858,7 @@ pub fn cursorPosCallback(
              try self.queueRender();
          }
  
@@ -229,7 +229,7 @@ index 68c90a97..ba600683 100644
          defer self.renderer_state.mutex.unlock(global.io());
  
          // No mouse point so we don't highlight links
-@@ -4823,7 +4827,7 @@ pub fn cursorPosCallback(
+@@ -4881,7 +4885,7 @@ pub fn cursorPosCallback(
      self.mouse.over_link = false;
  
      // We are reading/writing state for the remainder
@@ -239,7 +239,7 @@ index 68c90a97..ba600683 100644
  
      // Update our mouse state. We set this to null initially because we only
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 57372b8a..44768267 100644
+index fcd12a25..879e5fe7 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -13,6 +13,7 @@ const CoreSurface = @import("../../../Surface.zig");
@@ -250,7 +250,7 @@ index 57372b8a..44768267 100644
  const Planes = Dmabuf.Planes;
  
  const log = std.log.scoped(.gtk_render_surface);
-@@ -114,6 +115,7 @@ pub const RenderSurface = extern struct {
+@@ -126,6 +127,7 @@ pub const RenderSurface = extern struct {
          // realized. The snapshot will pull from the renderer's queue.
          self.connectScaleNotify();
          self.as(gtk.Widget).queueDraw();
@@ -258,7 +258,7 @@ index 57372b8a..44768267 100644
      }
  
      fn unrealize(self: *Self) callconv(.c) void {
-@@ -173,6 +175,7 @@ pub const RenderSurface = extern struct {
+@@ -185,6 +187,7 @@ pub const RenderSurface = extern struct {
          // currently displaying.
          if (priv.core_surface) |core| {
              if (core.renderer.takeFrame()) |frame| {
@@ -266,7 +266,7 @@ index 57372b8a..44768267 100644
                  self.rebuildTexture(frame) catch |err| switch (err) {
                      // GTK can't import our DMABUFs, e.g. due to an
                      // incompatible format modifier on multi-GPU setups.
-@@ -222,6 +225,50 @@ pub const RenderSurface = extern struct {
+@@ -228,6 +231,50 @@ pub const RenderSurface = extern struct {
          });
      }
  
@@ -318,10 +318,10 @@ index 57372b8a..44768267 100644
      // Presenting
  
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index bf71df07..b4bc068f 100644
+index c53e812c..f030c583 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -856,6 +856,7 @@ pub const Surface = extern struct {
+@@ -871,6 +871,7 @@ pub const Surface = extern struct {
      /// then we should force a redraw.
      pub fn redraw(self: *Self) void {
          const priv = self.private();

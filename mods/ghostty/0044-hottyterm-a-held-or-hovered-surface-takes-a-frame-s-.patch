@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sat, 5 Dec 2026 22:13:41 +0100
-Subject: [PATCH 45/49] hottyterm: a held or hovered surface takes a frame's
+Subject: [PATCH 44/48] hottyterm: a held or hovered surface takes a frame's
  merged motions as one
 
 GTK merges a frame's pointer motions into one event and keeps the rest in
@@ -23,10 +23,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 101 insertions(+), 14 deletions(-)
 
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 130ab45e..87e6e0cc 100644
+index b2b35d4f..6078752c 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -3117,7 +3117,7 @@ pub const Surface = extern struct {
+@@ -3141,7 +3141,7 @@ pub const Surface = extern struct {
          self: *Self,
      ) callconv(.c) void {
          const event = ec.as(gtk.EventController).getCurrentEvent() orelse return;
@@ -35,7 +35,7 @@ index 130ab45e..87e6e0cc 100644
          self.motionAt(event, x, y);
      }
  
-@@ -3141,7 +3141,7 @@ pub const Surface = extern struct {
+@@ -3165,7 +3165,7 @@ pub const Surface = extern struct {
          // continue with callback logic if the cursor has actually moved.
          const is_cursor_still = @abs(priv.cursor_pos.x - pos.x) < 1 and
              @abs(priv.cursor_pos.y - pos.y) < 1;

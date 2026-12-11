@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 06/49] gtk: a touch drag scrolls
+Subject: [PATCH 06/48] gtk: a touch drag scrolls
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 68 insertions(+)
 
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 9e5db260..224619df 100644
+index 7c467d7a..4cf6ae3c 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -687,6 +687,11 @@ pub const Surface = extern struct {
+@@ -694,6 +694,11 @@ pub const Surface = extern struct {
          /// True when we have a precision scroll in progress
          precision_scroll: bool = false,
  
@@ -42,7 +42,7 @@ index 9e5db260..224619df 100644
          /// True when the child has exited.
          child_exited: bool = false,
  
-@@ -3173,6 +3178,55 @@ pub const Surface = extern struct {
+@@ -3197,6 +3202,55 @@ pub const Surface = extern struct {
          self.private().precision_scroll = false;
      }
  
@@ -77,7 +77,7 @@ index 9e5db260..224619df 100644
 +        const scaled = self.scaledCoordinates(dx, dy);
 +        // GestureDrag is in screen pixels with y down: a finger up (negative
 +        // y) moves the content up, a scroll down — what a natural-scrolling
-+        // touchpad does. EcMouseScrollVertical inverts GTK's touchpad deltas
++        // touchpad does. ecMouseScroll inverts GTK's touchpad deltas
 +        // to land on the same convention, so the drag's delta goes in as is.
 +        core_surface.scrollCallback(scaled.x, scaled.y, .{ .precision = true }) catch |err| {
 +            log.warn("error in touch scroll callback err={}", .{err});
@@ -95,13 +95,13 @@ index 9e5db260..224619df 100644
 +        priv.touch_scroll_y = 0;
 +    }
 +
-     fn ecMouseScrollVertical(
-         _: *gtk.EventControllerScroll,
-         x: f64,
-@@ -4014,6 +4068,9 @@ pub const Surface = extern struct {
-             class.bindTemplateCallback("scroll_vertical_begin", &ecMouseScrollVerticalPrecisionBegin);
-             class.bindTemplateCallback("scroll_vertical_end", &ecMouseScrollVerticalPrecisionEnd);
-             class.bindTemplateCallback("scroll_horizontal", &ecMouseScrollHorizontal);
+     /// One controller takes both axes of a scroll. With one controller
+     /// per axis, whichever saw an event first claimed all of it, so a
+     /// scroll that was not perfectly straight (a tablet pen panning, say)
+@@ -4042,6 +4096,9 @@ pub const Surface = extern struct {
+             class.bindTemplateCallback("scroll", &ecMouseScroll);
+             class.bindTemplateCallback("scroll_begin", &ecMouseScrollPrecisionBegin);
+             class.bindTemplateCallback("scroll_end", &ecMouseScrollPrecisionEnd);
 +            class.bindTemplateCallback("touch_scroll_begin", &touchScrollBegin);
 +            class.bindTemplateCallback("touch_scroll_update", &touchScrollUpdate);
 +            class.bindTemplateCallback("touch_scroll_end", &touchScrollEnd);
@@ -123,10 +123,10 @@ index 8ba27cb6..de8592d9 100644
    }
  }
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index 0abc5f15..abab95d3 100644
+index ac5ede9d..b9b19b07 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
-@@ -78,6 +78,14 @@ Overlay terminal_page {
+@@ -67,6 +67,14 @@ Overlay terminal_page {
        released => $mouse_up();
        button: 0;
      }

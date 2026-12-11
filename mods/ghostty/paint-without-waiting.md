@@ -1,6 +1,6 @@
 ---
 title: "A hold's end, hover and deltas paint without waiting on the host"
-patch: 0029-hottyterm-a-hold-s-end-hover-and-deltas-paint-withou.patch
+patch: 0028-hottyterm-a-hold-s-end-hover-and-deltas-paint-withou.patch
 upstream-fit: no
 ---
 

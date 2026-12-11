@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 26/49] hottyterm: other buttons, edge wheels and edit-command
+Subject: [PATCH 25/48] hottyterm: other buttons, edge wheels and edit-command
  keys go through Blitz
 
 This is, in order:
@@ -127,10 +127,10 @@ index 9d700ff6..ed64cab3 100644
                  return nil
              }
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 891cce6f..75cb860b 100644
+index f878a1f0..1cc652d3 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -4003,6 +4003,16 @@ pub fn mouseButtonCallback(
+@@ -4051,6 +4051,16 @@ pub fn mouseButtonCallback(
      action: input.MouseButtonState,
      button: input.MouseButton,
      mods: input.Mods,
@@ -147,8 +147,8 @@ index 891cce6f..75cb860b 100644
  ) !bool {
      hotty.trace.instant("term.button");
      // Crash metadata in case we crash in here
-@@ -4026,7 +4036,7 @@ pub fn mouseButtonCallback(
-     self.modsChanged(mods);
+@@ -4074,7 +4084,7 @@ pub fn mouseButtonCallback(
+     try self.mouseModsChanged(mods);
  
      // hottyterm: a click on a surface belongs to the surface.
 -    if (hotty.surfaceButton(self, action, button, mods)) return true;
@@ -156,7 +156,7 @@ index 891cce6f..75cb860b 100644
  
      // hottyterm: a plain click on a link in the cells opens it, though the
      // program reports the mouse.
-@@ -4342,7 +4352,7 @@ pub fn mouseButtonCallback(
+@@ -4390,7 +4400,7 @@ pub fn mouseButtonCallback(
                  try self.queueRender();
  
                  // Don't consume so that we show the context menu in apprt.
@@ -165,7 +165,7 @@ index 891cce6f..75cb860b 100644
                  return false;
              },
              .copy => {
-@@ -4393,7 +4403,7 @@ pub fn mouseButtonCallback(
+@@ -4441,7 +4451,7 @@ pub fn mouseButtonCallback(
          return true;
      }
  
@@ -174,7 +174,7 @@ index 891cce6f..75cb860b 100644
      return false;
  }
  
-@@ -4900,14 +4910,7 @@ pub fn cursorPosCallback(
+@@ -4948,14 +4958,7 @@ pub fn cursorPosCallback(
              }
          }
  
@@ -188,9 +188,9 @@ index 891cce6f..75cb860b 100644
 -        self.mouseReport(button, .motion, self.mouse.mods, pos);
 +        hotty.mouseMotionReport(self, pos);
  
-         // If we're doing mouse motion tracking, we do not support text
-         // selection.
-@@ -6334,7 +6337,7 @@ pub fn denyClipboardRequest(self: *Surface, req: apprt.ClipboardRequest) void {
+         // A link we were over may have lost its highlight above, and
+         // the report's write doesn't redraw.
+@@ -6380,7 +6383,7 @@ pub fn denyClipboardRequest(self: *Surface, req: apprt.ClipboardRequest) void {
  /// weren't started never complete. Callers own reacting to that, e.g.
  /// performable paste keybinds pass through and Kitty clipboard reads
  /// answer the program.
@@ -200,10 +200,10 @@ index 891cce6f..75cb860b 100644
      loc: apprt.Clipboard,
      req: apprt.ClipboardRequest,
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 5197f7fe..0b326d1c 100644
+index 9051b5a5..af247916 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
-@@ -2185,6 +2185,12 @@ pub const CAPI = struct {
+@@ -2322,6 +2322,12 @@ pub const CAPI = struct {
          );
      }
  
@@ -217,10 +217,10 @@ index 5197f7fe..0b326d1c 100644
      export fn ghostty_surface_mouse_pos(
          surface: *Surface,
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 6c862079..01b9a896 100644
+index ad807fc1..f137e783 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -761,6 +761,7 @@ pub const Surface = extern struct {
+@@ -771,6 +771,7 @@ pub const Surface = extern struct {
  
          /// Whether primary paste (middle-click paste) is enabled.
          gtk_enable_primary_paste: bool = true,
@@ -228,7 +228,7 @@ index 6c862079..01b9a896 100644
  
          /// True when a left mouse down was consumed purely for a focus change,
          /// and the matching left mouse release should also be suppressed.
-@@ -1623,6 +1624,10 @@ pub const Surface = extern struct {
+@@ -1644,6 +1645,10 @@ pub const Surface = extern struct {
          return priv.size;
      }
  
@@ -239,7 +239,7 @@ index 6c862079..01b9a896 100644
      pub fn getCursorPos(self: *Self) apprt.CursorPos {
          return self.private().cursor_pos;
      }
-@@ -2986,26 +2991,24 @@ pub const Surface = extern struct {
+@@ -3010,26 +3015,24 @@ pub const Surface = extern struct {
      ) callconv(.c) void {
          const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return;
  
@@ -263,7 +263,7 @@ index 6c862079..01b9a896 100644
          const core_surface = priv.core_surface orelse return;
 -
 -        // If we don't have focus, grab it.
-         const widget = priv.render_surface.as(gtk.Widget);
+         const widget = self.as(gtk.Widget);
          const had_focus = widget.hasFocus() != 0;
 -        if (!had_focus) {
 -            _ = widget.grabFocus();
@@ -279,7 +279,7 @@ index 6c862079..01b9a896 100644
  
          // If this click is only transitioning split focus, suppress it so
          // it doesn't get forwarded to the terminal as a mouse event.
-@@ -3014,13 +3017,6 @@ pub const Surface = extern struct {
+@@ -3038,13 +3041,6 @@ pub const Surface = extern struct {
              return;
          }
  
@@ -293,7 +293,7 @@ index 6c862079..01b9a896 100644
          const consumed = consumed: {
              const gtk_mods = event.getModifierState();
              const mods = gtk_key.translateMods(gtk_mods);
-@@ -3038,6 +3034,7 @@ pub const Surface = extern struct {
+@@ -3062,6 +3058,7 @@ pub const Surface = extern struct {
          // word and returns false. We can use this to handle the context menu
          // opening under normal scenarios.
          if (!consumed and button == .right) {
@@ -301,7 +301,7 @@ index 6c862079..01b9a896 100644
              signals.menu.impl.emit(
                  self,
                  null,
-@@ -3067,27 +3064,21 @@ pub const Surface = extern struct {
+@@ -3091,27 +3088,21 @@ pub const Surface = extern struct {
      ) callconv(.c) void {
          const event = gesture.as(gtk.EventController).getCurrentEvent() orelse return;
  
@@ -337,7 +337,7 @@ index 6c862079..01b9a896 100644
          const consumed = surface.mouseButtonCallback(
              .release,
              button,
-@@ -3109,6 +3100,15 @@ pub const Surface = extern struct {
+@@ -3133,6 +3124,15 @@ pub const Surface = extern struct {
          }
      }
  
@@ -353,8 +353,8 @@ index 6c862079..01b9a896 100644
      fn ecMouseMotion(
          ec: *gtk.EventControllerMotion,
          x: f64,
-@@ -4094,6 +4094,7 @@ pub const Surface = extern struct {
-             class.bindTemplateCallback("focus_leave", &ecFocusLeave);
+@@ -4160,6 +4160,7 @@ pub const Surface = extern struct {
+             class.bindTemplateCallback("notify_is_focus", &ecFocusNotifyIsFocus);
              class.bindTemplateCallback("key_pressed", &ecKeyPressed);
              class.bindTemplateCallback("key_released", &ecKeyReleased);
 +            class.bindTemplateCallback("mouse_button", &ecMouseButton);
@@ -362,10 +362,10 @@ index 6c862079..01b9a896 100644
              class.bindTemplateCallback("mouse_up", &gcMouseUp);
              class.bindTemplateCallback("mouse_motion", &ecMouseMotion);
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index 2f9d94db..e8385327 100644
+index 147a7663..1e339803 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
-@@ -73,6 +73,11 @@ Overlay terminal_page {
+@@ -62,6 +62,11 @@ Overlay terminal_page {
        leave => $mouse_leave();
      }
  
@@ -378,7 +378,7 @@ index 2f9d94db..e8385327 100644
        pressed => $mouse_down();
        released => $mouse_up();
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 17f31be4..eeb61a53 100644
+index 9e074ec9..f952434b 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -269,6 +269,8 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
@@ -1371,10 +1371,10 @@ index f4fb1d87..e20d1a4f 100644
  /// `csi:`, `esc:`, `cursor_key`) goes to the surface holding the keyboard
  /// first, as the keys the program would read in it (SPEC §10.4). Ghostty's
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index e96fc429..a1e6919c 100644
+index 19c1c625..5fc42bb8 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -785,38 +785,38 @@ pub const StreamHandler = struct {
+@@ -786,38 +786,38 @@ pub const StreamHandler = struct {
              .mouse_event_x10 => {
                  if (enabled) {
                      self.terminal.flags.mouse_event = .x10;

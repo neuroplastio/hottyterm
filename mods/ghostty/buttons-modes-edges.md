@@ -1,6 +1,6 @@
 ---
 title: "Other buttons, edge wheels and edit-command keys go through Blitz, and a wheel is never arrows"
-patch: 0026-hottyterm-other-buttons-edge-wheels-and-edit-command.patch
+patch: 0025-hottyterm-other-buttons-edge-wheels-and-edit-command.patch
 upstream-fit: no
 ---
 

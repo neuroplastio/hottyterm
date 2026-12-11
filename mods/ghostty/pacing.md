@@ -1,6 +1,6 @@
 ---
 title: "Motion follows reduced motion and the display's rate, and plays only in view"
-patch: 0025-hottyterm-motion-follows-reduced-motion-and-the-refr.patch
+patch: 0024-hottyterm-motion-follows-reduced-motion-and-the-refr.patch
 upstream-fit: no
 ---
 

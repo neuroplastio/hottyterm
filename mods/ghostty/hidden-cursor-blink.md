@@ -1,6 +1,6 @@
 ---
 title: Skip the blink redraw for a hidden terminal cursor
-patch: 0041-renderer-skip-the-blink-redraw-for-a-hidden-terminal.patch
+patch: 0040-renderer-skip-the-blink-redraw-for-a-hidden-terminal.patch
 upstream-fit: yes
 ---
 

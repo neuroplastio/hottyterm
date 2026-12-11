@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 21/49] hottyterm: surfaces paint off the terminal's lock,
+Subject: [PATCH 20/48] hottyterm: surfaces paint off the terminal's lock,
  straight into their image
 
 This is, in order:
@@ -121,7 +121,7 @@ index c81981ed..7dda82a5 100644
                      return;
                  }
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 3a7c1f62..17f31be4 100644
+index c6bd259a..9e074ec9 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -432,6 +432,7 @@ pub fn threadEnter(
@@ -132,7 +132,7 @@ index 3a7c1f62..17f31be4 100644
  }
  
  /// Send a message to the mailbox. Depending on the mailbox type in use
-@@ -746,9 +747,11 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+@@ -747,9 +748,11 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
      // process a byte at a time alternating between the inspector handler
      // and the termio handler. This is very slow compared to our optimizations
      // below but at least users only pay for it if they're using the inspector.
@@ -1358,10 +1358,10 @@ index 593125ec..493acc5b 100644
      return hs.takes(&s.io.terminal, std.mem.span(c));
  }
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 633bf530..0330e175 100644
+index e4415564..88dadd93 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -760,7 +760,7 @@ pub const StreamHandler = struct {
+@@ -761,7 +761,7 @@ pub const StreamHandler = struct {
              // We need to start a timer to prevent the emulator being hung
              // forever.
              .synchronized_output => {

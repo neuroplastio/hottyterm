@@ -1,6 +1,6 @@
 ---
 title: "An image can be kept through eviction"
-patch: 0023-terminal-kitty-an-image-can-be-kept-through-eviction.patch
+patch: 0022-terminal-kitty-an-image-can-be-kept-through-eviction.patch
 upstream-fit: maybe
 ---
 

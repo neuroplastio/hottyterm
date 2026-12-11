@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 02/49] hottyterm: the pointer, hover, the wheel and keys reach
+Subject: [PATCH 02/48] hottyterm: the pointer, hover, the wheel and keys reach
  a surface
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -95,10 +95,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 201 insertions(+), 50 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index f0433d12..8bab74e8 100644
+index 0ba28ae8..34a956ec 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -3408,7 +3408,7 @@ fn encodeKey(
+@@ -3442,7 +3442,7 @@ fn encodeKey(
      return write_req;
  }
  
@@ -107,7 +107,7 @@ index f0433d12..8bab74e8 100644
      self.renderer_state.mutex.lockUncancelable(global.io());
      defer self.renderer_state.mutex.unlock(global.io());
      const t = &self.io.terminal;
-@@ -3608,6 +3608,9 @@ pub fn scrollCallback(
+@@ -3699,6 +3699,9 @@ pub fn scrollCallback(
      // Always show the mouse again if it is hidden
      if (self.mouse.hidden) self.showMouse();
  
@@ -117,7 +117,7 @@ index f0433d12..8bab74e8 100644
      const y: ScrollAmount = if (yoff == 0) .{} else y: {
          // We use cell_size to determine if we have accumulated enough to trigger a scroll
          const cell_size: f64 = @floatFromInt(self.size.cell.height);
-@@ -5001,6 +5004,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5061,6 +5064,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
                  .esc => try std.mem.print(&buf, "\x1b{s}", .{data}),
                  else => unreachable,
              };
@@ -125,7 +125,7 @@ index f0433d12..8bab74e8 100644
              self.queueIo(try termio.Message.writeReq(
                  self.alloc,
                  full_data,
-@@ -5029,6 +5033,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5089,6 +5093,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
                  );
                  return true;
              };
@@ -133,7 +133,7 @@ index f0433d12..8bab74e8 100644
              self.queueIo(try termio.Message.writeReq(
                  self.alloc,
                  text,
-@@ -5061,6 +5066,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5121,6 +5126,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
                  break :normal !self.io.terminal.modes.get(.cursor_keys);
              };
  

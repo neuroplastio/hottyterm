@@ -1,6 +1,6 @@
 ---
 title: "Surfaces take the colours a program sets, and a reply goes to it once"
-patch: 0024-hottyterm-surfaces-take-the-program-s-colours-and-a-.patch
+patch: 0023-hottyterm-surfaces-take-the-program-s-colours-and-a-.patch
 upstream-fit: no
 ---
 

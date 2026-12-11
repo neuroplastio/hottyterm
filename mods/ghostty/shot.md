@@ -1,6 +1,6 @@
 ---
 title: "+shot: a headless runtime that writes a surface as PNG"
-patch: 0048-hottyterm-shot-a-headless-runtime-that-writes-a-surf.patch
+patch: 0047-hottyterm-shot-a-headless-runtime-that-writes-a-surf.patch
 upstream-fit: maybe
 ---
 

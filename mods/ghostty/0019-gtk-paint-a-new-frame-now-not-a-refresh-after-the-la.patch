@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 19/49] gtk: paint a new frame now, not a refresh after the
+Subject: [PATCH 19/48] gtk: paint a new frame now, not a refresh after the
  last input
 
 GTK handles every input event in a frame clock cycle of its own
@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 21 insertions(+), 1 deletion(-)
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 44768267..2c33b55c 100644
+index 879e5fe7..1146bbf8 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
-@@ -269,6 +269,26 @@ pub const RenderSurface = extern struct {
+@@ -275,6 +275,26 @@ pub const RenderSurface = extern struct {
          }
      }
  
@@ -58,10 +58,10 @@ index 44768267..2c33b55c 100644
      // Presenting
  
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index b4bc068f..f58abd6e 100644
+index f030c583..a7e25feb 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -857,7 +857,7 @@ pub const Surface = extern struct {
+@@ -872,7 +872,7 @@ pub const Surface = extern struct {
      pub fn redraw(self: *Self) void {
          const priv = self.private();
          hotty.trace.instant("term.redraw"); // hottyterm: gov R-22's stamps
@@ -69,4 +69,4 @@ index b4bc068f..f58abd6e 100644
 +        priv.render_surface.queueFrame(); // hottyterm: now, not a refresh late
      }
  
-     /// Callback used to determine whether border should be shown around the
+     /// The renderer pushed a new frame: draw it.

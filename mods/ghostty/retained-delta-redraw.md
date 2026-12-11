@@ -1,6 +1,6 @@
 ---
 title: Deliver an isolated retained-layer delta without redrawing the terminal grid
-patch: 0044-termio-keep-retained-surface-deltas-off-the-grid-pat.patch
+patch: 0043-termio-keep-retained-surface-deltas-off-the-grid-pat.patch
 upstream-fit: no
 ---
 

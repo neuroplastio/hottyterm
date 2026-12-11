@@ -1,6 +1,6 @@
 ---
 title: "hotty surfaces paint off the terminal's lock, straight into their image"
-patch: 0021-hottyterm-surfaces-paint-off-the-terminal-s-lock-str.patch
+patch: 0020-hottyterm-surfaces-paint-off-the-terminal-s-lock-str.patch
 upstream-fit: no
 ---
 

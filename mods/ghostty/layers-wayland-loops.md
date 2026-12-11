@@ -1,6 +1,6 @@
 ---
 title: "GTK on Wayland plays a hotty layer's loops in subsurfaces"
-patch: 0036-gtk-on-Wayland-a-layer-s-loops-play-in-subsurfaces.patch
+patch: 0035-gtk-on-Wayland-a-layer-s-loops-play-in-subsurfaces.patch
 upstream-fit: no
 ---
 

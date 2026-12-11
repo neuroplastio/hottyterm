@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 25/49] hottyterm: motion follows reduced motion and the
+Subject: [PATCH 24/48] hottyterm: motion follows reduced motion and the
  refresh rate, and plays only in view
 
 This is, in order:
@@ -137,10 +137,10 @@ index fa514bda..9d700ff6 100644
              // The Core Animation compositing engine uses the layer's contentsScale property
              // to determine whether to scale its contents during compositing. When the window
 diff --git a/src/Surface.zig b/src/Surface.zig
-index a6957708..891cce6f 100644
+index 69997437..f878a1f0 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -3526,6 +3526,8 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
+@@ -3550,6 +3550,8 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
      self.io.terminal.flags.visible = visible;
      const report_visibility = self.io.terminal.modes.get(.report_visibility);
      self.renderer_state.mutex.unlock(global.io());
@@ -150,10 +150,10 @@ index a6957708..891cce6f 100644
          self.queueIo(.{ .visibility_report = .{
              .visible = visible,
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 1fe60d5e..5197f7fe 100644
+index 270b61ed..9051b5a5 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
-@@ -2033,6 +2033,14 @@ pub const CAPI = struct {
+@@ -2170,6 +2170,14 @@ pub const CAPI = struct {
          surface.colorSchemeCallback(scheme);
      }
  
@@ -169,10 +169,10 @@ index 1fe60d5e..5197f7fe 100644
      export fn ghostty_surface_set_content_scale(surface: *Surface, x: f64, y: f64) void {
          surface.updateContentScale(x, y);
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index f58abd6e..6c862079 100644
+index a7e25feb..ad807fc1 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -2000,6 +2000,8 @@ pub const Surface = extern struct {
+@@ -2023,6 +2023,8 @@ pub const Surface = extern struct {
          const alloc = Application.default().allocator();
          const priv = self.private();
          if (priv.core_surface) |v| {
@@ -181,7 +181,7 @@ index f58abd6e..6c862079 100644
              // Remove ourselves from the list of known surfaces in the app.
              // We do this before deinit in case a callback triggers
              // searching for this surface.
-@@ -3752,6 +3754,8 @@ pub const Surface = extern struct {
+@@ -3816,6 +3818,8 @@ pub const Surface = extern struct {
  
          // Store it!
          priv.core_surface = surface;

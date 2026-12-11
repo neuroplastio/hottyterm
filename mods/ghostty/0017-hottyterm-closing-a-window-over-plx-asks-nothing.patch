@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 17/49] hottyterm: closing a window over plx asks nothing
+Subject: [PATCH 17/48] hottyterm: closing a window over plx asks nothing
 
 plx keeps its panes, tabs and running jobs in its daemon when its
 terminal closes, and plain `plx` brings them back. Ghostty's close
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 41 insertions(+)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index c011f246..68c90a97 100644
+index cfd8f2eb..b95bc64a 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1011,6 +1011,7 @@ pub fn needsConfirmQuit(self: *Surface) bool {
@@ -82,10 +82,10 @@ index c011f246..68c90a97 100644
  /// surface.
  pub fn handleMessage(self: *Surface, msg: Message) !void {
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index a6984ac9..2920f2cf 100644
+index f4b5f3a5..a8931a07 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -2629,6 +2629,10 @@ keybind: Keybinds = .{},
+@@ -2649,6 +2649,10 @@ keybind: Keybinds = .{},
  /// any confirmation. This can also be set to `always`, which will always
  /// confirm closing a surface, even if shell integration says a process isn't
  /// running.

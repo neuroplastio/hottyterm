@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 9 Dec 2026 22:57:14 +0100
-Subject: [PATCH 48/49] hottyterm: +shot, a headless runtime that writes a
+Subject: [PATCH 47/48] hottyterm: +shot, a headless runtime that writes a
  surface as PNG
 
 `hottyterm +shot --size COLSxROWS (-e PROGRAM... | --replay FILE | -)`
@@ -59,7 +59,7 @@ renderer/metal/Headless.zig.
  create mode 100644 src/termio/hotty_shot.zig
 
 diff --git a/build.zig b/build.zig
-index d7597e95..fddc3d25 100644
+index c55effce..a88c7f1e 100644
 --- a/build.zig
 +++ b/build.zig
 @@ -278,7 +278,7 @@ pub fn build(b: *std.Build) !void {
@@ -72,7 +72,7 @@ index d7597e95..fddc3d25 100644
              exe.install();
              if (resources) |v| v.install();
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 2c8f4f5e..b1c57b3b 100644
+index e094f63e..cea65255 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1343,6 +1343,7 @@ fn selectionScrollTick(self: *Surface) !void {
@@ -84,7 +84,7 @@ index 2c8f4f5e..b1c57b3b 100644
      self.child_exited = true;
  
 diff --git a/src/apprt.zig b/src/apprt.zig
-index ef788c9b..cdf593e3 100644
+index 4b048a04..de9a024b 100644
 --- a/src/apprt.zig
 +++ b/src/apprt.zig
 @@ -18,6 +18,7 @@ pub const gtk = @import("apprt/gtk.zig");
@@ -106,7 +106,7 @@ index ef788c9b..cdf593e3 100644
      .lib => embedded,
 diff --git a/src/apprt/headless.zig b/src/apprt/headless.zig
 new file mode 100644
-index 00000000..26a6c8bb
+index 00000000..411f5b32
 --- /dev/null
 +++ b/src/apprt/headless.zig
 @@ -0,0 +1,972 @@
@@ -773,7 +773,7 @@ index 00000000..26a6c8bb
 +        var exited_at: i96 = 0;
 +
 +        while (true) {
-+            self.core_app.tick(self) catch |err| log.warn("tick failed: {t}", .{err});
++            self.core_app.tick() catch |err| log.warn("tick failed: {t}", .{err});
 +            if (core.renderer.takeFrame()) |f| {
 +                if (latest) |old| old.deinit();
 +                latest = f;
@@ -838,7 +838,7 @@ index 00000000..26a6c8bb
 +        const settle_until = @min(now() + 2 * std.time.ns_per_s, deadline);
 +        var settled = false;
 +        while (true) {
-+            self.core_app.tick(self) catch {};
++            self.core_app.tick() catch {};
 +            {
 +                const state = &core.renderer_state;
 +                state.mutex.lockUncancelable(io);
@@ -863,7 +863,7 @@ index 00000000..26a6c8bb
 +            asks += 1;
 +            while (frame == null) {
 +                if (now() >= frame_until) return error.NoFrame;
-+                self.core_app.tick(self) catch {};
++                self.core_app.tick() catch {};
 +                frame = core.renderer.takeFrame();
 +                if (frame == null) nap();
 +            }
@@ -1792,7 +1792,7 @@ index 00000000..5b64d596
 +    }
 +};
 diff --git a/src/build/Config.zig b/src/build/Config.zig
-index c3537c24..b71055a0 100644
+index 9df90f2b..9fd08150 100644
 --- a/src/build/Config.zig
 +++ b/src/build/Config.zig
 @@ -34,6 +34,8 @@ sentry: bool = true,
@@ -1804,7 +1804,7 @@ index c3537c24..b71055a0 100644
  
  /// Ghostty exe properties
  exe_entrypoint: ExeEntrypoint = .ghostty,
-@@ -232,6 +234,13 @@ pub fn init(b: *std.Build, versions: Versions) !Config {
+@@ -236,6 +238,13 @@ pub fn init(b: *std.Build, versions: Versions) !Config {
          "The app runtime to use. Not all values supported on all platforms.",
      ) orelse ApprtRuntime.default(target.result);
  
@@ -1818,7 +1818,7 @@ index c3537c24..b71055a0 100644
      config.renderer = b.option(
          RendererBackend,
          "renderer",
-@@ -815,6 +824,7 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
+@@ -838,6 +847,7 @@ pub fn addOptions(self: *const Config, step: *std.Build.Step.Options) !void {
      step.addOption(ExeEntrypoint, "exe_entrypoint", self.exe_entrypoint);
      step.addOption(WasmTarget, "wasm_target", self.wasm_target);
      step.addOption(bool, "wasm_shared", self.wasm_shared);
@@ -1826,7 +1826,7 @@ index c3537c24..b71055a0 100644
  
      // Our version. We also add the string version so we don't need
      // to do any allocations at runtime. This has to be long enough to
-@@ -916,6 +926,7 @@ pub fn fromOptions() Config {
+@@ -939,6 +949,7 @@ pub fn fromOptions() Config {
          .exe_entrypoint = std.meta.stringToEnum(ExeEntrypoint, @tagName(options.exe_entrypoint)).?,
          .wasm_target = std.meta.stringToEnum(WasmTarget, @tagName(options.wasm_target)).?,
          .wasm_shared = options.wasm_shared,
@@ -1874,7 +1874,7 @@ index 698a6c95..9c29b91e 100644
      // Check for possible issues
      try checkNixShell(exe, cfg);
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index c502de2c..e34e0eb1 100644
+index 57fb376e..b5744e75 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -703,7 +703,7 @@ pub fn add(
@@ -2030,7 +2030,7 @@ index 8b0612ee..455bfd9c 100644
          /// on macOS.
          macos: bool = builtin.target.os.tag.isDarwin(),
 diff --git a/src/main_ghostty.zig b/src/main_ghostty.zig
-index edc7d28b..e1129fd5 100644
+index e261903c..f90b1254 100644
 --- a/src/main_ghostty.zig
 +++ b/src/main_ghostty.zig
 @@ -65,7 +65,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
@@ -2067,7 +2067,7 @@ index edc7d28b..e1129fd5 100644
          var buf: [64]u8 = undefined;
          const stderr = std.debug.lockStderr(&buf);
 diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
-index 82f395a2..21134078 100644
+index e6a33386..83633524 100644
 --- a/src/renderer/Metal.zig
 +++ b/src/renderer/Metal.zig
 @@ -19,6 +19,8 @@ const mtl = @import("metal/api.zig");

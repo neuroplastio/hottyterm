@@ -1,6 +1,6 @@
 ---
 title: "GTK on Wayland shows hotty layers as subsurfaces"
-patch: 0035-gtk-hotty-layers-are-Wayland-subsurfaces-the-paint-t.patch
+patch: 0034-gtk-hotty-layers-are-Wayland-subsurfaces-the-paint-t.patch
 upstream-fit: no
 ---
 

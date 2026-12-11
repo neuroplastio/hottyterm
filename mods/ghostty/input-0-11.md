@@ -1,6 +1,6 @@
 ---
 title: "A held key's repeats, held events before typed bytes, and modifiers for move: hotty-blitz 0.11"
-patch: 0037-hottyterm-hotty-0.11-a-held-key-s-repeats-held-event.patch
+patch: 0036-hottyterm-hotty-0.11-a-held-key-s-repeats-held-event.patch
 upstream-fit: no
 ---
 

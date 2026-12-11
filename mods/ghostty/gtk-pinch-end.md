@@ -1,6 +1,6 @@
 ---
 title: "A pinch's end keeps the scale the fingers left it at"
-patch: 0040-gtk-a-pinch-s-end-and-cancel-keep-its-scale.patch
+patch: 0039-gtk-a-pinch-s-end-and-cancel-keep-its-scale.patch
 upstream-fit: no
 ---
 

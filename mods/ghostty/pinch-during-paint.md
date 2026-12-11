@@ -1,6 +1,6 @@
 ---
 title: "A pinch's updates during a paint go to the paint thread"
-patch: 0046-hottyterm-a-pinch-s-updates-during-a-paint-go-to-the.patch
+patch: 0045-hottyterm-a-pinch-s-updates-during-a-paint-go-to-the.patch
 upstream-fit: no
 ---
 

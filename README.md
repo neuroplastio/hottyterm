@@ -68,7 +68,7 @@ carry it and whether Ghostty might want it; neuroplast.io/modding lists them.
 
 | | |
 | --- | --- |
-| upstream | `ghostty-org/ghostty` at `1d15433c` (2026-11-29, `main`; the app is "1.4.1-dev"; Zig 0.17) |
+| upstream | `ghostty-org/ghostty` at `90c60853` (2026-12-10, `main`; the app is "1.4.1-dev"; Zig 0.17) |
 | patches | 34, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
 | new code | `src/termio/hotty.zig`, 5997 lines: all of the hotty logic; the compositor layers' store and their Metal half, 858 lines in `src/renderer/` |
 | upstream files touched | 44 files, 2230 lines added and 387 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |

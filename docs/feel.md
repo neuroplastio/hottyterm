@@ -210,7 +210,9 @@ after it drained the key's write from its mailbox. Neither has anything to
 show while the selection is empty, the viewport is at the bottom and the
 program hasn't answered. GTK painted that frame, and the echo's frame,
 ready a millisecond later, waited behind it for the next refresh.
-`core: a keystroke draws only what it changed` leaves both out.
+Upstream's `core: don't draw a stale frame on every key press`
+(978649850) leaves both out; hottyterm carried the same change as a
+patch until its base reached it.
 
 A hotty dashboard had the same shape. Each HOTTY command queued a render
 of its own, on top of the one Termio queues when output arrives, so each

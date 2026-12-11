@@ -1,6 +1,6 @@
 ---
 title: Update stationary feedback layers while the canvas moves
-patch: 0043-gtk-patch-retained-canvas-paint-runs-together.patch
+patch: 0042-gtk-patch-retained-canvas-paint-runs-together.patch
 upstream-fit: no
 ---
 

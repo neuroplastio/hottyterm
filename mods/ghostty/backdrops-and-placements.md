@@ -1,6 +1,6 @@
 ---
 title: "Backdrops under the cells, and placements that last"
-patch: 0022-hottyterm-backdrops-under-the-cells-and-placements-t.patch
+patch: 0021-hottyterm-backdrops-under-the-cells-and-placements-t.patch
 upstream-fit: no
 ---
 

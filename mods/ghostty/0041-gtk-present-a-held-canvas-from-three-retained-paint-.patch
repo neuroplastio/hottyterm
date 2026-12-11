@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 01:42:36 +0100
-Subject: [PATCH 42/49] gtk: present a held canvas from three retained paint
+Subject: [PATCH 41/48] gtk: present a held canvas from three retained paint
  runs
 
 Negotiate the optional feedback callback, retain versioned buffers and atomically present tile or pose updates. Keep the prior presentation during a busy GL upload and request a full frame after repeated failures. Covered wheel input and its ready-only acknowledgments bypass the terminal grid renderer. The existing upstream GTK render widget gains 35 lines while its texture code moves into a hotty module. The upstream Termio parser gains 10 lines to scope redundant redraws.
@@ -18,7 +18,7 @@ Negotiate the optional feedback callback, retain versioned buffers and atomicall
  create mode 100644 src/termio/hotty_ready.zig
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index b1be1b04..90a662f6 100644
+index d6c6bfa4..c0b0f985 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -5,7 +5,6 @@ const glib = @import("glib");
@@ -53,7 +53,7 @@ index b1be1b04..90a662f6 100644
          layer_subsurfaces: LayerSubsurfaces = .{}, // hottyterm
  
          pub var offset: c_int = 0;
-@@ -126,6 +121,7 @@ pub const RenderSurface = extern struct {
+@@ -138,6 +133,7 @@ pub const RenderSurface = extern struct {
      // Virtual methods
  
      fn realize(self: *Self) callconv(.c) void {
@@ -61,7 +61,7 @@ index b1be1b04..90a662f6 100644
          // Call the parent realize.
          gtk.Widget.virtual_methods.realize.call(
              Class.parent,
-@@ -144,6 +140,7 @@ pub const RenderSurface = extern struct {
+@@ -156,6 +152,7 @@ pub const RenderSurface = extern struct {
          const priv = self.private();
  
          self.disconnectScaleNotify();
@@ -69,7 +69,7 @@ index b1be1b04..90a662f6 100644
          if (comptime build_options.wayland) priv.layer_subsurfaces.unrealize(); // hottyterm
  
          if (priv.texture) |tex| {
-@@ -151,7 +148,8 @@ pub const RenderSurface = extern struct {
+@@ -163,7 +160,8 @@ pub const RenderSurface = extern struct {
              priv.texture = null;
          }
          priv.geometry.clearRetainingCapacity();
@@ -79,7 +79,7 @@ index b1be1b04..90a662f6 100644
  
          gtk.Widget.virtual_methods.unrealize.call(
              Class.parent,
-@@ -205,9 +203,11 @@ pub const RenderSurface = extern struct {
+@@ -217,9 +215,11 @@ pub const RenderSurface = extern struct {
          // still unconsumed in the queue, but not the texture we're
          // currently displaying.
          if (priv.core_surface) |core| {
@@ -93,16 +93,16 @@ index b1be1b04..90a662f6 100644
                      // GTK can't import our DMABUFs, e.g. due to an
                      // incompatible format modifier on multi-GPU setups.
                      // Report unhealthy presentation health so the
-@@ -221,7 +221,7 @@ pub const RenderSurface = extern struct {
+@@ -233,7 +233,7 @@ pub const RenderSurface = extern struct {
                      },
  
                      else => log.warn("error building texture from frame err={}", .{err}),
 -                };
 +                }
-             }
-         }
  
-@@ -261,259 +261,33 @@ pub const RenderSurface = extern struct {
+                 signals.present.impl.emit(self, null, .{}, null);
+             }
+@@ -263,259 +263,33 @@ pub const RenderSurface = extern struct {
          self.snapshotLayers(snap, @floatCast(origin.x), @floatCast(origin.y), scale, css_w, css_h);
      }
  
@@ -377,7 +377,7 @@ index b1be1b04..90a662f6 100644
      const RectangleInt = extern struct { x: c_int, y: c_int, width: c_int, height: c_int };
      extern fn cairo_region_create() *anyopaque;
      extern fn cairo_region_destroy(*anyopaque) void;
-@@ -707,8 +481,14 @@ pub const RenderSurface = extern struct {
+@@ -709,8 +483,14 @@ pub const RenderSurface = extern struct {
      /// Set the core surface to pull presents from. Nothing will
      /// render when this is unset.
      pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
@@ -2251,10 +2251,10 @@ index 514dd164..c2ae45ee 100644
 +    try std.testing.expect(ls.feedback("s", &update));
 +}
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index eeb61a53..d99211a1 100644
+index f952434b..aa51a43a 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -724,15 +724,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+@@ -725,15 +725,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
  
  /// Process output from readdata but the lock is already held.
  fn processOutputLocked(self: *Termio, buf: []const u8) void {

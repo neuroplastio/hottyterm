@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 14/49] hottyterm: a plain click opens an OSC 8 hyperlink,
+Subject: [PATCH 14/48] hottyterm: a plain click opens an OSC 8 hyperlink,
  though the program reports the mouse
 
 This is, in order:
@@ -56,10 +56,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 123 insertions(+), 18 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 94acd83b..c011f246 100644
+index c48eca02..cfd8f2eb 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -1748,6 +1748,9 @@ fn mouseRefreshLinks(
+@@ -1773,6 +1773,9 @@ fn mouseRefreshLinks(
      // No link, if we're previously over a link then we need to clear
      // the over-link apprt state.
      if (over_link) {
@@ -69,7 +69,7 @@ index 94acd83b..c011f246 100644
          _ = try self.rt_app.performAction(
              .{ .surface = self },
              .mouse_shape,
-@@ -2888,6 +2891,7 @@ pub fn keyCallback(
+@@ -2924,6 +2927,7 @@ pub fn keyCallback(
          // OR
          // 2. mouse reporting is on and we are not reporting shift to the terminal
          if (self.io.terminal.flags.mouse_event == .none or
@@ -77,7 +77,7 @@ index 94acd83b..c011f246 100644
              (self.mouse.mods.shift and !self.mouseShiftCapture(false)))
          {
              // Refresh our link state
-@@ -2904,6 +2908,7 @@ pub fn keyCallback(
+@@ -2940,6 +2944,7 @@ pub fn keyCallback(
              };
          } else if (self.io.terminal.flags.mouse_event != .none and !self.mouse.mods.shift) {
              // If we have mouse reports on and we don't have shift pressed, we reset state
@@ -85,7 +85,7 @@ index 94acd83b..c011f246 100644
              _ = try self.rt_app.performAction(
                  .{ .surface = self },
                  .mouse_shape,
-@@ -3971,6 +3976,18 @@ pub fn mouseButtonCallback(
+@@ -4029,6 +4034,18 @@ pub fn mouseButtonCallback(
      // hottyterm: a click on a surface belongs to the surface.
      if (hotty.surfaceButton(self, action, button, mods)) return true;
  
@@ -104,7 +104,7 @@ index 94acd83b..c011f246 100644
      // This is set to true if the terminal is allowed to capture the shift
      // modifier. Note we can do this more efficiently probably with less
      // locking/unlocking but clicking isn't that frequent enough to be a
-@@ -4565,7 +4582,7 @@ fn linkAtPin(
+@@ -4623,7 +4640,7 @@ fn linkAtPin(
  ///
  /// The renderer state mutex must be held.
  fn mouseModsWithCapture(self: *Surface, mods: input.Mods) input.Mods {
@@ -113,7 +113,7 @@ index 94acd83b..c011f246 100644
      // In any of these scenarios, whatever mods are set (even shift)
      // are preserved.
      if (self.io.terminal.flags.mouse_event == .none) return mods;
-@@ -4804,6 +4821,7 @@ pub fn cursorPosCallback(
+@@ -4862,6 +4879,7 @@ pub fn cursorPosCallback(
          self.mouse.link_point == null or
          (self.mouse.link_point != null and !self.mouse.link_point.?.eql(pos_vp))) and
          (self.io.terminal.flags.mouse_event == .none or
@@ -121,7 +121,7 @@ index 94acd83b..c011f246 100644
              (self.mouse.mods.shift and !self.mouseShiftCapture(false))))
      {
          // If we were previously over a link, we always update. We do this so that if the text
-@@ -4813,6 +4831,13 @@ pub fn cursorPosCallback(
+@@ -4871,6 +4889,13 @@ pub fn cursorPosCallback(
  
      // Do a mouse report
      if (self.isMouseReporting()) report: {
@@ -136,10 +136,10 @@ index 94acd83b..c011f246 100644
          // This only applies if there is a mouse button pressed so that
          // movement reports are not affected.
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index f23a71eb..13c843e9 100644
+index 8d65c314..79177d57 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -3962,13 +3962,15 @@ term: []const u8 = "xterm-ghostty",
+@@ -3982,13 +3982,15 @@ term: []const u8 = "xterm-ghostty",
  @"hotty-net": []const u8 = "",
  
  // hottyterm: how a click opens a link.

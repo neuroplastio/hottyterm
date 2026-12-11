@@ -1,6 +1,6 @@
 ---
 title: "Pointers, fingers, scrolls, pinches and pens through hotty-blitz 0.10"
-patch: 0033-hottyterm-pointer-touch-scroll-pinch-and-pen-through.patch
+patch: 0032-hottyterm-pointer-touch-scroll-pinch-and-pen-through.patch
 upstream-fit: no
 ---
 

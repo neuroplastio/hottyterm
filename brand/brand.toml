@@ -141,6 +141,16 @@ to = '0 => "@name@",'
 
 [[replace]]
 file = "src/apprt/gtk/class/application.zig"
+from = 'glib.setPrgname("Ghostty");'
+to = 'glib.setPrgname("@name@");'
+
+[[replace]]
+file = "src/apprt/gtk/class/application.zig"
+from = 'glib.setApplicationName("Ghostty");'
+to = 'glib.setApplicationName("@name@");'
+
+[[replace]]
+file = "src/apprt/gtk/class/application.zig"
 from = 'gio.ThemedIcon.new("com.mitchellh.ghostty")'
 to = 'gio.ThemedIcon.new("@app_id@")'
 

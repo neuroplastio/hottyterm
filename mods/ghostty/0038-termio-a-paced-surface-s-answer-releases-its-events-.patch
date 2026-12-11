@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 2 Dec 2026 16:05:38 +0100
-Subject: [PATCH 39/49] termio: a paced surface's answer releases its events
+Subject: [PATCH 38/48] termio: a paced surface's answer releases its events
  during a paint
 
 While the paint thread has the host, the stream thread hands each OSC

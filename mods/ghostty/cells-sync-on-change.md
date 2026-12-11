@@ -1,6 +1,6 @@
 ---
 title: "A frame whose cells did not change does not copy them again"
-patch: 0028-renderer-a-frame-whose-cells-did-not-change-does-not.patch
+patch: 0027-renderer-a-frame-whose-cells-did-not-change-does-not.patch
 upstream-fit: yes
 ---
 

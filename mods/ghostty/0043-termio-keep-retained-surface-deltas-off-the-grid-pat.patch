@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 02:07:11 +0100
-Subject: [PATCH 44/49] termio: keep retained surface deltas off the grid path
+Subject: [PATCH 43/48] termio: keep retained surface deltas off the grid path
 
 ---
  src/termio/Termio.zig      |  41 ++++++--------
@@ -10,10 +10,10 @@ Subject: [PATCH 44/49] termio: keep retained surface deltas off the grid path
  3 files changed, 173 insertions(+), 70 deletions(-)
 
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index d99211a1..c15eeee2 100644
+index aa51a43a..ccb00988 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -724,34 +724,14 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+@@ -725,34 +725,14 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
  
  /// Process output from readdata but the lock is already held.
  fn processOutputLocked(self: *Termio, buf: []const u8) void {
@@ -52,7 +52,7 @@ index d99211a1..c15eeee2 100644
  
      // If we have an inspector, we enter SLOW MODE because we need to
      // process a byte at a time alternating between the inspector handler
-@@ -786,6 +766,19 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+@@ -787,6 +767,19 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
      }
  }
  

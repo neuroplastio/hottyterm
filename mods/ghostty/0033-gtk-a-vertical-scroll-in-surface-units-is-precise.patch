@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 30 Nov 2026 01:09:47 +0100
+Subject: [PATCH 33/48] gtk: a vertical scroll in surface units is precise
+
+ecMouseScroll took a vertical scroll as precise only between the
+controller's scroll-begin and scroll-end. A scroll whose first events
+come before scroll-begin, or from a device that sends none, went as
+wheel notches: each event of a touchpad's swipe scrolled a whole cell
+row. The controller's unit says it: GDK_SCROLL_UNIT_SURFACE is a
+touchpad's or another precise device's.
+
+Upstream lines: two changed and one added in
+src/apprt/gtk/class/surface.zig.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/surface.zig | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 7a3bc34e..8354eb6f 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3326,12 +3326,14 @@ pub const Surface = extern struct {
+ 
+         if (y != 0) {
+             // Multiply precision scrolls by 10 to get a better response
+-            // from touchpad scrolling
+-            const multiplier: f64 = if (priv.precision_scroll) 10.0 else 1.0;
++            // from touchpad scrolling. A scroll in surface units is
++            // precise even where scroll-begin did not come first.
++            const precision = priv.precision_scroll or ec.getUnit() == .surface;
++            const multiplier: f64 = if (precision) 10.0 else 1.0;
+             surface.scrollCallback(
+                 0,
+                 scaled.y * -1 * multiplier,
+-                .{ .precision = priv.precision_scroll },
++                .{ .precision = precision },
+             ) catch |err| {
+                 log.warn("error in scroll callback err={}", .{err});
+                 return @intFromBool(tabs);

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 08/49] hottyterm: touch drags, zoom, keys before shortcuts and
+Subject: [PATCH 08/48] hottyterm: touch drags, zoom, keys before shortcuts and
  click counts
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -97,10 +97,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 467 insertions(+), 43 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index bf6f57b2..43931f32 100644
+index 91014b28..5a0e4756 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -2793,7 +2793,7 @@ pub fn keyEventIsBinding(
+@@ -2829,7 +2829,7 @@ pub fn keyEventIsBinding(
      // Return flags based on the
      return switch (entry.value_ptr.*) {
          .leader => .{},
@@ -109,7 +109,7 @@ index bf6f57b2..43931f32 100644
      };
  }
  
-@@ -2841,6 +2841,10 @@ pub fn keyCallback(
+@@ -2877,6 +2877,10 @@ pub fn keyCallback(
          }
      };
  
@@ -120,7 +120,7 @@ index bf6f57b2..43931f32 100644
      // Handle keybindings first. We need to handle this on all events
      // (press, repeat, release) because a press may perform a binding but
      // a release should not encode if we consumed the press.
-@@ -2855,7 +2859,7 @@ pub fn keyCallback(
+@@ -2891,7 +2895,7 @@ pub fn keyCallback(
          if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
      }
  
@@ -130,10 +130,10 @@ index bf6f57b2..43931f32 100644
  
      // If this input event has text, then we hide the mouse if configured.
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index d4eea3d2..628ef565 100644
+index f2737e27..c76dc907 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -44,6 +44,7 @@ const gtk_version = @import("../gtk_version.zig");
+@@ -45,6 +45,7 @@ const global = @import("../../../global.zig");
  const Overrides = @import("Overrides.zig");
  const scale_util = @import("../scale.zig");
  const DesktopNotifications = @import("../desktop_notifications.zig");
@@ -141,7 +141,7 @@ index d4eea3d2..628ef565 100644
  
  const log = std.log.scoped(.gtk_ghostty_surface);
  
-@@ -696,6 +697,10 @@ pub const Surface = extern struct {
+@@ -703,6 +704,10 @@ pub const Surface = extern struct {
          /// scroll happen there, not where the mouse pointer was.
          touch_start: apprt.CursorPos = .{ .x = 0, .y = 0 },
  
@@ -152,7 +152,7 @@ index d4eea3d2..628ef565 100644
          /// True when the child has exited.
          child_exited: bool = false,
  
-@@ -2971,7 +2976,7 @@ pub const Surface = extern struct {
+@@ -2995,7 +3000,7 @@ pub const Surface = extern struct {
  
      fn gcMouseDown(
          gesture: *gtk.GestureClick,
@@ -161,7 +161,7 @@ index d4eea3d2..628ef565 100644
          x: f64,
          y: f64,
          self: *Self,
-@@ -2992,6 +2997,10 @@ pub const Surface = extern struct {
+@@ -3016,6 +3021,10 @@ pub const Surface = extern struct {
              _ = widget.grabFocus();
          }
  
@@ -172,7 +172,7 @@ index d4eea3d2..628ef565 100644
          // Report the event
          const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
  
-@@ -3060,6 +3069,9 @@ pub const Surface = extern struct {
+@@ -3084,6 +3093,9 @@ pub const Surface = extern struct {
          const gtk_mods = event.getModifierState();
          const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
  
@@ -182,7 +182,7 @@ index d4eea3d2..628ef565 100644
          if (button == .left and priv.suppress_left_mouse_release) {
              priv.suppress_left_mouse_release = false;
              return;
-@@ -3187,7 +3199,7 @@ pub const Surface = extern struct {
+@@ -3211,7 +3223,7 @@ pub const Surface = extern struct {
      // alternate screen, then the scrollback — exactly as a touchpad does.
      // The gesture is touch-only, so a mouse drag still selects text.
      fn touchScrollBegin(
@@ -191,7 +191,7 @@ index d4eea3d2..628ef565 100644
          start_x: f64,
          start_y: f64,
          self: *Self,
-@@ -3201,15 +3213,26 @@ pub const Surface = extern struct {
+@@ -3225,15 +3237,26 @@ pub const Surface = extern struct {
          const start = self.scaledCoordinates(start_x, start_y);
          priv.touch_start = .{ .x = @floatCast(start.x), .y = @floatCast(start.y) };
          priv.cursor_pos = priv.touch_start;
@@ -219,7 +219,7 @@ index d4eea3d2..628ef565 100644
          const dx = offset_x - priv.touch_scroll_x;
          const dy = offset_y - priv.touch_scroll_y;
          priv.touch_scroll_x = offset_x;
-@@ -3230,14 +3253,33 @@ pub const Surface = extern struct {
+@@ -3254,14 +3277,33 @@ pub const Surface = extern struct {
      }
  
      fn touchScrollEnd(
@@ -255,7 +255,7 @@ index d4eea3d2..628ef565 100644
 +        return gtk_key.translateMods(event.getModifierState());
      }
  
-     fn ecMouseScrollVertical(
+     /// One controller takes both axes of a scroll. With one controller
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
 index 7f4908ef..deb153e0 100644
 --- a/src/termio/hotty.zig

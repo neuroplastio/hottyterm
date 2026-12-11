@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 11/49] hottyterm: the macOS menu sees keys as key-remap makes
+Subject: [PATCH 11/48] hottyterm: the macOS menu sees keys as key-remap makes
  them; no Mac keys for quit, close or full screen
 
 The maintainer, 2026-10-10: kill Cmd+Q, Cmd+W and Ctrl+Cmd+F on the Mac
@@ -43,10 +43,10 @@ index 439195c7..2a179649 100644
  GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
                                                     ghostty_input_key_s,
 diff --git a/macos/Sources/App/AppDelegate.swift b/macos/Sources/App/AppDelegate.swift
-index 07cc9e14..825f9cfc 100644
+index dbc5944f..789720fc 100644
 --- a/macos/Sources/App/AppDelegate.swift
 +++ b/macos/Sources/App/AppDelegate.swift
-@@ -1248,9 +1248,11 @@ extension AppDelegate {
+@@ -1257,9 +1257,11 @@ extension AppDelegate {
          syncMenuShortcut(config, action: "new_tab", menuItem: self.menuNewTab)
          syncMenuShortcut(config, action: "close_surface", menuItem: self.menuClose)
          syncMenuShortcut(config, action: "close_tab", menuItem: self.menuCloseTab)
@@ -122,10 +122,10 @@ index c15b98d3..fa514bda 100644
              switch event.charactersIgnoringModifiers {
              case "\r":
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 548169bc..1fe60d5e 100644
+index 75fb7c87..270b61ed 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
-@@ -2067,6 +2067,20 @@ pub const CAPI = struct {
+@@ -2204,6 +2204,20 @@ pub const CAPI = struct {
          return @intCast(@as(input.Mods.Backing, @bitCast(result)));
      }
  
@@ -147,10 +147,10 @@ index 548169bc..1fe60d5e 100644
      /// This will handle the keymap translation and send the appropriate
      /// key and char events.
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index ff837bfc..d969b915 100644
+index 85143837..9808de84 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -7484,10 +7484,8 @@ pub const Keybinds = struct {
+@@ -7538,10 +7538,8 @@ pub const Keybinds = struct {
  
      /// hottyterm: no tabs, since plx has them, and windows and full screen
      /// are the window manager's: no default keys for tabs, for quitting,
@@ -162,7 +162,7 @@ index ff837bfc..d969b915 100644
          var drop: std.ArrayList(inputpkg.Binding.Trigger) = .empty;
          defer drop.deinit(alloc);
          var it = set.bindings.iterator();
-@@ -7497,11 +7495,6 @@ pub const Keybinds = struct {
+@@ -7551,11 +7549,6 @@ pub const Keybinds = struct {
                  .leaf => |leaf| leaf.action,
                  else => continue,
              };
@@ -174,7 +174,7 @@ index ff837bfc..d969b915 100644
              const gone = switch (action) {
                  .new_tab,
                  .close_tab,
-@@ -7511,11 +7504,12 @@ pub const Keybinds = struct {
+@@ -7565,11 +7558,12 @@ pub const Keybinds = struct {
                  .goto_tab,
                  .move_tab,
                  .toggle_tab_overview,

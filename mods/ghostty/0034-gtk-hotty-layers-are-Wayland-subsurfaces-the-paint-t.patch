@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 11:46:13 +0100
-Subject: [PATCH 35/49] gtk: hotty layers are Wayland subsurfaces the paint
+Subject: [PATCH 34/48] gtk: hotty layers are Wayland subsurfaces the paint
  thread commits
 
 On Wayland each hotty layer is a wl_subsurface of the window's surface,
@@ -48,7 +48,7 @@ index 9e07186e..015ecb25 100644
 +    if (@import("build_options").wayland) _ = @import("gtk/hotty_subsurfaces.zig"); // hottyterm
  }
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 1cca4bc9..b1be1b04 100644
+index 19165a85..d6c6bfa4 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -1,4 +1,5 @@
@@ -78,7 +78,7 @@ index 1cca4bc9..b1be1b04 100644
  
          pub var offset: c_int = 0;
      };
-@@ -129,12 +137,14 @@ pub const RenderSurface = extern struct {
+@@ -141,12 +149,14 @@ pub const RenderSurface = extern struct {
          self.connectScaleNotify();
          self.as(gtk.Widget).queueDraw();
          traceFrames(self.as(gtk.Widget)); // hottyterm: gov R-22's stamps
@@ -93,7 +93,7 @@ index 1cca4bc9..b1be1b04 100644
  
          if (priv.texture) |tex| {
              tex.as(gobject.Object).unref();
-@@ -149,6 +159,12 @@ pub const RenderSurface = extern struct {
+@@ -161,6 +171,12 @@ pub const RenderSurface = extern struct {
          );
      }
  
@@ -106,7 +106,7 @@ index 1cca4bc9..b1be1b04 100644
      fn sizeAllocate(
          self: *Self,
          width: c_int,
-@@ -443,11 +459,14 @@ pub const RenderSurface = extern struct {
+@@ -445,11 +461,14 @@ pub const RenderSurface = extern struct {
          const core = priv.core_surface orelse return;
          const ls = &core.renderer_state.hotty_layers;
          if (!ls.on()) return;
@@ -122,7 +122,7 @@ index 1cca4bc9..b1be1b04 100644
              if (g.source_w == 0 or g.source_h == 0) continue;
              const texture = self.layerTexture(ls, g.image_id) orelse continue;
              const kx = @as(f32, @floatFromInt(g.w)) / @as(f32, @floatFromInt(g.source_w)) / scale;
-@@ -473,13 +492,13 @@ pub const RenderSurface = extern struct {
+@@ -475,13 +494,13 @@ pub const RenderSurface = extern struct {
          }
      }
  
@@ -139,7 +139,7 @@ index 1cca4bc9..b1be1b04 100644
              } else {
                  // GL textures go in the layers' context (or none, without GL).
                  if (e.value_ptr.slots.items.len > 0) _ = self.layerGl();
-@@ -688,6 +707,7 @@ pub const RenderSurface = extern struct {
+@@ -690,6 +709,7 @@ pub const RenderSurface = extern struct {
      /// Set the core surface to pull presents from. Nothing will
      /// render when this is unset.
      pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
@@ -147,7 +147,7 @@ index 1cca4bc9..b1be1b04 100644
          self.private().core_surface = core;
          if (core) |c| c.renderer_state.hotty_layers.enabled.store(true, .release);
      }
-@@ -837,6 +857,7 @@ pub const RenderSurface = extern struct {
+@@ -839,6 +859,7 @@ pub const RenderSurface = extern struct {
              // Virtual methods
              gtk.Widget.virtual_methods.realize.implement(class, &realize);
              gtk.Widget.virtual_methods.unrealize.implement(class, &unrealize);
@@ -1296,7 +1296,7 @@ index f02b1307..13158d77 100644
      }
  };
 diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
-index da081f07..bce8cc58 100644
+index 6dcd507d..c1dd0a19 100644
 --- a/src/build/SharedDeps.zig
 +++ b/src/build/SharedDeps.zig
 @@ -848,6 +848,7 @@ fn addGtk(

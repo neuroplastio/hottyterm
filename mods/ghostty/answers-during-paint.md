@@ -1,6 +1,6 @@
 ---
 title: "A paced surface's answer releases its events during a paint"
-patch: 0039-termio-a-paced-surface-s-answer-releases-its-events-.patch
+patch: 0038-termio-a-paced-surface-s-answer-releases-its-events-.patch
 upstream-fit: no
 ---
 

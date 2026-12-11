@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 31/49] gtk: hotty layers are GL textures over the terminal's
+Subject: [PATCH 30/48] gtk: hotty layers are GL textures over the terminal's
 
 This is, in order:
 
@@ -26,11 +26,11 @@ in the code the compositor layers patch added there.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/apprt/gtk/class/render_surface.zig | 278 ++++++++++++++++++++++++-
- 1 file changed, 277 insertions(+), 1 deletion(-)
+ src/apprt/gtk/class/render_surface.zig | 274 ++++++++++++++++++++++++-
+ 1 file changed, 273 insertions(+), 1 deletion(-)
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 2c33b55c..1cca4bc9 100644
+index 1146bbf8..19165a85 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -4,6 +4,7 @@ const glib = @import("glib");
@@ -67,7 +67,7 @@ index 2c33b55c..1cca4bc9 100644
          pub var offset: c_int = 0;
      };
  
-@@ -127,6 +140,8 @@ pub const RenderSurface = extern struct {
+@@ -139,6 +152,8 @@ pub const RenderSurface = extern struct {
              tex.as(gobject.Object).unref();
              priv.texture = null;
          }
@@ -76,7 +76,7 @@ index 2c33b55c..1cca4bc9 100644
  
          gtk.Widget.virtual_methods.unrealize.call(
              Class.parent,
-@@ -174,7 +189,7 @@ pub const RenderSurface = extern struct {
+@@ -186,7 +201,7 @@ pub const RenderSurface = extern struct {
          // still unconsumed in the queue, but not the texture we're
          // currently displaying.
          if (priv.core_surface) |core| {
@@ -85,14 +85,10 @@ index 2c33b55c..1cca4bc9 100644
                  hotty.trace.instant(if (frame == .dmabuf) "term.snapshot" else "term.snapshot.cpu");
                  self.rebuildTexture(frame) catch |err| switch (err) {
                      // GTK can't import our DMABUFs, e.g. due to an
-@@ -223,8 +238,268 @@ pub const RenderSurface = extern struct {
+@@ -229,8 +244,264 @@ pub const RenderSurface = extern struct {
              .f_origin = .{ .f_x = @floatCast(origin.x), .f_y = @floatCast(origin.y) },
              .f_size = .{ .f_width = css_w, .f_height = css_h },
          });
-+        if (flip) {
-+            snap.restore();
-+            snap.save();
-+        }
 +        self.snapshotLayers(snap, @floatCast(origin.x), @floatCast(origin.y), scale, css_w, css_h);
 +    }
 +
@@ -201,8 +197,8 @@ index 2c33b55c..1cca4bc9 100644
 +        cur.texture = texture;
 +        cur.version = t.version;
 +        return texture;
-+    }
-+
+     }
+ 
 +    fn memoryLayerTexture(t: hotty_layers.Layers.Taken) *gdk.Texture {
 +        _ = t.buffer.refs.fetchAdd(1, .acq_rel);
 +        const bytes = glib.Bytes.newWithFreeFunc(t.buffer.data.ptr, t.buffer.data.len, &releaseLayerBuffer, t.buffer);
@@ -285,8 +281,8 @@ index 2c33b55c..1cca4bc9 100644
 +        builder.setSync(s.sync);
 +        s.refs += 1;
 +        return builder.build(&releaseSlot, s);
-     }
- 
++    }
++
 +    /// hottyterm: the layers over the terminal's frame, where its frame
 +    /// says they show, each clipped to its placement and all to the frame.
 +    fn snapshotLayers(self: *Self, snap: *gtk.Snapshot, ox: f32, oy: f32, scale: f32, w: f32, h: f32) void {
@@ -354,7 +350,7 @@ index 2c33b55c..1cca4bc9 100644
      /// hottyterm: with HOTTY_TRACE set, stamps GTK's frame clock (gov
      /// R-22): `term.fc` as each phase of a frame begins (`a.p`), `term.frame`
      /// after each paint, with the frame's counter, its frame time and its
-@@ -414,6 +689,7 @@ pub const RenderSurface = extern struct {
+@@ -420,6 +691,7 @@ pub const RenderSurface = extern struct {
      /// render when this is unset.
      pub fn setCoreSurface(self: *Self, core: ?*CoreSurface) void {
          self.private().core_surface = core;

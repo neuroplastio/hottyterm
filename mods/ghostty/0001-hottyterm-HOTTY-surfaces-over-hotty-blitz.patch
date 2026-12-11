@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 01/49] hottyterm: HOTTY surfaces over hotty-blitz
+Subject: [PATCH 01/48] hottyterm: HOTTY surfaces over hotty-blitz
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -75,7 +75,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/termio/hotty.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index eaa9cc3a..f0433d12 100644
+index 2f43102d..0ba28ae8 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -27,6 +27,7 @@ const crash = @import("crash/main.zig");
@@ -94,7 +94,7 @@ index eaa9cc3a..f0433d12 100644
  
      // Report initial cell size on surface creation
      _ = try rt_app.performAction(
-@@ -2540,6 +2542,7 @@ pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
+@@ -2576,6 +2578,7 @@ pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
  
      // Update our font size so future changes work
      self.font_size = size;
@@ -102,7 +102,7 @@ index eaa9cc3a..f0433d12 100644
  
      // We need to build up a new font stack for this font size.
      const font_grid_key, const font_grid = try self.app.font_grid_set.ref(
-@@ -2847,6 +2850,9 @@ pub fn keyCallback(
+@@ -2883,6 +2886,9 @@ pub fn keyCallback(
          if (self.io.terminal.modes.get(.disable_keyboard)) return .consumed;
      }
  
@@ -112,7 +112,7 @@ index eaa9cc3a..f0433d12 100644
      // If this input event has text, then we hide the mouse if configured.
      // We only do this on pressed events to avoid hiding the mouse when we
      // change focus due to a keybinding (i.e. switching tabs).
-@@ -2915,6 +2921,9 @@ pub fn keyCallback(
+@@ -2951,6 +2957,9 @@ pub fn keyCallback(
          shape,
      );
  
@@ -122,9 +122,9 @@ index eaa9cc3a..f0433d12 100644
      // We've processed a key event that produced some data so we want to
      // track the last pressed key.
      self.pressed_key = event: {
-@@ -3944,6 +3953,9 @@ pub fn mouseButtonCallback(
+@@ -4002,6 +4011,9 @@ pub fn mouseButtonCallback(
      // Update our modifiers if they changed
-     self.modsChanged(mods);
+     try self.mouseModsChanged(mods);
  
 +    // hottyterm: a click on a surface belongs to the surface.
 +    if (hotty.surfaceButton(self, action, button, mods)) return true;
@@ -132,7 +132,7 @@ index eaa9cc3a..f0433d12 100644
      // This is set to true if the terminal is allowed to capture the shift
      // modifier. Note we can do this more efficiently probably with less
      // locking/unlocking but clicking isn't that frequent enough to be a
-@@ -4689,6 +4701,9 @@ pub fn cursorPosCallback(
+@@ -4747,6 +4759,9 @@ pub fn cursorPosCallback(
  
      // log.debug("cursor pos x={} y={} mods={?}", .{ pos.x, pos.y, mods });
  
@@ -164,7 +164,7 @@ index 2205457c..a23226a2 100644
      try checkNixShell(exe, cfg);
  
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 49bd6e0c..3a7c1f62 100644
+index 0ec0d386..c6bd259a 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -12,6 +12,7 @@ const EnvMap = std.process.Environ.Map;
@@ -225,7 +225,7 @@ index 49bd6e0c..3a7c1f62 100644
      }
  
      // Mail the renderer so that it can update the GPU and re-render
-@@ -753,6 +762,9 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+@@ -754,6 +763,9 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
          self.terminal_stream.nextSlice(buf);
      }
  
@@ -1540,7 +1540,7 @@ index 00000000..6d766220
 +    return consumed;
 +}
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 6aa36c49..a4699300 100644
+index c251ecc9..5c857847 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -11,6 +11,7 @@ const internal_os = @import("../os/main.zig");
@@ -1577,7 +1577,7 @@ index 6aa36c49..a4699300 100644
          self.terminal.setDefaultCursorStyle(config.cursor_style);
          self.terminal.setDefaultCursorBlink(config.cursor_blink);
          self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
-@@ -387,9 +393,10 @@ pub const StreamHandler = struct {
+@@ -388,9 +394,10 @@ pub const StreamHandler = struct {
              .title_push,
              .title_pop,
              .kitty_dnd,
@@ -1589,7 +1589,7 @@ index 6aa36c49..a4699300 100644
          }
      }
  
-@@ -939,6 +946,7 @@ pub const StreamHandler = struct {
+@@ -968,6 +975,7 @@ pub const StreamHandler = struct {
          self: *StreamHandler,
      ) !void {
          self.terminal.fullReset();

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 33/49] hottyterm: pointer, touch, scroll, pinch and pen
+Subject: [PATCH 32/48] hottyterm: pointer, touch, scroll, pinch and pen
  through hotty-blitz 0.10
 
 This is, in order:
@@ -189,10 +189,10 @@ index ed64cab3..eb8591a5 100644
              guard let surface else { return false }
              let pos = convert(event.locationInWindow, from: nil)
 diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
-index 0b326d1c..fdbf44ec 100644
+index af247916..c85d0f79 100644
 --- a/src/apprt/embedded.zig
 +++ b/src/apprt/embedded.zig
-@@ -2185,6 +2185,19 @@ pub const CAPI = struct {
+@@ -2322,6 +2322,19 @@ pub const CAPI = struct {
          );
      }
  
@@ -213,10 +213,10 @@ index 0b326d1c..fdbf44ec 100644
          const pos = surface.cursorPosToPixels(.{ .x = @floatCast(x), .y = @floatCast(y) }) catch return false;
          surface.cursor_pos = pos;
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 01b9a896..522e0716 100644
+index f137e783..7a3bc34e 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -2007,6 +2007,7 @@ pub const Surface = extern struct {
+@@ -2030,6 +2030,7 @@ pub const Surface = extern struct {
          if (priv.core_surface) |v| {
              hotty.gtkUnwatchMotion(v);
              hotty.gtkUnwatchRate(v);
@@ -224,7 +224,7 @@ index 01b9a896..522e0716 100644
              // Remove ourselves from the list of known surfaces in the app.
              // We do this before deinit in case a callback triggers
              // searching for this surface.
-@@ -3106,7 +3107,7 @@ pub const Surface = extern struct {
+@@ -3130,7 +3131,7 @@ pub const Surface = extern struct {
          self: *Self,
      ) callconv(.c) c_int {
          const priv = self.private();
@@ -233,7 +233,7 @@ index 01b9a896..522e0716 100644
      }
  
      fn ecMouseMotion(
-@@ -3216,13 +3217,9 @@ pub const Surface = extern struct {
+@@ -3240,13 +3241,9 @@ pub const Surface = extern struct {
          const start = self.scaledCoordinates(start_x, start_y);
          priv.touch_start = .{ .x = @floatCast(start.x), .y = @floatCast(start.y) };
          priv.cursor_pos = priv.touch_start;
@@ -249,7 +249,7 @@ index 01b9a896..522e0716 100644
      }
  
      fn touchScrollUpdate(
-@@ -3234,8 +3231,8 @@ pub const Surface = extern struct {
+@@ -3258,8 +3255,8 @@ pub const Surface = extern struct {
          const priv = self.private();
          // hottyterm: the moves wait while a HOTTY surface may drag with
          // them, and are its own once it does (SPEC §9.1).
@@ -260,7 +260,7 @@ index 01b9a896..522e0716 100644
          const dx = offset_x - priv.touch_scroll_x;
          const dy = offset_y - priv.touch_scroll_y;
          priv.touch_scroll_x = offset_x;
-@@ -3257,40 +3254,24 @@ pub const Surface = extern struct {
+@@ -3281,40 +3278,24 @@ pub const Surface = extern struct {
  
      fn touchScrollEnd(
          gesture: *gtk.GestureDrag,
@@ -306,8 +306,8 @@ index 01b9a896..522e0716 100644
 +        if (priv.touch_hotty) _ = hotty.surfaceLongPress(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence(), .{ .x = @floatCast(at.x), .y = @floatCast(at.y) });
      }
  
-     fn ecMouseScrollVertical(
-@@ -3756,6 +3737,7 @@ pub const Surface = extern struct {
+     /// One controller takes both axes of a scroll. With one controller
+@@ -3820,6 +3801,7 @@ pub const Surface = extern struct {
          priv.core_surface = surface;
          hotty.gtkWatchMotion(surface);
          hotty.gtkWatchRate(surface, self.as(gtk.Widget));

@@ -1,6 +1,6 @@
 ---
 title: "Nerd Fonts 3.5.1"
-patch: 0049-font-update-Nerd-Fonts-to-3.5.1.patch
+patch: 0048-font-update-Nerd-Fonts-to-3.5.1.patch
 upstream-fit: yes
 ---
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 23/49] terminal/kitty: an image can be kept through eviction
+Subject: [PATCH 22/48] terminal/kitty: an image can be kept through eviction
 
 An embedder that draws part of its own interface as kitty images (a
 panel, an overlay) loses it when a client's images fill the storage:
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 72 insertions(+)
 
 diff --git a/src/terminal/kitty/graphics_image.zig b/src/terminal/kitty/graphics_image.zig
-index 78a6113e..52070a72 100644
+index 7842b5eb..f6396d5e 100644
 --- a/src/terminal/kitty/graphics_image.zig
 +++ b/src/terminal/kitty/graphics_image.zig
 @@ -789,6 +789,12 @@ pub const Image = struct {

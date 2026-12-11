@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 13/49] hottyterm: copy, edit commands, menus, secondary
+Subject: [PATCH 13/48] hottyterm: copy, edit commands, menus, secondary
  presses and touch on the cells
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -182,34 +182,32 @@ to src/Surface.zig. A right press over the cells is as it was.
 
 hottyterm: a touchpad's sideways scroll reaches the terminal
 
-GTK's horizontal scroll controller turned a touchpad's sideways
-swipe (scroll unit surface) into tab switching when
-gtk-horizontal-tab-scroll is on, its default, and never passed it
-on. hottyterm has no tabs (the no-tabs patch), so the swipe did
+GTK's scroll controller turned a touchpad's sideways swipe (scroll
+unit surface) into tab switching when gtk-horizontal-tab-scroll is
+on, its default, and never passed it on. hottyterm has no tabs (the no-tabs patch), so the swipe did
 nothing: a hotty surface that scrolls sideways (SPEC 5.3), such as
 a wide table, could not be scrolled with a touchpad.
 
-The swipe now always goes to Surface.scrollCallback, scaled as the
-vertical controller scales a precise scroll (times 10, precision
-set), so hotty's wheel hook takes it in pixels as it takes the
+The swipe now always goes to Surface.scrollCallback, scaled as a
+precise vertical scroll is (times 10, precision set), so hotty's wheel hook takes it in pixels as it takes the
 vertical one. A notched wheel's sideways click is unchanged.
 gtk-horizontal-tab-scroll no longer does anything.
 
-Upstream files: 8 lines added, 42 removed, in
+Upstream files: 8 lines added, 5 removed, in
 src/apprt/gtk/class/surface.zig.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  src/Surface.zig                  |   18 +-
- src/apprt/gtk/class/surface.zig  |   63 +-
+ src/apprt/gtk/class/surface.zig  |   26 +-
  src/apprt/gtk/ui/1.0/surface.blp |    6 +
  src/config/Config.zig            |   13 +
  src/termio/hotty.zig             | 1013 +++++++++++++++++++++++++++---
  src/termio/stream_handler.zig    |    3 +
- 6 files changed, 981 insertions(+), 135 deletions(-)
+ 6 files changed, 981 insertions(+), 98 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 43931f32..94acd83b 100644
+index 5a0e4756..c48eca02 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1097,6 +1097,9 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
@@ -222,7 +220,7 @@ index 43931f32..94acd83b 100644
              _ = try self.rt_app.performAction(
                  .{ .surface = self },
                  .mouse_shape,
-@@ -2457,7 +2460,7 @@ fn copySelectionToClipboards(
+@@ -2482,7 +2485,7 @@ fn copySelectionToClipboards(
  /// also copy per `copy_on_select`, use `setSelectionAndCopy`.
  ///
  /// This must be called with the renderer mutex held.
@@ -231,7 +229,7 @@ index 43931f32..94acd83b 100644
      // Compute the transition before `select` below, which untracks (frees)
      // the previous selection's tracked pins; reading them after would be a
      // use-after-free.
-@@ -3834,7 +3837,7 @@ pub fn mouseReportingActive(self: *Surface) bool {
+@@ -3892,7 +3895,7 @@ pub fn mouseReportingActive(self: *Surface) bool {
      return self.isMouseReporting();
  }
  
@@ -240,7 +238,7 @@ index 43931f32..94acd83b 100644
      self: *Surface,
      button: ?input.MouseButton,
      action: input.MouseAction,
-@@ -3901,7 +3904,7 @@ fn mouseReport(
+@@ -3959,7 +3962,7 @@ fn mouseReport(
  /// Returns true if the shift modifier is allowed to be captured by modifier
  /// events. It is up to the caller to still verify it is a situation in which
  /// shift capture makes sense (i.e. left button, mouse click, etc.)
@@ -249,7 +247,7 @@ index 43931f32..94acd83b 100644
      // Handle our never/always case where we don't need a lock.
      switch (self.config.mouse_shift_capture) {
          .never => return false,
-@@ -4270,6 +4273,7 @@ pub fn mouseButtonCallback(
+@@ -4328,6 +4331,7 @@ pub fn mouseButtonCallback(
                  try self.queueRender();
  
                  // Don't consume so that we show the context menu in apprt.
@@ -257,7 +255,7 @@ index 43931f32..94acd83b 100644
                  return false;
              },
              .copy => {
-@@ -4320,6 +4324,7 @@ pub fn mouseButtonCallback(
+@@ -4378,6 +4382,7 @@ pub fn mouseButtonCallback(
          return true;
      }
  
@@ -265,7 +263,7 @@ index 43931f32..94acd83b 100644
      return false;
  }
  
-@@ -5217,7 +5222,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+@@ -5273,7 +5278,8 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
                  return true;
              }
  
@@ -275,7 +273,7 @@ index 43931f32..94acd83b 100644
          },
  
          .copy_url_to_clipboard => {
-@@ -6264,7 +6270,7 @@ fn startClipboardRequest(
+@@ -6320,7 +6326,7 @@ fn startClipboardRequest(
              const event = self.io.terminal.modes.get(.kitty_paste_events);
              self.renderer_state.mutex.unlock(global.io());
  
@@ -284,7 +282,7 @@ index 43931f32..94acd83b 100644
                  .{ .list = clipboard }
              else
                  req;
-@@ -6300,7 +6306,9 @@ fn completeClipboardPaste(
+@@ -6356,7 +6362,9 @@ fn completeClipboardPaste(
      data: []const u8,
      allow_unsafe: bool,
  ) !void {
@@ -295,10 +293,10 @@ index 43931f32..94acd83b 100644
      const encode_opts: input.paste.Options = encode_opts: {
          self.renderer_state.mutex.lockUncancelable(global.io());
 diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
-index 628ef565..bf71df07 100644
+index c76dc907..c53e812c 100644
 --- a/src/apprt/gtk/class/surface.zig
 +++ b/src/apprt/gtk/class/surface.zig
-@@ -697,8 +697,8 @@ pub const Surface = extern struct {
+@@ -704,8 +704,8 @@ pub const Surface = extern struct {
          /// scroll happen there, not where the mouse pointer was.
          touch_start: apprt.CursorPos = .{ .x = 0, .y = 0 },
  
@@ -309,7 +307,7 @@ index 628ef565..bf71df07 100644
          touch_hotty: bool = false,
  
          /// True when the child has exited.
-@@ -3269,6 +3269,14 @@ pub const Surface = extern struct {
+@@ -3293,6 +3293,14 @@ pub const Surface = extern struct {
          _ = hotty.surfaceTouch(core_surface, if (lifted) .up else .cancel, self.touchFinger(offset_x, offset_y), touchMods(gesture));
      }
  
@@ -324,68 +322,34 @@ index 628ef565..bf71df07 100644
      /// hottyterm: where the live touch's finger is, `offset` from where it
      /// began, in surface pixels.
      fn touchFinger(self: *Self, offset_x: f64, offset_y: f64) apprt.CursorPos {
-@@ -3323,52 +3331,18 @@ pub const Surface = extern struct {
+@@ -3318,10 +3326,11 @@ pub const Surface = extern struct {
      ) callconv(.c) c_int {
          const priv: *Private = self.private();
  
--        // Check if horizontal tab scrolling is enabled and this is a
--        // touchpad surface scroll. If not, forward to the terminal.
--        const tab_scroll_enabled = if (priv.config) |config|
--            config.get().@"gtk-horizontal-tab-scroll"
--        else
--            true;
--
--        const is_surface_scroll = ec.getUnit() == .surface;
--
--        if (tab_scroll_enabled and is_surface_scroll) {
--            priv.pending_horizontal_scroll += x;
--
--            if (@abs(priv.pending_horizontal_scroll) < 120) {
--                if (priv.pending_horizontal_scroll_reset) |v| {
--                    _ = glib.Source.remove(v);
--                    priv.pending_horizontal_scroll_reset = null;
--                }
--                priv.pending_horizontal_scroll_reset = glib.timeoutAdd(500, ecMouseScrollHorizontalReset, self);
--                return @intFromBool(true);
--            }
--
--            _ = self.as(gtk.Widget).activateAction(
--                if (priv.pending_horizontal_scroll < 0.0)
--                    "tab.next-page"
--                else
--                    "tab.previous-page",
--                null,
--            );
--
--            if (priv.pending_horizontal_scroll_reset) |v| {
--                _ = glib.Source.remove(v);
--                priv.pending_horizontal_scroll_reset = null;
--            }
--
--            priv.pending_horizontal_scroll = 0.0;
--
--            return @intFromBool(true);
--        }
--
--        // Forward horizontal scroll to the terminal (e.g. for neovim).
+-        // A horizontal touchpad scroll may switch tabs instead of
+-        // reaching the terminal.
+-        const tabs = x != 0 and self.scrollTabs(ec, x);
+-        const xoff = if (tabs) 0 else x;
 +        // hottyterm: there are no tabs to switch (no-tabs), so a touchpad's
 +        // sideways scroll goes to the terminal, and to a surface that
-+        // scrolls (SPEC §5.3), scaled as ecMouseScrollVertical scales a
-+        // precise one.
-+        const precision = ec.getUnit() == .surface;
-+        const multiplier: f64 = if (precision) 10.0 else 1.0;
-         const surface = priv.core_surface orelse return @intFromBool(false);
-         const scaled = self.scaledCoordinates(x, 0);
-         surface.scrollCallback(
--            scaled.x * -1,
-+            scaled.x * -1 * multiplier,
-             0,
--            .{},
-+            .{ .precision = precision },
-         ) catch |err| {
-             log.warn("error in scroll callback err={}", .{err});
-             return @intFromBool(false);
-@@ -4126,6 +4100,7 @@ pub const Surface = extern struct {
++        // scrolls (SPEC §5.3), scaled as a precise vertical one is.
++        const tabs = false;
++        const xoff = x;
+ 
+         const surface = priv.core_surface orelse return @intFromBool(tabs);
+         const scaled = self.scaledCoordinates(xoff, y);
+@@ -3347,7 +3356,9 @@ pub const Surface = extern struct {
+ 
+         // Forward horizontal scroll to the terminal (e.g. for neovim).
+         if (xoff != 0) {
+-            surface.scrollCallback(scaled.x * -1, 0, .{}) catch |err| {
++            const precision = ec.getUnit() == .surface;
++            const multiplier: f64 = if (precision) 10.0 else 1.0;
++            surface.scrollCallback(scaled.x * -1 * multiplier, 0, .{ .precision = precision }) catch |err| {
+                 log.warn("error in scroll callback err={}", .{err});
+                 return @intFromBool(tabs or y != 0);
+             };
+@@ -4154,6 +4165,7 @@ pub const Surface = extern struct {
              class.bindTemplateCallback("touch_scroll_begin", &touchScrollBegin);
              class.bindTemplateCallback("touch_scroll_update", &touchScrollUpdate);
              class.bindTemplateCallback("touch_scroll_end", &touchScrollEnd);
@@ -394,10 +358,10 @@ index 628ef565..bf71df07 100644
              class.bindTemplateCallback("render_surface_realize", &renderSurfaceRealize);
              class.bindTemplateCallback("render_surface_unrealize", &renderSurfaceUnrealize);
 diff --git a/src/apprt/gtk/ui/1.0/surface.blp b/src/apprt/gtk/ui/1.0/surface.blp
-index 991c5bb6..2f9d94db 100644
+index 5d64fe56..147a7663 100644
 --- a/src/apprt/gtk/ui/1.0/surface.blp
 +++ b/src/apprt/gtk/ui/1.0/surface.blp
-@@ -86,6 +86,12 @@ Overlay terminal_page {
+@@ -75,6 +75,12 @@ Overlay terminal_page {
        drag-update => $touch_scroll_update();
        drag-end => $touch_scroll_end();
      }
@@ -411,10 +375,10 @@ index 991c5bb6..2f9d94db 100644
  
    [overlay]
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index d969b915..f23a71eb 100644
+index 9808de84..8d65c314 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -6761,6 +6761,19 @@ pub const Keybinds = struct {
+@@ -6815,6 +6815,19 @@ pub const Keybinds = struct {
                  );
              }
  
@@ -1789,10 +1753,10 @@ index 6e1d0d84..6a30b0bc 100644
  }
  
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 4a323a04..633bf530 100644
+index aaa6c258..e4415564 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -713,14 +713,17 @@ pub const StreamHandler = struct {
+@@ -714,14 +714,17 @@ pub const StreamHandler = struct {
  
              .alt_screen_legacy => {
                  try self.terminal.switchScreenMode(.@"47", enabled);

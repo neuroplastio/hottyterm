@@ -1,6 +1,6 @@
 ---
 title: "GTK composites hotty layers as GL textures"
-patch: 0031-gtk-hotty-layers-are-GL-textures-over-the-terminal-s.patch
+patch: 0030-gtk-hotty-layers-are-GL-textures-over-the-terminal-s.patch
 upstream-fit: no
 ---
 

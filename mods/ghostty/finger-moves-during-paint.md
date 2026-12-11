@@ -1,6 +1,6 @@
 ---
 title: "A surface's finger moves during a paint go to the paint thread"
-patch: 0047-hottyterm-a-surface-s-finger-moves-during-a-paint-go.patch
+patch: 0046-hottyterm-a-surface-s-finger-moves-during-a-paint-go.patch
 upstream-fit: no
 ---
 

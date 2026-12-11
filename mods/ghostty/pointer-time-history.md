@@ -1,6 +1,6 @@
 ---
 title: "Pointer input carries the device's time, a pen's pressure and GTK's merged motions"
-patch: 0038-hottyterm-pointer-input-carries-the-device-s-time-a-.patch
+patch: 0037-hottyterm-pointer-input-carries-the-device-s-time-a-.patch
 upstream-fit: maybe
 ---
 
