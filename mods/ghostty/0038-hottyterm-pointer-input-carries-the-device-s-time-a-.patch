@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 2 Dec 2026 16:05:38 +0100
-Subject: [PATCH 38/48] hottyterm: pointer input carries the device's time, a
+Subject: [PATCH 38/49] hottyterm: pointer input carries the device's time, a
  pen's pressure and GTK's merged motions
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
