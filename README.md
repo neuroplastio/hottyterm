@@ -157,6 +157,10 @@ The hooks:
 - **[PLX desktop gestures](docs/plx-navigation.md)** on GTK let a client
   register swipe zones over ordinary cells, follow reversals until lift
   and open the overview with a pinch. This extension uses OSC 7280.
+- **[Sliding panes on GTK](docs/performance.md#retained-pane-textures-on-gtk)** can
+  reuse two textures over a fixed background. The compositor translates
+  them in fractional pixels. Set `HOTTY_PANE_LAYERS=0` to turn this off
+  independently of canvas feedback.
 - **Local feedback**
   ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
   on a paced surface hotty-blitz moves what is dragged, pinched or scrolled

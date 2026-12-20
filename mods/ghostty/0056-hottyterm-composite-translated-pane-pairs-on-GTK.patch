@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 22:43:33 +0100
+Subject: [PATCH 56/56] hottyterm: composite translated pane pairs on GTK
+
+Negotiate version 3 of the feedback presenter with Blitz. Reuse the three texture slots and accept fractional poses without replacing the buffers. No lines added to upstream files.
+---
+ src/apprt/gtk/hotty_gl_layers.zig | 59 +++++++++++++---------
+ src/renderer/hotty_layers.zig     | 84 ++++++++++++++++++++++++++++++-
+ src/termio/hotty.zig              |  4 +-
+ 3 files changed, 119 insertions(+), 28 deletions(-)
+
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+index f6ff68bb..78dd4055 100644
+--- a/src/apprt/gtk/hotty_gl_layers.zig
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -238,6 +238,7 @@ pub const Presenter = struct {
+     const Install = enum { ready, busy, failed };
+ 
+     const FeedbackTextures = struct {
++        panes: ?[2]hotty_layers.Pane = null,
+         generation: u64,
+         sequence: u64 = 0,
+         complete: u64 = 0,
+@@ -257,6 +258,7 @@ pub const Presenter = struct {
+             self.sequence = t.sequence;
+             self.clip = t.clip;
+             self.origin = .{ t.origin_x, t.origin_y };
++            self.panes = t.panes;
+             self.offset = .{ t.dx, t.dy };
+             self.phase = change;
+         }
+@@ -699,32 +701,39 @@ pub const Presenter = struct {
+         identity: bool,
+     ) void {
+         if (split.runs[0].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
+-        if (split.runs[1].texture) |tex| {
+-            const clip = split.clip;
+-            snap.pushClip(&.{
+-                .f_origin = .{
+-                    .f_x = x + @as(f32, @floatFromInt(clip.x)) * kx,
+-                    .f_y = y + @as(f32, @floatFromInt(clip.y)) * ky,
+-                },
+-                .f_size = .{
+-                    .f_width = @as(f32, @floatFromInt(clip.w)) * kx,
+-                    .f_height = @as(f32, @floatFromInt(clip.h)) * ky,
+-                },
+-            });
+-            const move_x = @as(i64, split.origin[0]) + split.offset[0];
+-            const move_y = @as(i64, split.origin[1]) + split.offset[1];
+-            appendLayer(
+-                snap,
+-                tex,
+-                x + @as(f32, @floatFromInt(move_x)) * kx,
+-                y + @as(f32, @floatFromInt(move_y)) * ky,
+-                kx,
+-                ky,
+-                identity,
+-            );
+-            snap.pop();
++        if (split.panes) |panes| {
++            // The caller has already clipped to the placed surface.
++            for (panes, split.runs[1..]) |p, run| {
++                if (run.texture) |tex| appendLayer(snap, tex, x + p.x * kx, y + p.y * ky, kx, ky, identity);
++            }
++        } else {
++            if (split.runs[1].texture) |tex| {
++                const clip = split.clip;
++                snap.pushClip(&.{
++                    .f_origin = .{
++                        .f_x = x + @as(f32, @floatFromInt(clip.x)) * kx,
++                        .f_y = y + @as(f32, @floatFromInt(clip.y)) * ky,
++                    },
++                    .f_size = .{
++                        .f_width = @as(f32, @floatFromInt(clip.w)) * kx,
++                        .f_height = @as(f32, @floatFromInt(clip.h)) * ky,
++                    },
++                });
++                const move_x = @as(i64, split.origin[0]) + split.offset[0];
++                const move_y = @as(i64, split.origin[1]) + split.offset[1];
++                appendLayer(
++                    snap,
++                    tex,
++                    x + @as(f32, @floatFromInt(move_x)) * kx,
++                    y + @as(f32, @floatFromInt(move_y)) * ky,
++                    kx,
++                    ky,
++                    identity,
++                );
++                snap.pop();
++            }
++            if (split.runs[2].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
+         }
+-        if (split.runs[2].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
+         if (split.shown == split.sequence and split.shown_phase == split.phase) return;
+         split.shown = split.sequence;
+         split.shown_phase = split.phase;
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index f425b612..2ad9c917 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -158,6 +158,14 @@ pub const FeedbackUpdate = extern struct {
+     };
+ };
+ 
++pub const Pane = extern struct { x: f32, y: f32 };
++
++const PaneUpdate = extern struct {
++    patch: FeedbackPatchUpdate,
++    count: u32,
++    panes: [2]Pane,
++};
++
+ const FeedbackPatchUpdate = extern struct {
+     base: FeedbackUpdate,
+     changed_runs: u32,
+@@ -261,6 +269,7 @@ pub const FeedbackRun = struct {
+ 
+ /// An immutable presentation, retained independently of subsequent writes.
+ pub const FeedbackSnapshot = struct {
++    panes: ?[2]Pane = null,
+     generation: u64,
+     sequence: u64,
+     clip: Rect,
+@@ -365,6 +374,7 @@ const FeedbackBacking = struct {
+ };
+ 
+ const FeedbackScene = struct {
++    panes: ?[2]Pane = null,
+     generation: u64,
+     sequence: u64,
+     clip: Rect,
+@@ -416,6 +426,7 @@ const FeedbackScene = struct {
+             .origin_y = self.origin_y,
+             .dx = self.dx,
+             .dy = self.dy,
++            .panes = self.panes,
+             .content_kind = self.content_kind,
+             .rejected = self.rejected,
+             .runs = runs,
+@@ -1077,6 +1088,22 @@ pub const Layers = struct {
+         if (limit != 0) for (update.runs) |pixels| {
+             if (pixels.width > limit or pixels.height > limit) return false;
+         };
++        var panes: ?[2]Pane = null;
++        if (update.size >= @sizeOf(PaneUpdate)) {
++            const pair: *const PaneUpdate = @ptrCast(update);
++            if (pair.count != 0) {
++                if (pair.count != 2 or update.origin_x != 0 or update.origin_y != 0 or
++                    update.dx != 0 or update.dy != 0 or update.clip.w != l.w or update.clip.h != l.h) return false;
++                for (pair.panes) |p| {
++                    if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y) or
++                        @abs(p.x) > @as(f32, @floatFromInt(l.w)) or @abs(p.y) > @as(f32, @floatFromInt(l.h))) return false;
++                }
++                if (update.kind == FeedbackUpdate.promote) {
++                    for (update.runs[1..]) |pixels| if (pixels.width != l.w or pixels.height != l.h) return false;
++                } else if (update.kind != FeedbackUpdate.pose) return false;
++                panes = pair.panes;
++            }
++        }
+         switch (update.kind) {
+             FeedbackUpdate.promote => {
+                 if (update.nrects != 0) return false;
+@@ -1092,15 +1119,16 @@ pub const Layers = struct {
+                 l.dropFeedback();
+                 l.dropLoops();
+                 l.feedback = scene;
++                l.feedback.?.panes = panes;
+                 self.stamp = stamp;
+             },
+             FeedbackUpdate.pose, FeedbackUpdate.tiles, FeedbackUpdate.patch_runs => {
+                 const scene = if (l.feedback) |*current| current else return false;
+-                if (scene.rejected or !scene.matches(update)) return false;
++                if (scene.rejected or !scene.matches(update) or (scene.panes == null) != (panes == null)) return false;
+                 if (update.kind == FeedbackUpdate.pose) {
+                     if (update.nrects != 0) return false;
+                     for (update.runs) |pixels| if (!pixels.empty()) return false;
+-                    if (update.sequence == scene.sequence) return update.dx == scene.dx and update.dy == scene.dy;
++                    if (update.sequence == scene.sequence) return update.dx == scene.dx and update.dy == scene.dy and std.meta.eql(panes, scene.panes);
+                     if (scene.runs[1]) |*moving| {
+                         if (!FeedbackScene.covers(update, moving.w, moving.h)) return false;
+                     }
+@@ -1122,6 +1150,7 @@ pub const Layers = struct {
+                     scene.content_kind = update.kind;
+                     self.stamp = stamp;
+                 }
++                scene.panes = panes;
+                 scene.sequence = update.sequence;
+                 scene.dx = update.dx;
+                 scene.dy = update.dy;
+@@ -2010,3 +2039,54 @@ test "feedback promotion leaves the previous group installed when backing alloca
+     update.generation = 4;
+     try std.testing.expect(ls.feedback("s", &update));
+ }
++
++test "feedback pane poses retain both images and reject malformed changes" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    const flat: [32]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("pair", 7, 4, 2, &flat);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    var pair: PaneUpdate = .{
++        .patch = .{ .changed_runs = 0, .base = .{
++            .size = @sizeOf(PaneUpdate),
++            .kind = FeedbackUpdate.promote,
++            .generation = 1,
++            .sequence = 1,
++            .clip = .{ .x = 0, .y = 0, .w = 4, .h = 2 },
++            .origin_x = 0,
++            .origin_y = 0,
++            .dx = 0,
++            .dy = 0,
++            .runs = @splat(.{ .width = 4, .height = 2, .rgba = &flat }),
++        } },
++        .count = 2,
++        .panes = .{ .{ .x = 0, .y = 1 }, .{ .x = 0, .y = -1 } },
++    };
++    const u = &pair.patch.base;
++    try std.testing.expect(ls.feedback("pair", u));
++    const first = ls.takePresentation(7, null, &changed).feedback;
++    defer first.release();
++    u.kind = FeedbackUpdate.pose;
++    u.sequence += 1;
++    u.runs = @splat(.{});
++    pair.panes[0].y = 0.25;
++    pair.panes[1].y = -1.75;
++    try std.testing.expect(ls.feedback("pair", u));
++    const next = ls.takePresentation(7, null, &changed).feedback;
++    defer next.release();
++    try std.testing.expectEqualDeep(pair.panes, next.panes.?);
++    for (first.runs, next.runs) |a, b| try std.testing.expect(a.?.buffer == b.?.buffer);
++    pair.panes[0].y = 1;
++    try std.testing.expect(!ls.feedback("pair", u));
++    u.sequence += 1;
++    pair.count = 0;
++    try std.testing.expect(!ls.feedback("pair", u));
++    pair.count = 2;
++    pair.panes[0].y = std.math.nan(f32);
++    try std.testing.expect(!ls.feedback("pair", u));
++}
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index b17b78de..fa67c07f 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -2758,7 +2758,9 @@ pub const Hotty = struct {
+                         .linkage = .weak,
+                     });
+                     if (register) |set| {
+-                        if (set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
++                        const panes = std.posix.system.getenv("HOTTY_PANE_LAYERS");
++                        const paired = panes == null or !std.mem.eql(u8, std.mem.span(panes.?), "0");
++                        if ((paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
+                     }
+                 }
+             }

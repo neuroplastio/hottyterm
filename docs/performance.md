@@ -18,11 +18,10 @@ refresh intervals. Track first movement, steady motion and settling
 separately. A GTK snapshot counts work submitted by the host. Only
 presentation feedback or a display recording can confirm what was shown.
 
-The desktop swipe currently moves two panes by sending HTML deltas.
-Blitz paints the overlay on the CPU. The terminal can use GL to show it
-and still pay for painting and copying the pixels on every move. A 0.13
-motion stage is a separate path with host-local timing and CPU composition.
-Measure both before attributing a slow swipe to the stage.
+The desktop swipe moves two panes by sending HTML deltas. GTK can reuse
+textures for a pair of sliding panes. Resizing and reflow still need CPU
+painting. A 0.13 motion stage uses a separate path with host-local timing
+and CPU composition.
 
 ### Order of work
 
@@ -37,7 +36,8 @@ Measure both before attributing a slow swipe to the stage.
    apply deltas in order and paint the latest pose when timing permits. Keep
    start, release, cancellation, final state and replies. Verify a reversal
    through zero, a hold and a single commit on release.
-3. **Move translation to the GPU.** Extend the existing retained feedback
+3. **Move translation to the GPU** (patch 0056 for GTK translations).
+   Extend the existing retained feedback
    layers to two independently moving panes. Cache their pixels once, then
    send fractional transforms, clips, opacity and stacking order to the
    presenter. Start with simple clipped translations in GTK. Compare with
@@ -59,6 +59,98 @@ copied, per-thread counters, display rate, scale and load. Include 1× and
 2×, horizontal and vertical reversals, small dashboard updates and a busy
 terminal behind the overlay. Keep a fallback or revert the individual
 patch if it changes pixels, drops gesture boundaries or regresses cadence.
+
+### Retained pane textures on GTK
+
+Patch 0056 asks hotty-blitz for version 3 of its feedback presenter.
+Version 2 and version 1 remain available. Set `HOTTY_PANE_LAYERS=0`
+before launching a new process to compare with the flat path.
+
+Two style changes can move adjacent, clipped siblings the size of their
+surface. Blitz resolves the document, records both panes at the origin
+and restores their actual positions for hit testing. It verifies the
+paint order and compares the commands with the previous frame. GTK
+receives a background and two textures on promotion. Subsequent poses
+carry two absolute offsets in device pixels. The placement clips all
+three textures. At 646×1320 the initial three RGBA8 images cost 10.23 MB.
+Blitz limits the three images together to 128 MiB before allocation.
+The presenter also checks its store and device limits.
+
+Changing content or geometry, a shared effect, an extra foreground
+element or a rejected pose returns to a full frame. In particular,
+entering a level can resize the panes and move the controls. That case
+still paints on the CPU. The application still sends the deltas.
+Camera zoom, stage composition and native cell snapshots are separate.
+
+#### Measurements on 2026-12-20
+
+Compared the published `8c37bee` with 0056 in three alternating pairs
+on headless Wayland at 2400×1500, scale 2, nominally 60 Hz. Replayed
+the same 646×1320 child transition for three seconds per input rate per
+run, after promotion. Times are pooled p50 / p95 in ms. Render times
+exclude calls shorter than 50 µs. A GTK presentation can repeat a pose.
+
+| Updates/s | Build | Deltas | CPU paints | Layer store copies | Host render | GTK presentation interval |
+| ---: | --- | ---: | ---: | ---: | --- | --- |
+| 60 | 8c37bee | 540 | 535 | 1.79 GB | 2.48 / 10.12 | 16.29 / 32.45 |
+| 60 | 0056 | 540 | 0 | 0 | 0.90 / 2.01 | 16.05 / 16.12 |
+| 120 | 8c37bee | 1,080 | 651 | 2.02 GB | 2.31 / 18.84 | 16.25 / 33.16 |
+| 120 | 0056 | 1,080 | 0 | 0 | 0.67 / 1.45 | 16.04 / 16.11 |
+
+No texture uploads during steady movement. The previous path could use
+Wayland shared memory, so its cost appears under copies. Load varied
+during replay. Each of 30 held screenshot comparisons differed by at
+most one level per 8-bit channel, including the final frame after a
+burst. The query after the burst got its reply in all runs. The new
+terminal with the previous library and the previous terminal with
+the new library both reproduced all ten flat screenshots exactly.
+Moving one quarter of a device pixel at a time through two pixels
+produced nine distinct frames. Returning to the first and third
+positions reproduced each image exactly.
+
+A live pinned split with two children passed reversal through zero,
+pause, cancellation, merged stop and single visit checks at 1× and 2×.
+For the vertical reversal at 2×, host render time fell from 2.68 / 3.80
+to 0.60 / 3.41 ms. GTK presentation intervals were 16.39 / 16.52 and
+16.20 / 16.33 ms. The initial document still painted once. This test
+shows more time available per frame on a display already near 60 Hz.
+
+During a separate 120 Hz stress test the machine was also building
+the Rust workspace. With 360 deltas in three seconds and 35 lines of
+colored terminal text changing behind the panes at each step, the
+previous build painted 306 frames and copied 839 MB into the store.
+The candidate emitted 359 poses and GTK recorded 334 pose draws, with
+no new pane paints, copies or uploads. The p95 interval between those
+draws was 16.19 ms. At 120 Hz the budget is 8.33 ms, so the test still
+missed refreshes. Draws count submitted work. We did not measure
+distinct displayed frames on a physical monitor.
+
+Repeating the busy test after the Rust build finished, the pinned GTK
+build submitted 359 pose draws for 360 updates, with p50 / p95 draw
+intervals of 8.01 / 8.42 ms. Host render time fell from 2.38 / 2.85
+to 0.51 / 0.82 ms and pane copies from 1.23 GB to zero. With the
+underlying grid idle it submitted all 360 poses at 8.03 / 8.19 ms.
+
+For CPU cost use the public two-pane overlay benchmark, with paths to
+both builds and the Hotty checkouts as below.
+
+```sh
+PERF_EXAMPLE=overlay OVERLAY_WIRE=plain OVERLAY_HZ=120 \
+    PERF_WARMUP=2 PERF_SECS=6 scripts/perf.sh 3 \
+    base=/path/to/8c37bee/zig-out new=/path/to/0056/zig-out
+```
+
+Over three alternating pairs the six-second instruction count fell
+from 12.03–14.88 billion to 3.22–3.27 billion, down 77% by the means.
+Load was 4.26–4.46 in the first two pairs and 11.84–13.46 in the third.
+In the first pair the busiest paint thread and raster workers together
+went from 7,229 to 147 million instructions. GTK rose from 202 to 237
+million and the renderer from 50 to 76 million.
+
+A separate dashboard control used two alternating pairs of five-second
+runs. Instruction counts were 1.87–1.94 billion before and 1.77–1.82
+billion after. Load ranged from 27.93 to 34.80, and CPU time varied
+from 0.55 to 0.76 s across the four runs.
 
 ### Burst scheduling, 2026-12-20
 
