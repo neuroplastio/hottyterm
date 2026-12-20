@@ -72,6 +72,11 @@ back above threshold sends no press. PLX checks the origin against the
 work area before opening the overview. The swipe zones do not define
 that area.
 
+Once the overview is open its Hotty target receives scrolling. GTK can
+merge the last movement into the stop. When the target takes it, the
+host consumes the combined event so the terminal does not also emit SGR
+wheel steps. A plain terminal outside the target still scrolls normally.
+
 ## Check a build
 
 Create two children, return to their parent, then press `Ctrl+b w c` and
