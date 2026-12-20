@@ -75,7 +75,10 @@ that area.
 Once the overview is open its Hotty target receives scrolling. GTK can
 merge the last movement into the stop. When the target takes it, the
 host consumes the combined event so the terminal does not also emit SGR
-wheel steps. A plain terminal outside the target still scrolls normally.
+wheel steps. If the entire gesture arrives in a single event, the host
+hit-tests the current target and delivers the movement once, even
+immediately after a touchscreen gesture. A plain terminal outside the
+target still scrolls normally.
 
 ## Check a build
 

@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 21:57:35 +0100
+Subject: [PATCH 55/55] hottyterm: route one-event scrolls on GTK
+
+A scroll that arrives as a single stop still needs its own hit test. No added lines in upstream files.
+---
+ src/termio/hotty.zig | 44 +++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 5bae79d6..b17b78de 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -5799,9 +5799,10 @@ const PodsNav = struct {
+ 
+     fn scroll(self: *PodsNav, hs: *Hotty, s: *Surface, px: f64, py: f64, dx: f64, dy: f64, stop: bool, mods: u32) bool {
+         if (self.pad == .idle) {
+-            if (stop) return false;
+-            if (self.len == 0) return false;
+-            self.pad = .pass;
++            if (self.len == 0 or (stop and dx == 0 and dy == 0)) return false;
++            // A whole gesture can arrive in a single nonempty stop.
++            // If we pass it on, there is no later stop to clear .pass.
++            self.pad = if (stop) .idle else .pass;
+             if (self.track != null or mods != 0 or !podsEnabled(s, hs)) return false;
+             const origin = self.find(hs, &s.io.terminal, px, py) orelse return false;
+             if (hs.hit(&s.io.terminal, px, py) != null) return false;
+@@ -6106,17 +6107,21 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+         const hs = &s.io.terminal_stream.handler.hotty;
+         navigation = precise and hs.pods_nav.scroll(hs, s, tp.x, tp.y, dx * k, dy * k, stop, mods);
+         if (navigation) break :took true;
+-        const sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
++        const single = precise and stop and hs.swipe == null;
++        var sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
+             .kind = .mouse,
+             .dx = dx,
+             .dy = dy * m.discrete,
+             .unit = .lines,
+             .mods = mods,
+         };
++        const end = if (single) splitGtkStop(&sc) else null;
+         const took = hs.wheel(&s.io.terminal, tp.x, tp.y, sc);
++        const layer = hs.wheel_layer;
++        if (end) |last| _ = hs.wheel(&s.io.terminal, tp.x, tp.y, last);
+         // A retained group wakes GTK from afterPaint. A fallback that
+         // changes the terminal image still requests its draw when published.
+-        drew = hs.drew or (took and !hs.wheel_layer);
++        drew = hs.drew or (took and !layer);
+         hs.drew = false;
+         break :took took;
+     };
+@@ -6124,6 +6129,35 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+     return consumeGtkScroll(navigation, took, stop, dx, dy);
+ }
+ 
++// When GDK merged the whole gesture into one event, Blitz needs a begin
++// to hit-test instead of reusing the previous route. Put the movement
++// on that begin and close the gesture with an empty end.
++fn splitGtkStop(step: *Scroll) ?Scroll {
++    if (step.dx == 0 and step.dy == 0) return null;
++    var end = step.*;
++    step.phase = .begin;
++    end.dx = 0;
++    end.dy = 0;
++    return end;
++}
++
++test "GTK merged scroll with no preceding movement starts a fresh route" {
++    var hs: Hotty = .{ .alloc = std.testing.allocator };
++    hs.css_scale = 2;
++    var step = hs.swipeScroll(5, 6, -8, true, 4);
++    const end = splitGtkStop(&step).?;
++    try std.testing.expectEqual(ScrollPhase.begin, step.phase);
++    try std.testing.expectEqual(ScrollPhase.end, end.phase);
++    try std.testing.expectEqual(3, step.dx);
++    try std.testing.expectEqual(-4, step.dy);
++    try std.testing.expectEqual(4, end.mods);
++    try std.testing.expectEqual(0, end.dx);
++    try std.testing.expectEqual(0, end.dy);
++    try std.testing.expect(hs.swipe == null);
++    var empty = hs.swipeScroll(6, 0, 0, true, 0);
++    try std.testing.expect(splitGtkStop(&empty) == null);
++}
++
+ // Let an empty stop end the GTK controllers' own scroll. A stop with
+ // movement already taken by a Hotty target would replay that movement
+ // as SGR wheel steps in the terminal. A captured PLX swipe owns even
