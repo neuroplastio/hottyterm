@@ -69,9 +69,9 @@ carry it and whether Ghostty might want it; neuroplast.io/modding lists them.
 | | |
 | --- | --- |
 | upstream | `ghostty-org/ghostty` at `90c60853` (2026-12-10, `main`; the app is "1.4.1-dev"; Zig 0.17) |
-| patches | 50, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
-| new code | `src/termio/hotty.zig`, 6609 lines: all of the hotty logic; the compositor layers' store and their Metal half, 2545 lines in `src/renderer/`; their GTK half, with the native cells, 2352 in `src/apprt/gtk/`; the headless `+shot`, 1871 |
-| upstream files touched | 61 files, 3735 lines added and 768 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
+| patches | 53, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
+| new code | `src/termio/hotty.zig` and `hotty_ready.zig` contain 7342 lines. The compositor layers use 2598 lines in `src/renderer/` and 2355 in `src/apprt/gtk/`. The headless `+shot` uses 1871. |
+| upstream files touched | 61 files, 3740 lines added and 768 removed for hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
 | branding | generated on top from [`brand/`](brand/) (below), never kept as a patch |
 
 The hooks:
@@ -154,6 +154,9 @@ The hooks:
   that the terminal lacks them, and everything else works as before.
   hotty-blitz's [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
   has how it is built and what it costs.
+- **[PLX desktop gestures](docs/plx-navigation.md)** on GTK let a client
+  register swipe zones over ordinary cells, follow reversals until lift
+  and open the overview with a pinch. This extension uses OSC 7280.
 - **Local feedback**
   ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
   on a paced surface hotty-blitz moves what is dragged, pinched or scrolled

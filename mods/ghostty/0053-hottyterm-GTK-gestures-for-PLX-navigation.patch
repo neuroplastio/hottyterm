@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 21:27:07 +0100
+Subject: [PATCH 53/53] hottyterm: GTK gestures for PLX navigation
+
+Use registered PLX zones on the alternate screen. Report reversible movement and consume the final scroll delta exactly once. Preserve ordinary-cell pinch and touch-area divider input. Five added lines in upstream files.
+---
+ src/Surface.zig                 |   1 +
+ src/apprt/gtk/class/surface.zig |   5 +-
+ src/termio/hotty.zig            | 340 +++++++++++++++++++++++++++++++-
+ 3 files changed, 338 insertions(+), 8 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index cea65255..aa99e98b 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -3581,6 +3581,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
+     // If our focus state is unchanged we do nothing else.
+     if (self.focused == focused) return;
+     self.focused = focused;
++    if (!focused) hotty.cancelPodsNav(self);
+ 
+     // Notify our render thread of the new state
+     _ = self.renderer_thread.mailbox.push(global.io(), .{
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 6078752c..e45fe160 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3020,7 +3020,10 @@ pub const Surface = extern struct {
+         const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
+         if (gesture.as(gtk.GestureSingle).getCurrentSequence() == null) {
+             priv.mouse_buttons.press(button);
+-        } else if (priv.touch_hotty) return;
++        } else if (priv.core_surface) |core_surface| {
++            priv.touch_hotty = hotty.touchOwned(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence());
++            if (priv.touch_hotty) return;
++        }
+         if (priv.core_surface) |core_surface| {
+             if (button == .left) hotty.surfaceClickCount(core_surface, n_press);
+         }
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 1d344e5f..667c783a 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1141,6 +1141,11 @@ const Finger = struct {
+     panned: bool = false,
+     /// It lifted, or the platform cancelled it.
+     gone: bool = false,
++    pods_start: ?apprt.CursorPos = null,
++    pods_pos: apprt.CursorPos = undefined,
++    pods_multi: bool = false,
++    pods_moved: bool = false,
++    pods_nav: bool = false,
+ };
+ 
+ /// A finger's move that came while a paint had the host (`pending_moves`).
+@@ -1296,6 +1301,9 @@ pub const Hotty = struct {
+     pinch_angle: f64 = 0,
+     /// The scale of GDK's last pinch event before its end (`gtkPinch`).
+     gtk_pinch_scale: f64 = 1,
++    pods_pad: ?apprt.CursorPos = null,
++    pods_pair: ?PodsPair = null,
++    pods_nav: PodsNav = .{},
+     /// AppKit's magnify and rotate gestures under way, which hotty-blitz
+     /// hears as one pinch (`appKitGesture`), and its scale since the begin.
+     mac_magnify: bool = false,
+@@ -1648,6 +1656,10 @@ pub const Hotty = struct {
+         if (now == self.screen) return;
+         if (self.screen == .alternate) self.taken[1] = 0;
+         self.screen = now;
++        if (self.pods_nav.len != 0) {
++            self.pods_nav.register(self, "");
++            self.sendReplies();
++        }
+         if (self.hostReady()) |h| {
+             hotty_host_set_screen(h, now == .alternate);
+             setScrollModes(h, t);
+@@ -1944,10 +1956,17 @@ pub const Hotty = struct {
+         return p;
+     }
+ 
+-    /// The stream handler's `osc_unknown` action: OSC 7279 is ours, and the
+-    /// rest stays ignored as upstream ignores it. `handler` is the
++    /// Handle Hotty OSC 7279 and GTK's PLX navigation registration.
++    /// Ignore other unknown OSCs as upstream does. `handler` is the
+     /// StreamHandler (anytype, because it imports this file).
+     pub fn osc(self: *Hotty, handler: anytype, value: terminal.osc.Command.Unknown) !void {
++        if (apprt.runtime == apprt.gtk and std.mem.startsWith(u8, value.content, PodsNav.prefix)) {
++            if (!value.truncated and handler.terminal.screens.active_key == .alternate) {
++                self.pods_nav.register(self, value.content[PodsNav.prefix.len..]);
++                try self.sendTaken(handler);
++            }
++            return;
++        }
+         if (!std.mem.startsWith(u8, value.content, osc_prefix)) return;
+         const t0 = trace.now();
+         defer trace.spanN("term.osc", t0, value.content.len);
+@@ -1999,6 +2018,10 @@ pub const Hotty = struct {
+     /// already cleared the image storage, but a paint that ended while this
+     /// waited for the host may have placed again: those images go too.
+     pub fn reset(self: *Hotty) void {
++        if (self.pods_nav.len != 0) {
++            self.pods_nav.register(self, "");
++            self.sendReplies();
++        }
+         const h = self.hostReady() orelse return;
+         hotty_host_reset(h, null);
+         const t = self.streamHandler().terminal;
+@@ -2681,6 +2704,7 @@ pub const Hotty = struct {
+     /// the new size, crisp, and replaces its pixels in place, on the paint
+     /// thread, the renderer held until they are in.
+     pub fn resized(self: *Hotty, t: *terminal.Terminal) void {
++        self.pods_nav.cancel(self);
+         const h = self.hostReady() orelse return;
+         const cfg = self.config(t);
+         hotty_host_configure(h, &cfg);
+@@ -4196,7 +4220,7 @@ pub const Hotty = struct {
+     /// apprt hands Surface.scrollCallback next as the finger's pan.
+     fn pans(self: *Hotty, seq: usize) bool {
+         const f = self.fingerOf(seq) orelse return true;
+-        if (f.gone or !f.last.scrolls()) return false;
++        if (f.gone or f.pods_nav or !f.last.scrolls()) return false;
+         self.pan = if (f.panned) .update else .begin;
+         f.panned = true;
+         return true;
+@@ -5614,8 +5638,17 @@ pub fn surfaceTouch(s: *Surface, seq: usize, phase: TouchPhase, pos: apprt.Curso
+             break :r .cells;
+         }
+         const reports = s.config.mouse_reporting and s.io.terminal.flags.mouse_event != .none;
++        // Captured ordinary-cell moves have no Blitz target. Avoid
++        // synchronizing the gesture stream with every in-flight paint.
++        if (phase == .move) if (hs.fingerOf(seq)) |f| {
++            if (f.pods_nav and !f.gone) {
++                podsTouch(s, hs, seq, phase, pos, mods);
++                break :r .cells;
++            }
++        };
+         const r = hs.finger(&s.io.terminal, seq, phase, tp.x, tp.y, hostMods(mods), reports);
+         touchMouse(s, hs);
++        podsTouch(s, hs, seq, phase, pos, mods);
+         drew = hs.drew;
+         hs.drew = false;
+         break :r r;
+@@ -5626,7 +5659,8 @@ pub fn surfaceTouch(s: *Surface, seq: usize, phase: TouchPhase, pos: apprt.Curso
+ 
+ /// Whether finger `seq` (GDK's event sequence) began over a surface or in
+ /// an area of the program's, which has its taps: the apprt's gestures ask,
+-/// after the finger's touch reached `surfaceTouch`.
++/// after the finger's touch reached `surfaceTouch`. GTK's capture-phase
++/// drag can run first, so check again when the press bubbles up.
+ pub fn touchOwned(s: *Surface, seq: ?*anyopaque) bool {
+     lockState(s, @src());
+     defer s.renderer_state.mutex.unlock(global.io());
+@@ -5655,6 +5689,278 @@ pub fn touchPanEnd(s: *Surface, seq: ?*anyopaque) void {
+     hs.endPan(h, f);
+ }
+ 
++// GTK extension for PLX desktop navigation, separate from Hotty 0.13.
++// Registration opts in for this alternate screen. The terminal process
++// need not inherit any environment variables from the application.
++const PodsNav = struct {
++    const prefix = "7280;plx-nav;1;zones";
++    const Zone = struct { c: u16, r: u16, w: u16, h: u16 };
++    const Origin = struct { c: u16, r: u16 };
++    const NavDevice = enum { pad, touch };
++    const Track = struct {
++        origin: Origin,
++        device: NavDevice,
++        seq: usize = 0,
++        started: bool = false,
++        dx: f64 = 0,
++        dy: f64 = 0,
++        x: i32 = 0,
++        y: i32 = 0,
++
++        fn emit(self: *Track, hs: *Hotty, phase: []const u8) void {
++            var buf: [128]u8 = undefined;
++            const msg = std.fmt.bufPrint(&buf, "\x1b]7280;plx-nav;1;swipe;{s};{s};{d};{d};{d};{d}\x1b\\", .{
++                @tagName(self.device), phase, self.origin.c, self.origin.r, self.x, self.y,
++            }) catch return;
++            Hotty.onReply(hs, msg.ptr, msg.len);
++        }
++
++        fn update(self: *Track, hs: *Hotty, dx: f64, dy: f64) void {
++            if (!std.math.isFinite(dx) or !std.math.isFinite(dy)) return;
++            self.dx = std.math.clamp(dx, -1e8, 1e8);
++            self.dy = std.math.clamp(dy, -1e8, 1e8);
++            if (!self.started) {
++                if (self.device == .touch and dx * dx + dy * dy < 36) return;
++                self.started = true;
++                self.emit(hs, "start");
++            }
++            const x: i32 = @intFromFloat(@round(self.dx));
++            const y: i32 = @intFromFloat(@round(self.dy));
++            if (self.x == x and self.y == y) return;
++            self.x = x;
++            self.y = y;
++            self.emit(hs, "update");
++        }
++    };
++    zones: [64]Zone = undefined,
++    len: usize = 0,
++    track: ?Track = null,
++    // Preserve ownership until a physical stop, even during a long
++    // pause, over a different rectangle, or after explicit cancellation.
++    pad: enum { idle, pass, owned, drain } = .idle,
++
++    fn finish(self: *PodsNav, hs: *Hotty, cancelled: bool) void {
++        const tr = if (self.track) |*v| v else return;
++        if (tr.started) tr.emit(hs, if (cancelled) "cancel" else "end");
++        if (tr.device == .pad) self.pad = if (cancelled) .drain else .idle;
++        if (cancelled and tr.device == .touch) {
++            if (hs.fingerOf(tr.seq)) |f| f.pods_moved = true;
++        }
++        self.track = null;
++    }
++
++    fn cancel(self: *PodsNav, hs: *Hotty) void {
++        self.finish(hs, true);
++        hs.pods_pad = null;
++        hs.pods_pair = null;
++        for (hs.fingers[0..hs.nfingers]) |*f| f.pods_start = null;
++    }
++
++    fn register(self: *PodsNav, hs: *Hotty, body: []const u8) void {
++        if (body.len == 0) {
++            self.len = 0;
++            self.cancel(hs);
++            return;
++        }
++        if (body[0] != ';') return;
++        var zones: [64]Zone = undefined;
++        var n: usize = 0;
++        var rects = std.mem.splitScalar(u8, body[1..], ';');
++        while (rects.next()) |rect| {
++            if (n == zones.len) return;
++            var fields = std.mem.splitScalar(u8, rect, ',');
++            var z: Zone = undefined;
++            inline for (.{ "c", "r", "w", "h" }) |key| {
++                const field = fields.next() orelse return;
++                if (field.len == 0 or field.len > 5) return;
++                for (field) |digit| if (!std.ascii.isDigit(digit)) return;
++                @field(z, key) = std.fmt.parseInt(u16, field, 10) catch return;
++            }
++            if (z.w == 0 or z.h == 0 or fields.next() != null) return;
++            zones[n] = z;
++            n += 1;
++        }
++        @memcpy(self.zones[0..n], zones[0..n]);
++        self.len = n;
++    }
++
++    fn find(self: *PodsNav, hs: *Hotty, t: *terminal.Terminal, px: f64, py: f64) ?Origin {
++        if (self.len == 0 or hs.cell_w == 0 or hs.cell_h == 0 or
++            !(px >= 0 and py >= 0 and px < @as(f64, @floatFromInt(t.width_px)) and py < @as(f64, @floatFromInt(t.height_px)))) return null;
++        const c: u32 = @intFromFloat(px / @as(f64, @floatFromInt(hs.cell_w)));
++        const r: u32 = @intFromFloat(py / @as(f64, @floatFromInt(hs.cell_h)));
++        if (c >= t.cols or r >= t.rows) return null;
++        for (self.zones[0..self.len]) |z| {
++            if (c >= z.c and c - z.c < z.w and r >= z.r and r - z.r < z.h)
++                return .{ .c = @intCast(c), .r = @intCast(r) };
++        }
++        return null;
++    }
++
++    fn scroll(self: *PodsNav, hs: *Hotty, s: *Surface, px: f64, py: f64, dx: f64, dy: f64, stop: bool, mods: u32) bool {
++        if (self.pad == .idle) {
++            if (stop) return false;
++            if (self.len == 0) return false;
++            self.pad = .pass;
++            if (self.track != null or mods != 0 or !podsEnabled(s, hs)) return false;
++            const origin = self.find(hs, &s.io.terminal, px, py) orelse return false;
++            if (hs.hit(&s.io.terminal, px, py) != null) return false;
++            self.pad = .owned;
++            self.track = .{ .origin = origin, .device = .pad };
++        }
++        if (self.pad == .pass) {
++            if (stop) self.pad = .idle;
++            return false;
++        }
++        if (self.pad == .owned) {
++            if (mods != 0 or !podsEnabled(s, hs)) {
++                self.finish(hs, true);
++            } else {
++                const tr = &self.track.?;
++                if (dx != 0 or dy != 0) tr.update(hs, tr.dx - dx / hs.css_scale, tr.dy - dy / hs.css_scale);
++                if (stop) self.finish(hs, false);
++            }
++        }
++        if (stop) self.pad = .idle;
++        return true;
++    }
++};
++
++test "PLX navigation accepts only whole valid zone lists" {
++    var hs: Hotty = .{ .alloc = std.testing.allocator };
++    const nav = &hs.pods_nav;
++    try std.testing.expectEqual(0, nav.len);
++    nav.register(&hs, ";3,4,5,6;7,8,1,1");
++    const too_many: [65][8]u8 = @splat(";1,1,1,1".*);
++    for ([_][]const u8{ ";0,0,1,1;5,2,0,3", ";65536,1,1,1", ";1,1,1", ";1,1,1,1,", std.mem.asBytes(&too_many) }) |bad| {
++        nav.register(&hs, bad);
++        try std.testing.expectEqual(2, nav.len);
++        try std.testing.expectEqual(3, nav.zones[0].c);
++    }
++    nav.register(&hs, "");
++    try std.testing.expectEqual(0, nav.len);
++}
++
++test "PLX navigation touch crosses zero then cancels once" {
++    var hs: Hotty = .{ .alloc = std.testing.allocator };
++    defer hs.replies.deinit(hs.alloc);
++    const nav = &hs.pods_nav;
++    nav.register(&hs, ";3,4,5,6");
++    nav.track = .{ .device = .touch, .origin = .{ .c = 3, .r = 4 } };
++    nav.track.?.update(&hs, -5, 0);
++    try std.testing.expectEqual(0, hs.replies.items.len);
++    nav.track.?.update(&hs, -9, 0);
++    nav.track.?.update(&hs, 2, 1);
++    nav.register(&hs, "");
++    nav.finish(&hs, false);
++    const p = "\x1b]7280;plx-nav;1;swipe;touch;";
++    try std.testing.expectEqualStrings(p ++ "start;3;4;0;0\x1b\\" ++
++        p ++ "update;3;4;-9;0\x1b\\" ++ p ++ "update;3;4;2;1\x1b\\" ++
++        p ++ "cancel;3;4;2;1\x1b\\", hs.replies.items);
++}
++
++pub fn cancelPodsNav(s: *Surface) void {
++    if (comptime apprt.runtime != apprt.gtk) return;
++    lockState(s, @src());
++    const hs = &s.io.terminal_stream.handler.hotty;
++    const active = hs.pods_nav.track != null;
++    hs.pods_nav.cancel(hs);
++    s.renderer_state.mutex.unlock(global.io());
++    if (active) deliver(s, false);
++}
++
++const PodsPair = struct {
++    origin: apprt.CursorPos,
++    span: f64,
++};
++
++fn podsEnabled(s: *Surface, hs: *Hotty) bool {
++    const t = &s.io.terminal;
++    if (hs.host == null or hs.program_hold or !s.config.mouse_reporting or
++        t.screens.active_key != .alternate or !t.screens.active.viewportIsBottom() or
++        t.flags.mouse_format != .sgr or
++        (t.flags.mouse_event != .normal and t.flags.mouse_event != .button and t.flags.mouse_event != .any)) return false;
++    return hs.pods_nav.len != 0;
++}
++
++fn podsSpan(a: apprt.CursorPos, b: apprt.CursorPos) f64 {
++    const dx: f64 = a.x - b.x;
++    const dy: f64 = a.y - b.y;
++    return @sqrt(dx * dx + dy * dy);
++}
++
++fn podsTouch(s: *Surface, hs: *Hotty, seq: usize, phase: TouchPhase, pos: apprt.CursorPos, mods: input.Mods) void {
++    const f = hs.fingerOf(seq) orelse return;
++    if (hs.pods_nav.len == 0) return;
++    if (phase == .down) {
++        hs.pods_pair = null;
++        const nav = &hs.pods_nav;
++        const was_swiping = if (nav.track) |tr| tr.started and tr.device == .touch else false;
++        nav.finish(hs, true);
++        if (f.cells and !f.area and podsEnabled(s, hs)) {
++            f.pods_start = pos;
++            f.pods_pos = pos;
++            // Keep GTK from clicking on the first down of a pinch. A
++            // single tap is reported on lift. GTK still pans on motion.
++            f.owned = true;
++        }
++        if (hs.nfingers == 1 and f.pods_start != null and hostMods(mods) == 0) {
++            const tp = (rendererpkg.Coordinate{ .surface = .{ .x = pos.x, .y = pos.y } }).convert(.terminal, s.size).terminal;
++            if (nav.find(hs, &s.io.terminal, tp.x, tp.y)) |origin| {
++                f.pods_nav = true;
++                nav.track = .{ .origin = origin, .device = .touch, .seq = seq };
++            }
++        }
++        if (hs.nfingers != 2 or was_swiping) return;
++        const a = &hs.fingers[0];
++        if (a.gone or a.pods_start == null or f.pods_start == null or a.pods_multi) return;
++        const center: apprt.CursorPos = .{ .x = (a.pods_pos.x + pos.x) / 2, .y = (a.pods_pos.y + pos.y) / 2 };
++        const tp = (rendererpkg.Coordinate{ .surface = .{ .x = center.x, .y = center.y } }).convert(.terminal, s.size).terminal;
++        if (hs.hit(&s.io.terminal, tp.x, tp.y) != null) return;
++        a.pods_multi = true;
++        f.pods_multi = true;
++        a.last = .taken;
++        f.last = .taken;
++        hs.pods_pair = .{ .origin = center, .span = podsSpan(a.pods_pos, pos) };
++        return;
++    }
++    const start = f.pods_start orelse return;
++    if (f.pods_nav) {
++        const nav = &hs.pods_nav;
++        if (nav.track) |*tr| {
++            if (tr.device == .touch and tr.seq == seq) {
++                if (phase == .cancel or hostMods(mods) != 0 or !podsEnabled(s, hs)) {
++                    nav.finish(hs, true);
++                } else if (phase == .move) {
++                    tr.update(hs, (pos.x - start.x) / hs.css_scale, (pos.y - start.y) / hs.css_scale);
++                    if (tr.started) f.pods_moved = true;
++                } else if (phase == .up) nav.finish(hs, false);
++            }
++        }
++    }
++    if (phase == .move) {
++        f.pods_pos = pos;
++        // A scroll can return to the exact start. Once it crosses the
++        // tap threshold it cannot turn back into a click on lift.
++        if (podsSpan(start, pos) >= @as(f64, @floatFromInt(hs.cell_w))) f.pods_moved = true;
++        if (f.pods_multi) f.last = .taken;
++    }
++    if (phase != .up and phase != .cancel) return;
++    f.pods_start = null;
++    const pair = hs.pods_pair;
++    hs.pods_pair = null;
++    if (phase == .cancel or !podsEnabled(s, hs)) return;
++    if (pair) |p| {
++        // Wayland lift has no coordinates. Use the last two positions,
++        // once, at the first lift, even if the remaining finger moves.
++        if (hs.nfingers == 2 and podsSpan(hs.fingers[0].pods_pos, hs.fingers[1].pods_pos) < 0.86 * p.span)
++            s.mouseReport(.five, .press, .{ .ctrl = true }, p.origin);
++    } else if (hs.nfingers == 1 and !f.pods_multi and !f.pods_moved) {
++        s.mouseReport(.left, .press, mods, start);
++        s.mouseReport(.left, .release, mods, start);
++    }
++}
++
+ /// A GDK touch event, any finger's, before GTK's gestures see it: each
+ /// finger reaches the host by its sequence (`surfaceTouch`). The gestures
+ /// go on to scroll with what the host leaves to the terminal
+@@ -5667,7 +5973,8 @@ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("
+         .touch_cancel => .cancel,
+         else => return,
+     };
+-    const pos = gtkEventPos(event, render_widget) orelse return;
++    const pos = gtkEventPos(event, render_widget) orelse
++        if (phase == .cancel) apprt.CursorPos{ .x = 0, .y = 0 } else return;
+     const mods = @import("../apprt/gtk/key.zig").translateMods(event.getModifierState());
+     _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
+ }
+@@ -5725,6 +6032,20 @@ fn gtkPinch(s: *Surface, event: *@import("gdk").TouchpadEvent, render_widget: *@
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
+         p.scale = pinchScale(&hs.gtk_pinch_scale, phase, p.scale);
++        if (phase == 0) {
++            hs.pods_pad = null;
++            hs.pods_nav.finish(hs, true);
++            if (event.getNFingers() == 2 and podsEnabled(s, hs) and hs.hit(&s.io.terminal, tp.x, tp.y) == null) {
++                hs.pinch_len = 0;
++                hs.pods_pad = pos;
++            }
++        }
++        if (hs.pods_pad) |origin| {
++            if (phase >= 2) hs.pods_pad = null;
++            if (phase == 2 and p.scale < 0.86 and podsEnabled(s, hs))
++                s.mouseReport(.five, .press, .{ .ctrl = true }, origin);
++            break :took true;
++        }
+         const took = hs.pinch(&s.io.terminal, tp.x, tp.y, p, event.getPinchAngleDelta() * 180 / std.math.pi);
+         drew = hs.drew;
+         hs.drew = false;
+@@ -5778,10 +6099,13 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+     const m = s.config.mouse_scroll_multiplier;
+     const mods = hostMods(@import("../apprt/gtk/key.zig").translateMods(ev.getModifierState()));
+     var drew = false;
++    var navigation = false;
+     const took = took: {
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
+         const hs = &s.io.terminal_stream.handler.hotty;
++        navigation = precise and hs.pods_nav.scroll(hs, s, tp.x, tp.y, dx * k, dy * k, stop, mods);
++        if (navigation) break :took true;
+         const sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
+             .kind = .mouse,
+             .dx = dx,
+@@ -5797,8 +6121,10 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+         break :took took;
+     };
+     deliver(s, drew);
+-    // The stop goes on to the controllers, which end their own gesture.
+-    return took and !stop;
++    // GTK may merge the final delta with the stop. The controllers
++    // never saw a captured swipe, so also consume its stop. Otherwise
++    // they replay that last delta as a wheel after our end.
++    return navigation or (took and !stop);
+ }
+ 
+ /// A GDK pointer event's time and its pen's pressure.
