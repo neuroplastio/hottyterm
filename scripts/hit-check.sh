@@ -1,13 +1,13 @@
 #!/bin/sh
 # Run the unchanged hit vectors end to end on a private headless display.
-# A second argument of versions checks 0.8/0.7 negotiation instead.
+# A second argument of versions checks version negotiation instead.
 # Invoke under the brief's systemd resource cap, like the other checks.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 FORK="${HOTTYTERM_GHOSTTY:-$(dirname "$HERE")/ghostty}"
 : "${HOTTY_BLITZ_DIR:?set HOTTY_BLITZ_DIR}"
 : "${HOTTY_DIR:?set HOTTY_DIR}"
-OUT="${1:-$HOME/.cache/hotty-agent/0.8/hottyterm/hit}"
+OUT="${1:-$HOME/.cache/hotty-agent/0.13/hottyterm/hit}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"

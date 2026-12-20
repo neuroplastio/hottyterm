@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Fri, 11 Dec 2026 20:04:04 +0100
-Subject: [PATCH 48/48] font: update Nerd Fonts to 3.5.1
+Subject: [PATCH 48/50] font: update Nerd Fonts to 3.5.1
 
 Update the embedded Symbols Nerd Font from 3.4.0 to 3.5.1, taken from
 the Nerd Fonts v3.5.1 release (NerdFontsSymbolsOnly.tar.xz, sha256

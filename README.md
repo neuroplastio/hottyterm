@@ -69,9 +69,9 @@ carry it and whether Ghostty might want it; neuroplast.io/modding lists them.
 | | |
 | --- | --- |
 | upstream | `ghostty-org/ghostty` at `90c60853` (2026-12-10, `main`; the app is "1.4.1-dev"; Zig 0.17) |
-| patches | 34, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
-| new code | `src/termio/hotty.zig`, 5997 lines: all of the hotty logic; the compositor layers' store and their Metal half, 858 lines in `src/renderer/` |
-| upstream files touched | 44 files, 2230 lines added and 387 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
+| patches | 50, in [`mods/ghostty/`](mods/ghostty/), each with its `.md` |
+| new code | `src/termio/hotty.zig`, 6609 lines: all of the hotty logic; the compositor layers' store and their Metal half, 2545 lines in `src/renderer/`; their GTK half, with the native cells, 2352 in `src/apprt/gtk/`; the headless `+shot`, 1871 |
+| upstream files touched | 61 files, 3735 lines added and 768 removed: hooks, settings, the GTK touch gestures, the tab removal, the default font, and the generic patches (kitty region uploads, toasts) |
 | branding | generated on top from [`brand/`](brand/) (below), never kept as a patch |
 
 The hooks:
@@ -94,13 +94,13 @@ The hooks:
 - **The protocol is hotty-blitz's,** at the commit in
   [`hotty-blitz-ref`](hotty-blitz-ref), which a release's notes name too.
   hotty-blitz takes the hotty version's MAJOR.MINOR (gov P-5 rule 6): its
-  0.12.x speaks hotty 0.12 and 0.11 too (HOST.md §5 in hotty), and a program
-  talks to it with an SDK of 0.12.x, or of 0.11.x. Its capabilities name it
-  (`"host": "hotty-blitz"`, `"version": "0.12.0"`). A 0.11-only query gets
-  0.11; a query listing both gets 0.12; a 0.10 program gets `EVERSION` and
-  falls back to its cells. The 0.12 host adds local feedback (below); a 0.11
-  session has none of it. The surfaces' `pointer` and `hover` media features
-  follow the device in both.
+  0.13.x speaks hotty 0.13, 0.12 and 0.11 (HOST.md §5 in hotty), and a
+  program talks to it with an SDK of any of them. Its capabilities name it
+  (`"host": "hotty-blitz"`, `"version": "0.13.0"`). A query gets the newest
+  version it lists of the three; a 0.10 program gets `EVERSION` and falls
+  back to its cells. A 0.11 session has no local feedback (below), and only
+  a 0.13 one has motion stages. The surfaces' `pointer` and `hover` media features
+  follow the device in each.
 - **Native, not the polyfill.** A program sends hottyterm OSC 7279 and
   nothing else, and the linked hotty-blitz lays out and renders every
   surface. No kitty graphics crosses the pty: turning surfaces into kitty
@@ -145,6 +145,13 @@ The hooks:
   releases its events at once. How many rounds a surface keeps out is
   hotty-blitz's (HOST.md §6). `HOTTY_TRACE` stamps `blitz.pace.window`,
   `blitz.pace.answer` and `blitz.pace.flush`.
+- **Motion stages** (hotty 0.13, SPEC §5.6): a program prepares several
+  arrangements of its surfaces, and hotty-blitz shows the move between them
+  under the pointer, on its own clock. `HOTTY_MOTION=0` turns them off:
+  programs then hear that the terminal lacks them, and everything else works
+  as before. hotty-blitz's
+  [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
+  has how they are built and what they cost.
 - **Local feedback**
   ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
   on a paced surface hotty-blitz moves what is dragged, pinched or scrolled
@@ -541,8 +548,8 @@ commit's UTC date, then the short commit, e.g. `26.09.29-dev.1e81d70`. The tag i
 the version; the notes name the Ghostty and hotty-blitz commits the build used.
 The hotty version it speaks goes beside the name, never in it (gov P-5 rule 6):
 in the release's title and its notes' first line (`26.12.01-dev.1e81d70 — hotty
-0.12`), in `--version` and the About window (`hottyterm 26.12.01-dev.1e81d70 ·
-hotty 0.12 (hotty-blitz 0.12.0)`), and in the cask's and the AUR package's
+0.13`), in `--version` and the About window (`hottyterm 26.12.01-dev.1e81d70 ·
+hotty 0.13 (hotty-blitz 0.13.0)`), and in the cask's and the AUR package's
 descriptions. `scripts/versions.sh` says all of it from a hotty-blitz checkout. A
 docs-only push builds on Linux but makes no release; run the workflow by hand for
 one. A change in hotty-blitz reaches a release when `hotty-blitz-ref` moves to it,

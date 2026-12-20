@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 11:12:19 +0100
+Subject: [PATCH 49/50] hottyterm: hotty 0.13's motion stages
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A stage is placed at the top left of the alternate screen (SPEC §5.6), so
+hotty-blitz hears where the cursor is with each command. hotty-blitz
+moves the stage's views itself; its frames are layers like any other. The
+new field of the effects is hotty-blitz 0.13's, unused here.
+---
+ src/termio/hotty.zig | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index bf495eee..1efbfbee 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -670,6 +670,9 @@ pub const Effects = extern struct {
+     /// A program's which-key menu (SPEC §10.5): show the surface, cols×rows,
+     /// at the bottom right of the screen.
+     menu: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16) callconv(.c) void,
++    /// A cells surface placed at the cursor (SPEC §5.6): cols×rows, and
++    /// whether the cursor moves. Null: cells are not advertised.
++    cells: ?*const fn (?*anyopaque, [*:0]const u8, u16, u16, bool) callconv(.c) void = null,
+ };
+ 
+ pub const Rect = extern struct { x: u32, y: u32, w: u32, h: u32 };
+@@ -891,6 +894,9 @@ extern fn hotty_host_modifiers(h: *Host, mods: u32, fx: ?*const Effects) void;
+ extern fn hotty_host_cells_key(h: *Host, physical: ?[*]const u8, physical_len: usize, other: ?[*]const u8, other_len: usize) void;
+ extern fn hotty_host_set_scroll_modes(h: *Host, alt_screen: bool, mouse_tracking: bool) void;
+ extern fn hotty_host_set_screen(h: *Host, alt: bool) void;
++/// Where the cursor is as a command arrives: a motion stage is placed at
++/// the top left of the alternate screen (SPEC §5.6).
++extern fn hotty_host_set_cursor(h: *Host, col: u16, row: u16) void;
+ extern fn hotty_host_set_waker(h: *Host, wake: ?*const fn (?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void;
+ 
+ // --- wiring ------------------------------------------------------------------
+@@ -1867,6 +1873,8 @@ pub const Hotty = struct {
+         const h = self.ensureHost(t) orelse return;
+         // `a=edit` is the screen's the program is on now.
+         self.syncScreen(t);
++        const cursor = &t.screens.active.cursor;
++        hotty_host_set_cursor(h, @intCast(cursor.x), @intCast(cursor.y));
+         const fx = self.effects();
+         hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
+         self.apply(t);
