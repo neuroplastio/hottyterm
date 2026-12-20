@@ -1,0 +1,484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 23:53:01 +0100
+Subject: [PATCH 57/57] hottyterm: retain motion stage textures on GTK
+
+Negotiate v4 views with hotty-blitz. Share textures across poses and keep the frozen grid through a reversal. Reject unsupported frames and keep the existing software fallback. Adds zero lines to upstream files.
+---
+ src/apprt/gtk/hotty_gl_layers.zig | 110 +++++++++++++++-
+ src/renderer/hotty_layers.zig     | 212 +++++++++++++++++++++++++++++-
+ src/termio/hotty.zig              |   5 +-
+ 3 files changed, 322 insertions(+), 5 deletions(-)
+
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+index 78dd4055..6f98d6cc 100644
+--- a/src/apprt/gtk/hotty_gl_layers.zig
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -169,7 +169,7 @@ pub const Presenter = struct {
+         const sy = y - @as(f32, @floatFromInt(g.source_y)) * ky;
+         const identity = g.w == g.source_w and g.h == g.source_h;
+         if (feedback) |split| {
+-            self.appendFeedback(snap, split, g.image_id, sx, sy, kx, ky, identity);
++            self.appendFeedback(snap, split, g.image_id, sx, sy, kx, ky, identity, ox, oy, scale);
+         } else if (flat) |tex| {
+             if (self.layer_textures.getPtr(g.image_id)) |item| {
+                 if (item.flat.cells) |pose| self.appendCells(snap, pose, sx, sy, kx, ky, ox, oy, scale);
+@@ -238,6 +238,8 @@ pub const Presenter = struct {
+     const Install = enum { ready, busy, failed };
+ 
+     const FeedbackTextures = struct {
++        views: ?*hotty_layers.Views = null,
++        images: std.AutoHashMapUnmanaged(*hotty_layers.Buffer, ?*gdk.Texture) = .empty,
+         panes: ?[2]hotty_layers.Pane = null,
+         generation: u64,
+         sequence: u64 = 0,
+@@ -251,6 +253,12 @@ pub const Presenter = struct {
+         runs: [3]LayerTexture = @splat(.{}),
+ 
+         fn deinit(self: *FeedbackTextures) void {
++            var it = self.images.valueIterator();
++            while (it.next()) |image| if (image.*) |tex| {
++                tex.as(gobject.Object).unref();
++            };
++            self.images.deinit(std.heap.c_allocator);
++            if (self.views) |v| v.release();
+             for (&self.runs) |*run| run.deinit();
+         }
+ 
+@@ -608,7 +616,103 @@ pub const Presenter = struct {
+         }
+     }
+ 
++    /// Build the next scene completely before retiring the visible one.
++    /// Different views of the same immutable buffer share one GL texture.
++    fn installViews(self: *Presenter, cur: *LayerTextures, t: hotty_layers.FeedbackSnapshot, id: u32, views: *hotty_layers.Views) Install {
++        if (cur.feedback) |*old| if (old.generation == t.generation and old.complete == t.sequence) return .ready;
++        var next: FeedbackTextures = .{ .generation = t.generation };
++        var ok = false;
++        defer if (!ok) next.deinit();
++        const a = std.heap.c_allocator;
++        var it = views.sources.valueIterator();
++        var changed = false;
++        while (it.next()) |src| {
++            const entry = next.images.getOrPut(a, src.buffer) catch return .failed;
++            if (entry.found_existing) continue;
++            entry.value_ptr.* = null;
++            if (cur.feedback) |*old| {
++                if (old.images.get(src.buffer)) |image| {
++                    const tex = image.?;
++                    _ = tex.as(gobject.Object).ref();
++                    entry.value_ptr.* = tex;
++                    continue;
++                }
++            }
++            const ctx = self.layerGl() orelse return .failed;
++            var slot: LayerTexture = .{};
++            defer slot.deinit();
++            const full = [_]hotty_layers.Rect{.{ .x = 0, .y = 0, .w = src.w, .h = src.h }};
++            entry.value_ptr.* = glLayerTexture(ctx, &slot, .{
++                .buffer = src.buffer,
++                .w = src.w,
++                .h = src.h,
++                .version = src.revision,
++                .changed = &full,
++                .loops = null,
++            }, self.layer_gl_limit, .{
++                .frame = self.layerFrame(),
++                .image = id,
++                .generation = t.generation,
++                .sequence = t.sequence,
++                .run = 0,
++                .phase = .promote,
++            }) orelse return .failed;
++            changed = true;
++        }
++        next.setPose(t, if (changed) .promote else .pose);
++        next.complete = t.sequence;
++        views.retain();
++        next.views = views;
++        if (cur.feedback) |*old| old.deinit();
++        cur.feedback = next;
++        cur.flat.deinit();
++        ok = true;
++        return .ready;
++    }
++
++    fn component(n: u8) f32 {
++        return @as(f32, @floatFromInt(n)) / 255.0;
++    }
++
++    fn appendViews(self: *Presenter, snap: *gtk.Snapshot, split: *FeedbackTextures, views: *hotty_layers.Views, x: f32, y: f32, kx: f32, ky: f32, ox: f32, oy: f32, scale: f32) void {
++        const bg = views.ground;
++        // A route may switch from the frozen grid to a document at
++        // 65 percent, then reverse. Keep the original snapshot until
++        // the stage returns to live cells or drops its binding.
++        if (bg[3] != 0 and self.frozen != null) self.used_cells = true;
++        if (bg[3] != 0) snap.appendColor(&.{
++            .f_red = component(bg[0]),
++            .f_green = component(bg[1]),
++            .f_blue = component(bg[2]),
++            .f_alpha = component(bg[3]),
++        }, &.{
++            .f_origin = .{ .f_x = x, .f_y = y },
++            .f_size = .{ .f_width = @as(f32, @floatFromInt(split.clip.w)) * kx, .f_height = @as(f32, @floatFromInt(split.clip.h)) * ky },
++        });
++        for (views.list) |v| {
++            const clip = v.clip;
++            snap.pushClip(&.{
++                .f_origin = .{ .f_x = x + @as(f32, @floatFromInt(clip.x)) * kx, .f_y = y + @as(f32, @floatFromInt(clip.y)) * ky },
++                .f_size = .{ .f_width = @as(f32, @floatFromInt(clip.w)) * kx, .f_height = @as(f32, @floatFromInt(clip.h)) * ky },
++            });
++            if (v.alpha < 1) snap.pushOpacity(v.alpha);
++            if (v.key == 0) {
++                self.appendCells(snap, .{ .source = v.cells, .dest = v.dest, .live = false }, x, y, kx, ky, ox, oy, scale);
++            } else {
++                const src = views.sources.get(v.key).?;
++                const tex = split.images.get(src.buffer).?.?;
++                snap.appendTexture(tex, &.{
++                    .f_origin = .{ .f_x = x + v.dest[0] * kx, .f_y = y + v.dest[1] * ky },
++                    .f_size = .{ .f_width = v.dest[2] * kx, .f_height = v.dest[3] * ky },
++                });
++            }
++            if (v.alpha < 1) snap.pop();
++            snap.pop();
++        }
++    }
++
+     fn installFeedback(self: *Presenter, cur: *LayerTextures, t: hotty_layers.FeedbackSnapshot, id: u32) Install {
++        if (t.views) |views| return self.installViews(cur, t, id, views);
+         if (cur.feedback) |*split| if (split.generation == t.generation) {
+             if (t.sequence == split.complete) return .ready;
+             var dirty: u3 = 0;
+@@ -699,7 +803,11 @@ pub const Presenter = struct {
+         kx: f32,
+         ky: f32,
+         identity: bool,
++        ox: f32,
++        oy: f32,
++        scale: f32,
+     ) void {
++        if (split.views) |views| self.appendViews(snap, split, views, x, y, kx, ky, ox, oy, scale);
+         if (split.runs[0].texture) |tex| appendLayer(snap, tex, x, y, kx, ky, identity);
+         if (split.panes) |panes| {
+             // The caller has already clipped to the placed surface.
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 2ad9c917..67565428 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -125,6 +125,7 @@ pub const FeedbackUpdate = extern struct {
+     pub const pose: u32 = 2;
+     pub const tiles: u32 = 3;
+     pub const patch_runs: u32 = 4;
++    pub const views: u32 = 5;
+ 
+     size: usize = @sizeOf(FeedbackUpdate),
+     generation: u64,
+@@ -166,6 +167,115 @@ const PaneUpdate = extern struct {
+     panes: [2]Pane,
+ };
+ 
++// The v4 tail follows the complete v3 struct, including its padding.
++const ViewUpdate = extern struct {
++    panes: PaneUpdate,
++    views: ?[*]const View,
++    count: usize,
++    ground: [4]u8,
++};
++
++const View = extern struct {
++    key: u64,
++    revision: u64,
++    pixels: FeedbackUpdate.Pixels,
++    dest: [4]f32,
++    clip: Rect,
++    alpha: f32,
++    cells: [4]u32,
++};
++
++/// An immutable presentation shared with GTK. Never retain a pointer
++/// into a borrowed Blitz frame. A pose only retains existing buffers.
++pub const Views = struct {
++    refs: std.atomic.Value(u32) = .init(1),
++    ground: [4]u8,
++    list: []View,
++    sources: std.AutoHashMapUnmanaged(u64, Source) = .empty,
++
++    pub const Source = struct { buffer: *Buffer, w: u32, h: u32, revision: u64, missed: u8 = 0 };
++
++    pub fn retain(self: *Views) void {
++        _ = self.refs.fetchAdd(1, .acq_rel);
++    }
++
++    pub fn release(self: *Views) void {
++        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
++        var it = self.sources.valueIterator();
++        while (it.next()) |s| s.buffer.release();
++        self.sources.deinit(alloc);
++        alloc.free(self.list);
++        alloc.destroy(self);
++    }
++
++    fn create(u: *const ViewUpdate, prior: ?*Views, limit: u32, copied: *usize) ?*Views {
++        const extent = u.panes.patch.base.clip;
++        if (u.count > 1024 or u.panes.count != 0 or (u.count != 0 and u.views == null)) return null;
++        const list = alloc.alloc(View, u.count) catch return null;
++        const self = alloc.create(Views) catch {
++            alloc.free(list);
++            return null;
++        };
++        self.* = .{ .list = list, .ground = u.ground };
++        var ok = false;
++        defer if (!ok) self.release();
++        var grid = false;
++        for (list, 0..) |*item, i| {
++            const v = u.views.?[i];
++            if (v.clip.w == 0 or v.clip.h == 0 or !within(v.clip, extent.w, extent.h) or
++                !(v.alpha >= 0 and v.alpha <= 1) or v.dest[2] <= 0 or v.dest[3] <= 0) return null;
++            for (v.dest) |n| if (!std.math.isFinite(n) or @abs(n) > 16777216) return null;
++            item.* = v;
++            item.pixels.rgba = null;
++            const p = v.pixels;
++            if (v.key == 0) {
++                if (grid or !p.empty() or v.cells[2] == 0 or v.cells[3] == 0 or u.ground[3] != 255) return null;
++                grid = true;
++                continue;
++            }
++            if (p.empty() or (limit != 0 and (p.width > limit or p.height > limit))) return null;
++            const bytes = p.bytes() orelse return null;
++            if (self.sources.get(v.key)) |s| {
++                if (s.revision != v.revision or s.w != p.width or s.h != p.height) return null;
++                continue;
++            }
++            const old = if (prior) |prev| prev.sources.get(v.key) else null;
++            const buffer = if (old != null and old.?.revision == v.revision and old.?.w == p.width and old.?.h == p.height) b: {
++                const b = old.?.buffer;
++                _ = b.refs.fetchAdd(1, .acq_rel);
++                break :b b;
++            } else b: {
++                const b = allocFeedback(bytes.len) orelse return null;
++                @memcpy(b.data, bytes);
++                copied.* += bytes.len;
++                break :b b;
++            };
++            self.sources.put(alloc, v.key, .{ .buffer = buffer, .w = p.width, .h = p.height, .revision = v.revision }) catch {
++                buffer.release();
++                return null;
++            };
++        }
++        // Keep recently clipped cards through short reversals. These
++        // count against the global budget and never replace a visible key.
++        if (prior) |prev| {
++            var room: usize = 32 << 20;
++            var it = prev.sources.iterator();
++            while (it.next()) |entry| {
++                if (self.sources.count() >= 1024) break;
++                const key = entry.key_ptr.*;
++                var src = entry.value_ptr.*;
++                if (src.missed >= 192 or self.sources.contains(key) or src.buffer.data.len > room) continue;
++                src.missed += 1;
++                self.sources.put(alloc, key, src) catch break;
++                _ = src.buffer.refs.fetchAdd(1, .acq_rel);
++                room -= src.buffer.data.len;
++            }
++        }
++        ok = true;
++        return self;
++    }
++};
++
+ const FeedbackPatchUpdate = extern struct {
+     base: FeedbackUpdate,
+     changed_runs: u32,
+@@ -269,6 +379,7 @@ pub const FeedbackRun = struct {
+ 
+ /// An immutable presentation, retained independently of subsequent writes.
+ pub const FeedbackSnapshot = struct {
++    views: ?*Views = null,
+     panes: ?[2]Pane = null,
+     generation: u64,
+     sequence: u64,
+@@ -283,6 +394,7 @@ pub const FeedbackSnapshot = struct {
+     runs: [3]?FeedbackRun,
+ 
+     pub fn release(self: FeedbackSnapshot) void {
++        if (self.views) |v| v.release();
+         for (self.runs) |run| if (run) |r| r.buffer.release();
+     }
+ };
+@@ -374,6 +486,7 @@ const FeedbackBacking = struct {
+ };
+ 
+ const FeedbackScene = struct {
++    views: ?*Views = null,
+     panes: ?[2]Pane = null,
+     generation: u64,
+     sequence: u64,
+@@ -410,10 +523,12 @@ const FeedbackScene = struct {
+     }
+ 
+     fn deinit(self: *FeedbackScene) void {
++        if (self.views) |v| v.release();
+         for (&self.runs) |*run| if (run.*) |*r| r.deinit();
+     }
+ 
+     fn snapshot(self: *const FeedbackScene) FeedbackSnapshot {
++        if (self.views) |v| v.retain();
+         var runs: [3]?FeedbackRun = @splat(null);
+         for (&self.runs, &runs) |*run, *out| if (run.*) |*r| {
+             out.* = r.snapshot();
+@@ -426,6 +541,7 @@ const FeedbackScene = struct {
+             .origin_y = self.origin_y,
+             .dx = self.dx,
+             .dy = self.dy,
++            .views = self.views,
+             .panes = self.panes,
+             .content_kind = self.content_kind,
+             .rejected = self.rejected,
+@@ -797,6 +913,7 @@ pub const Layers = struct {
+     /// Set by a presenter that can compose one coherent feedback snapshot.
+     plays_feedback: std.atomic.Value(bool) = .init(false),
+     /// A presenter may further bound a run's dimensions (e.g. GL textures).
++    pane_layers: std.atomic.Value(bool) = .init(true),
+     feedback_texture_limit: std.atomic.Value(u32) = .init(0),
+     /// Whether it plays them only over the layers it says (`setPlayable`).
+     gates_loops: std.atomic.Value(bool) = .init(false),
+@@ -1011,7 +1128,12 @@ pub const Layers = struct {
+         self.lock();
+         defer self.unlock();
+         var it = self.layers.valueIterator();
+-        while (it.next()) |l| if (l.cells != null) return true;
++        while (it.next()) |l| {
++            if (l.cells != null) return true;
++            if (l.feedback) |scene| if (scene.views) |views| {
++                if (views.ground[3] != 0) return true;
++            };
++        }
+         return false;
+     }
+ 
+@@ -1088,11 +1210,28 @@ pub const Layers = struct {
+         if (limit != 0) for (update.runs) |pixels| {
+             if (pixels.width > limit or pixels.height > limit) return false;
+         };
++        if (update.kind == FeedbackUpdate.views) {
++            if (update.size < @sizeOf(ViewUpdate) or update.clip.w != l.w or update.clip.h != l.h) return false;
++            var prior: ?*Views = null;
++            if (update.generation <= l.feedback_generation) {
++                const old = l.feedback orelse return false;
++                if (old.rejected or old.generation != update.generation or old.sequence >= update.sequence) return false;
++                prior = old.views orelse return false;
++            }
++            const v = Views.create(@ptrCast(update), prior, limit, &copied) orelse return false;
++            l.dropFeedback();
++            l.dropLoops();
++            l.feedback_generation = update.generation;
++            self.feedback_generation = @max(self.feedback_generation, update.generation);
++            l.feedback = .{ .generation = update.generation, .sequence = update.sequence, .clip = update.clip, .origin_x = 0, .origin_y = 0, .dx = 0, .dy = 0, .views = v, .content_kind = FeedbackUpdate.views };
++            accepted = true;
++            return true;
++        }
+         var panes: ?[2]Pane = null;
+         if (update.size >= @sizeOf(PaneUpdate)) {
+             const pair: *const PaneUpdate = @ptrCast(update);
+             if (pair.count != 0) {
+-                if (pair.count != 2 or update.origin_x != 0 or update.origin_y != 0 or
++                if (!self.pane_layers.load(.acquire) or pair.count != 2 or update.origin_x != 0 or update.origin_y != 0 or
+                     update.dx != 0 or update.dy != 0 or update.clip.w != l.w or update.clip.h != l.h) return false;
+                 for (pair.panes) |p| {
+                     if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y) or
+@@ -1124,7 +1263,7 @@ pub const Layers = struct {
+             },
+             FeedbackUpdate.pose, FeedbackUpdate.tiles, FeedbackUpdate.patch_runs => {
+                 const scene = if (l.feedback) |*current| current else return false;
+-                if (scene.rejected or !scene.matches(update) or (scene.panes == null) != (panes == null)) return false;
++                if (scene.views != null or scene.rejected or !scene.matches(update) or (scene.panes == null) != (panes == null)) return false;
+                 if (update.kind == FeedbackUpdate.pose) {
+                     if (update.nrects != 0) return false;
+                     for (update.runs) |pixels| if (!pixels.empty()) return false;
+@@ -2090,3 +2229,70 @@ test "feedback pane poses retain both images and reject malformed changes" {
+     pair.panes[0].y = std.math.nan(f32);
+     try std.testing.expect(!ls.feedback("pair", u));
+ }
++
++test "feedback views share immutable source pixels and replace them atomically" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    var flat: [32]u8 = @splat(18);
++    ls.beginSync();
++    ls.keep("stage", 7, 4, 2, &flat);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const clip: Rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 };
++    const one: View = .{ .key = 123, .revision = 1, .pixels = .{ .width = 4, .height = 2, .rgba = &flat }, .dest = .{ 0, 0, 4, 2 }, .clip = clip, .alpha = 1, .cells = @splat(0) };
++    var items = [_]View{ one, one };
++    var u: ViewUpdate = .{ .panes = .{ .patch = .{ .changed_runs = 0, .base = .{
++        .size = @sizeOf(ViewUpdate),
++        .kind = FeedbackUpdate.views,
++        .generation = 1,
++        .sequence = 1,
++        .clip = clip,
++        .origin_x = 0,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = @splat(.{}),
++    } }, .count = 0, .panes = undefined }, .views = &items, .count = 2, .ground = @splat(0) };
++    const base = &u.panes.patch.base;
++    try std.testing.expect(ls.feedback("stage", base));
++    const a = ls.takePresentation(7, null, &changed).feedback;
++    defer a.release();
++    try std.testing.expectEqual(1, a.views.?.sources.count());
++    const pixels = a.views.?.sources.get(123).?.buffer;
++    flat[0] = 91;
++    items[1].dest[0] = 0.5;
++    base.sequence += 1;
++    try std.testing.expect(ls.feedback("stage", base));
++    const b = ls.takePresentation(7, null, &changed).feedback;
++    defer b.release();
++    try std.testing.expect(pixels == b.views.?.sources.get(123).?.buffer);
++    try std.testing.expectEqual(18, pixels.data[0]);
++    try std.testing.expectEqual(0.5, b.views.?.list[1].dest[0]);
++    try std.testing.expect(!ls.feedback("stage", base));
++    base.sequence += 1;
++    items[1].revision += 1;
++    try std.testing.expect(!ls.feedback("stage", base));
++    items[0].revision += 1;
++    try std.testing.expect(ls.feedback("stage", base));
++    const c = ls.takePresentation(7, null, &changed).feedback;
++    defer c.release();
++    try std.testing.expectEqual(91, c.views.?.sources.get(123).?.buffer.data[0]);
++    try std.testing.expectEqual(18, pixels.data[0]);
++    base.sequence += 1;
++    u.count = 0;
++    try std.testing.expect(ls.feedback("stage", base));
++    base.sequence += 1;
++    u.count = 2;
++    try std.testing.expect(ls.feedback("stage", base));
++    const returned = ls.takePresentation(7, null, &changed).feedback;
++    defer returned.release();
++    try std.testing.expect(c.views.?.sources.get(123).?.buffer == returned.views.?.sources.get(123).?.buffer);
++    base.sequence += 1;
++    items[0].dest[1] = std.math.nan(f32);
++    try std.testing.expect(!ls.feedback("stage", base));
++    try std.testing.expect(ls.write("stage", 4, 2, &flat, 16, &.{}, true));
++    try std.testing.expect(!ls.hasFeedback("stage"));
++}
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index fa67c07f..204e6065 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -2760,7 +2760,10 @@ pub const Hotty = struct {
+                     if (register) |set| {
+                         const panes = std.posix.system.getenv("HOTTY_PANE_LAYERS");
+                         const paired = panes == null or !std.mem.eql(u8, std.mem.span(panes.?), "0");
+-                        if ((paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
++                        ls.pane_layers.store(paired, .release);
++                        const stages = std.posix.system.getenv("HOTTY_STAGE_LAYERS");
++                        const retain = stages == null or !std.mem.eql(u8, std.mem.span(stages.?), "0");
++                        if ((retain and set(h, 4, onFeedback)) or (paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
+                     }
+                 }
+             }

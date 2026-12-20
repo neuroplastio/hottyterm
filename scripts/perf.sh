@@ -21,6 +21,7 @@
 # HOTTYTERM_BIN is that binary: the fork's build by default, or a release's
 # (the installed /usr/lib/hottyterm/bin/hottyterm takes a library the same
 # way, ahead of its RUNPATH).
+# PERF_EXAMPLE=stage moves a 25-card camera on the host once per second.
 # PERF_EXAMPLE=overlay runs a reversible slide at OVERLAY_HZ (default 60).
 # OVERLAY_WIRE=plain emits unacknowledged deltas. The default SDK stamps ack.
 # PERF_EXAMPLE (dash), PERF_WARMUP (4) and PERF_SECS (10) set the rest.
@@ -38,8 +39,8 @@ BIN="${HOTTYTERM_BIN:-$FORK/zig-out/bin/hottyterm}"
 command -v perf >/dev/null || { echo "perf is not installed" >&2; exit 1; }
 EX="${PERF_EXAMPLE:-dash}"; WARM="${PERF_WARMUP:-4}"; SECS="${PERF_SECS:-10}"
 example="$HOTTY/examples/$EX.py"
-if [ "$EX" = overlay ]; then
-  example="$HERE/scripts/perf-overlay.py"
+if [ "$EX" = overlay ] || [ "$EX" = stage ]; then
+  example="$HERE/scripts/perf-$EX.py"
   export PYTHONPATH="$HOTTY/clients/python${PYTHONPATH:+:$PYTHONPATH}"
 fi
 ROUNDS=1

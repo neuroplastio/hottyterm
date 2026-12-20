@@ -149,7 +149,10 @@ The hooks:
   prepares several arrangements of its surfaces, and hotty-blitz shows the
   move between them under the pointer, on its own clock. On GTK a view can
   be cells of the screen: they move as they were when the motion began, and
-  are live again at rest. macOS has stages without cells. `HOTTY_MOTION=0`
+  are live again at rest. GTK [reuses textures](docs/performance.md#retained-stage-textures-on-gtk)
+  for camera moves and transitions, including a frozen grid during reversal.
+  Set `HOTTY_STAGE_LAYERS=0` to use software composition with the same
+  protocol. macOS has stages without cells. `HOTTY_MOTION=0`
   turns both off and `HOTTY_NATIVE_CELLS=0` the cells; programs then hear
   that the terminal lacks them, and everything else works as before.
   hotty-blitz's [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)

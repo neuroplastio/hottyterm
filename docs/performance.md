@@ -21,7 +21,7 @@ presentation feedback or a display recording can confirm what was shown.
 The desktop swipe moves two panes by sending HTML deltas. GTK can reuse
 textures for a pair of sliding panes. Resizing and reflow still need CPU
 painting. A 0.13 motion stage uses a separate path with host-local timing
-and CPU composition.
+and retained GTK textures. Its software compositor remains available.
 
 ### Order of work
 
@@ -45,7 +45,7 @@ and CPU composition.
    geometry, font, theme or scale change. Bound cache memory and release
    unused textures. The steady-state target is zero full-pane rasterizations,
    copies or uploads for a transform alone.
-4. **Reuse those layers for local motion stages and native cells.** Capture
+4. **Reuse those layers for local motion stages and native cells** (0057 on GTK). Capture
    visible cells once on the GPU, animate the snapshot and return to the
    live grid at rest without resizing the PTY. Keep live docks outside the
    moving region interactive. Verify paint bounds, hit testing, focus and
@@ -59,6 +59,86 @@ copied, per-thread counters, display rate, scale and load. Include 1× and
 2×, horizontal and vertical reversals, small dashboard updates and a busy
 terminal behind the overlay. Keep a fallback or revert the individual
 patch if it changes pixels, drops gesture boundaries or regresses cadence.
+
+### Retained stage textures on GTK
+
+Patch 0057 negotiates version 4 of the hotty-blitz feedback presenter.
+This is a host interface change. Applications still use Hotty 0.13.
+Set `HOTTY_STAGE_LAYERS=0` at launch to compare with the software path.
+
+GTK keeps a texture per visible source revision. Camera movement,
+clipping, scaling, opacity and reordering can all reuse it. Repeated
+views share the texture. A source leaving the viewport can stay cached
+for up to 192 updates within 32 MiB of the 192 MiB feedback store.
+Newly visible sources and changed revisions can still cost a paint,
+copy and upload. Initial placement, live cell holes, older libraries
+and rejected updates use complete frames.
+
+The terminal already took a GPU snapshot on the first moving frame.
+GTK now draws it in the same list as the document views and retains
+it through the switch to a document at 65% progress. Reversing restores
+the original snapshot even if the PTY kept writing. At rest the live
+grid reappears. No PTY resize is needed.
+
+This applies to `motion=1`. A regular HTML surface with CSS pan and
+zoom, including the docked PLX overview, takes a different path.
+Input routing, inset containment and Metal are unchanged.
+
+#### Stage measurements on 2026-12-20 and 2026-12-21
+
+To repeat the camera test with the Python SDK, unpack the previous
+release and run this against the new build on the same machine.
+
+```sh
+PERF_EXAMPLE=stage PERF_WARMUP=2 PERF_SECS=6 scripts/perf.sh 3 \
+    before=/path/to/unpacked/hottyterm after=/path/to/build
+```
+
+The program shows 25 source documents and sends a new camera target
+once a second. The host interpolates for one second. In three alternating
+pairs at load 20–24, process instructions fell from 57–113 billion per
+six seconds on db40469 to 572–581 million. On the new path the main GTK
+thread accounted for 464–477 million. The amount of work the old build
+could finish varied with load. These counts measure CPU work over time,
+not frames displayed. A separate trace found one upload per card and no
+further uploads over 189 stage updates.
+
+For the gesture test on Yaga, a disposable PLX desktop trial client
+forced a full-screen stage in a 25-pod forest with coloured terminal
+output. Each trial panned out and back, pinched to 58% of the starting
+scale and back, then repeated both. Each gesture lasted 1.5 s at 100
+input samples/s. The headless Wayland display ran at 60 Hz. Host render
+times exclude calls under 50 µs. The frame intervals come from headless
+compositor output damage. GTK's presentation log alone missed some
+partial redraws during pan. Neither measure proves distinct images on
+a physical screen. Copies count bytes in the terminal layer store.
+
+Three alternating pairs at 2400×1500, scale 2, load 7–13. Times are
+pooled p50 / p95 in ms across all twelve gesture windows per build.
+
+| Build | Host render | Output interval | Layer copies | Texture uploads |
+| --- | --- | --- | ---: | ---: |
+| db40469 | 12.95 / 18.27 | 16.22 / 18.09 | 17.64 GB | 0 |
+| 0057 | 0.08 / 0.57 | 16.03 / 16.06 | 57.78 MB | 57.78 MB |
+
+The old path used Wayland shared memory. The new path painted and
+uploaded newly visible and updated sources. The second pan in each
+trial needed zero paints, copies or uploads, down from 4.22 GB of
+layer copies across those three pans. For the ten seconds from the
+first pan, terminal instructions fell from 516–597 billion to 892–955
+million. Most of the old cost was on the painting workers. A separate
+1× pair at 1200×750 on the development machine gave host render times
+of 5.86 / 10.30 and 0.12 / 0.36 ms respectively.
+
+A separate 2× native-grid drag crossed into a replacement document,
+reversed and released while the shell changed colour. Layer copies fell
+from 661.5 to 13.7 MB and uploads from 544.8 to 13.7 MB including the
+return to a live grid. At both scales, the capture before the PTY update
+matched the capture after it and the one at the same pose on reversal. The new colour appeared on
+release. Five solid-colour captures with clips, overlapping views, a
+shared source and opacity matched software pixel for pixel. Scaled
+text edges can differ with GPU sampling. Both mixed combinations of
+old and new libraries and terminals reproduced the old flat captures.
 
 ### Retained pane textures on GTK
 
