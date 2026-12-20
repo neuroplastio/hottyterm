@@ -145,13 +145,15 @@ The hooks:
   releases its events at once. How many rounds a surface keeps out is
   hotty-blitz's (HOST.md §6). `HOTTY_TRACE` stamps `blitz.pace.window`,
   `blitz.pace.answer` and `blitz.pace.flush`.
-- **Motion stages** (hotty 0.13, SPEC §5.6): a program prepares several
-  arrangements of its surfaces, and hotty-blitz shows the move between them
-  under the pointer, on its own clock. `HOTTY_MOTION=0` turns them off:
-  programs then hear that the terminal lacks them, and everything else works
-  as before. hotty-blitz's
-  [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
-  has how they are built and what they cost.
+- **Motion stages and native cells** (hotty 0.13, SPEC §5.6): a program
+  prepares several arrangements of its surfaces, and hotty-blitz shows the
+  move between them under the pointer, on its own clock. On GTK a view can
+  be cells of the screen: they move as they were when the motion began, and
+  are live again at rest. macOS has stages without cells. `HOTTY_MOTION=0`
+  turns both off and `HOTTY_NATIVE_CELLS=0` the cells; programs then hear
+  that the terminal lacks them, and everything else works as before.
+  hotty-blitz's [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
+  has how it is built and what it costs.
 - **Local feedback**
   ([SPEC §9.11](https://github.com/neuroplastio/hotty/blob/main/SPEC.md)):
   on a paced surface hotty-blitz moves what is dragged, pinched or scrolled

@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 11:13:15 +0100
+Subject: [PATCH 50/50] hottyterm: native cells in a motion stage
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A view of a stage may show cells of the screen (hotty SPEC §5.6). hotty-
+blitz leaves a hole for them in the stage's frame and says where they go;
+the layer's version carries that. At rest they show through the hole. Once
+they move, GTK copies them out of the terminal's last frame with them at
+rest and draws the copy under the hole. While a layer has such a hole GTK
+draws all of them, none as a subsurface of the window. Adds two lines to
+upstream's render_surface.zig. HOTTY_NATIVE_CELLS=0 turns it off.
+---
+ src/apprt/gtk/class/render_surface.zig |  2 +
+ src/apprt/gtk/hotty_gl_layers.zig      | 80 +++++++++++++++++++++++++-
+ src/renderer/hotty_layers.zig          | 36 +++++++++++-
+ src/termio/hotty.zig                   | 62 ++++++++++++++++----
+ 4 files changed, 165 insertions(+), 15 deletions(-)
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index c0b0f985..3f8b350d 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -269,6 +269,8 @@ pub const RenderSurface = extern struct {
+         const core = priv.core_surface orelse return;
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
++        priv.layer_presenter.beginCells(priv.texture.?);
++        defer priv.layer_presenter.endCells();
+         const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
+         if (comptime build_options.wayland) if (priv.texture) |t| priv.layer_subsurfaces.snapshot(
+             ls,
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+index 302d2fe1..f6ff68bb 100644
+--- a/src/apprt/gtk/hotty_gl_layers.zig
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -18,12 +18,75 @@ pub const Presenter = struct {
+     layer_gl_limit: u32 = 0,
+     /// Probe settings for running both arms through the same presenter.
+     layer_gl_only: bool = false,
++    /// Native cells in a stage (hotty_layers.CellPose), one region at a
++    /// time. `terminal` is the frame being drawn, and `held` the last one
++    /// the cells were live in. The renderer draws in its buffer again, so
++    /// the first frame of a motion copies the cells out of it to `frozen`.
++    terminal: ?*gdk.Texture = null,
++    held: ?*gdk.Texture = null,
++    frozen: ?*gdk.Texture = null,
++    used_cells: bool = false,
+     layer_feedback: bool = true,
+     /// The GL context the layers' textures are written in, shared with
+     /// GTK's; `layer_gl_failed` once it could not be had.
+     layer_gl: ?*gdk.GLContext = null,
+     layer_gl_failed: bool = false,
+ 
++    /// Around a snapshot's layers: the terminal's frame under them.
++    pub fn beginCells(self: *Presenter, texture: *gdk.Texture) void {
++        self.terminal = texture;
++        self.used_cells = false;
++    }
++
++    pub fn endCells(self: *Presenter) void {
++        self.terminal = null;
++        if (!self.used_cells) self.dropCells();
++    }
++
++    fn dropCells(self: *Presenter) void {
++        if (self.frozen) |t| t.as(gobject.Object).unref();
++        self.frozen = null;
++        if (self.held) |t| t.as(gobject.Object).unref();
++        self.held = null;
++    }
++
++    fn appendCells(self: *Presenter, snap: *gtk.Snapshot, pose: hotty_layers.CellPose, x: f32, y: f32, kx: f32, ky: f32, ox: f32, oy: f32, scale: f32) void {
++        const terminal = self.terminal orelse return;
++        const src = pose.source;
++        const dst = pose.dest;
++        if (src[2] == 0 or src[3] == 0 or dst[2] <= 0 or dst[3] <= 0) return;
++        self.used_cells = true;
++        // At rest the cells are under the hole already.
++        if (pose.live and self.frozen != null) self.dropCells();
++        if ((pose.live or self.held == null) and self.held != terminal) {
++            self.dropCells();
++            _ = terminal.as(gobject.Object).ref();
++            self.held = terminal;
++        }
++        if (pose.live) return;
++        const t = self.held orelse return;
++        if (self.frozen == null) {
++            const widget = self.widget orelse return;
++            const renderer = (widget.getNative() orelse return).getRenderer() orelse return;
++            const shot = gtk.Snapshot.new();
++            shot.appendTexture(t, &.{
++                .f_origin = .{ .f_x = 0, .f_y = 0 },
++                .f_size = .{ .f_width = @floatFromInt(t.getWidth()), .f_height = @floatFromInt(t.getHeight()) },
++            });
++            const node = shot.freeToNode() orelse return;
++            defer node.unref();
++            const crop: graphene.Rect = .{
++                .f_origin = .{ .f_x = (x - ox) * scale + @as(f32, @floatFromInt(src[0])), .f_y = (y - oy) * scale + @as(f32, @floatFromInt(src[1])) },
++                .f_size = .{ .f_width = @floatFromInt(src[2]), .f_height = @floatFromInt(src[3]) },
++            };
++            self.frozen = renderer.renderTexture(node, &crop);
++        }
++        snap.appendTexture(self.frozen.?, &.{
++            .f_origin = .{ .f_x = x + dst[0] * kx, .f_y = y + dst[1] * ky },
++            .f_size = .{ .f_width = dst[2] * kx, .f_height = dst[3] * ky },
++        });
++    }
++
+     pub fn realize(self: *Presenter, widget: *gtk.Widget) void {
+         self.widget = widget;
+         self.layer_gl_only = enabledEnv("HOTTY_GTK_LAYERS_GL", "1");
+@@ -31,6 +94,7 @@ pub const Presenter = struct {
+     }
+ 
+     pub fn unrealize(self: *Presenter) void {
++        self.dropCells();
+         self.prune(&.{}, &.{});
+         self.layer_textures.deinit(std.heap.c_allocator);
+         self.layer_force_gtk.clearAndFree(std.heap.c_allocator);
+@@ -48,6 +112,8 @@ pub const Presenter = struct {
+ 
+     /// Select feedback groups before committing the window's native layers.
+     pub fn prepare(self: *Presenter, ls: *hotty_layers.Layers, geometry: []const hotty_layers.Geometry) DrawPolicy {
++        // A native layer of the window has nothing of the terminal under it.
++        const gtk_all = self.layer_gl_only or ls.hasCells();
+         if (self.layer_feedback and geometry.len != 0 and
+             !ls.plays_feedback.load(.acquire) and
+             (self.layer_gl != null or self.layerGl() != null))
+@@ -57,7 +123,7 @@ pub const Presenter = struct {
+         }
+         if (!ls.plays_feedback.load(.acquire)) {
+             self.layer_force_gtk.clearRetainingCapacity();
+-            return .{ .mask = &.{}, .all = self.layer_gl_only };
++            return .{ .mask = &.{}, .all = gtk_all };
+         }
+         self.layer_force_gtk.resize(std.heap.c_allocator, geometry.len) catch
+             self.layer_force_gtk.clearRetainingCapacity();
+@@ -73,7 +139,7 @@ pub const Presenter = struct {
+                 force.* = force.* or layer.feedback != null;
+             }
+         };
+-        return .{ .mask = self.layer_force_gtk.items, .all = self.layer_gl_only or !have_mask };
++        return .{ .mask = self.layer_force_gtk.items, .all = gtk_all or !have_mask };
+     }
+ 
+     pub fn append(self: *Presenter, ls: *hotty_layers.Layers, snap: *gtk.Snapshot, g: hotty_layers.Geometry, ox: f32, oy: f32, scale: f32) void {
+@@ -104,7 +170,12 @@ pub const Presenter = struct {
+         const identity = g.w == g.source_w and g.h == g.source_h;
+         if (feedback) |split| {
+             self.appendFeedback(snap, split, g.image_id, sx, sy, kx, ky, identity);
+-        } else if (flat) |tex| appendLayer(snap, tex, sx, sy, kx, ky, identity);
++        } else if (flat) |tex| {
++            if (self.layer_textures.getPtr(g.image_id)) |item| {
++                if (item.flat.cells) |pose| self.appendCells(snap, pose, sx, sy, kx, ky, ox, oy, scale);
++            }
++            appendLayer(snap, tex, sx, sy, kx, ky, identity);
++        }
+         snap.pop();
+     }
+ 
+@@ -113,6 +184,8 @@ pub const Presenter = struct {
+     /// the next is written, brought up to date first from the newest with
+     /// what changed since it was the newest. A memory texture without GL.
+     const LayerTexture = struct {
++        /// The native cells the texture has a hole for.
++        cells: ?hotty_layers.CellPose = null,
+         texture: ?*gdk.Texture = null,
+         version: u64 = 0,
+         staged: ?*gdk.Texture = null,
+@@ -304,6 +377,7 @@ pub const Presenter = struct {
+     }
+ 
+     fn replaceFlatTexture(self: *Presenter, cur: *LayerTexture, t: hotty_layers.Layers.Taken, id: u32) void {
++        defer cur.cells = t.cells;
+         defer t.buffer.release();
+         defer if (t.loops) |l| l.release(); // GTK plays no loops.
+         if (self.layerGl()) |ctx| {
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 225397e7..fcde156d 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -609,7 +609,19 @@ pub fn clock() f64 {
+     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s;
+ }
+ 
++/// The cells of the screen in a motion stage (hotty_cell_pose): the layer's
++/// version with them has a hole at `dest`, where a presenter shows `source`
++/// of the terminal as it was when last `live`. x, y, w and h in the stage's
++/// device pixels.
++pub const CellPose = extern struct {
++    source: [4]u32,
++    dest: [4]f32,
++    live: bool,
++};
++
+ const Layer = struct {
++    /// The native cells its newest version has a hole for.
++    cells: ?CellPose = null,
+     image_id: u32,
+     w: u32,
+     h: u32,
+@@ -960,9 +972,23 @@ pub const Layers = struct {
+         return l.feedback != null;
+     }
+ 
++    /// Whether a layer has a hole for native cells, which a presenter fills
++    /// with the terminal's pixels.
++    pub fn hasCells(self: *Layers) bool {
++        self.lock();
++        defer self.unlock();
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| if (l.cells != null) return true;
++        return false;
++    }
++
+     /// A frame of surface `name`: true if it is a layer and took it. One
+     /// of another size is taken only whole.
+     pub fn write(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool) bool {
++        return self.writeCells(name, w, h, frame, stride, rects, full, null);
++    }
++
++    pub fn writeCells(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool, cells: ?CellPose) bool {
+         if (!self.on() or w == 0 or h == 0) return false;
+         const row = rowBytes(w) orelse return false;
+         if (stride < row) return false;
+@@ -994,6 +1020,7 @@ pub const Layers = struct {
+             if (l.take_off) l.dropLoops();
+         }
+         l.dropFeedback();
++        l.cells = cells;
+         self.stamp = stamp;
+         return true;
+     }
+@@ -1096,6 +1123,10 @@ pub const Layers = struct {
+     /// premultiplied: a surface placed again has a new image, whose first
+     /// frame went to the image and not to the layer.
+     pub fn keep(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8) void {
++        self.keepCells(name, image_id, w, h, straight, null);
++    }
++
++    pub fn keepCells(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8, cells: ?CellPose) void {
+         // Placed again, the surface keeps its loops: hotty-blitz takes them
+         // off when it draws again.
+         var loops: ?*Loops = null;
+@@ -1114,6 +1145,7 @@ pub const Layers = struct {
+         const owned = alloc.dupe(u8, name) catch return;
+         self.stamp += 1;
+         var l: Layer = .{
++            .cells = cells,
+             .image_id = image_id,
+             .w = w,
+             .h = h,
+@@ -1247,6 +1279,7 @@ pub const Layers = struct {
+     }
+ 
+     pub const Taken = struct {
++        cells: ?CellPose = null,
+         /// Held for the caller, who releases it.
+         buffer: *Buffer,
+         w: u32,
+@@ -1303,6 +1336,7 @@ pub const Layers = struct {
+             .w = l.w,
+             .h = l.h,
+             .version = l.version,
++            .cells = l.cells,
+             .changed = &.{},
+             .loops = null,
+         };
+@@ -1327,7 +1361,7 @@ pub const Layers = struct {
+         l.pending.len = 0;
+         if (l.loops) |lp| lp.retain();
+         l.taken = l.version;
+-        return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .changed = changed.items, .loops = l.loops };
++        return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .cells = l.cells, .changed = changed.items, .loops = l.loops };
+     }
+ 
+     pub fn freeRects(list: *std.ArrayListUnmanaged(Rect)) void {
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 1efbfbee..0da76b4b 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -897,6 +897,9 @@ extern fn hotty_host_set_screen(h: *Host, alt: bool) void;
+ /// Where the cursor is as a command arrives: a motion stage is placed at
+ /// the top left of the alternate screen (SPEC §5.6).
+ extern fn hotty_host_set_cursor(h: *Host, col: u16, row: u16) void;
++/// The terminal draws native cells in a stage: the callback has where,
++/// during hotty_host_render, just before the frame with their hole.
++extern fn hotty_host_set_native_cells(h: *Host, cb: ?*const fn (?*anyopaque, *const hotty_layers.CellPose) callconv(.c) void) void;
+ extern fn hotty_host_set_waker(h: *Host, wake: ?*const fn (?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void;
+ 
+ // --- wiring ------------------------------------------------------------------
+@@ -1080,6 +1083,8 @@ const Window = struct { x: u16, y: u16, w: u16, h: u16 };
+ /// One placed surface, as the terminal sees it: its image, the whole
+ /// surface, the window of it on screen, and its place in the stack.
+ const Placed = struct {
++    /// The native cells in the frame it was placed with.
++    cells: ?hotty_layers.CellPose = null,
+     image_id: u32,
+     cols: u16,
+     rows: u16,
+@@ -1146,6 +1151,8 @@ pub const Hotty = struct {
+     /// once the renderer lock is let go.
+     cut: ?[:0]u8 = null,
+     paste_wanted: bool = false,
++    /// The rows a placed cells surface moves the cursor by (`apply`).
++    cells_rows: u16 = 0,
+     /// A key pressed with a surface's selection that its keymap did not
+     /// copy with: copy_to_clipboard, which hottyterm binds that key to for
+     /// the cells, copies nothing from a surface (SPEC §11).
+@@ -1431,7 +1438,7 @@ pub const Hotty = struct {
+     }
+ 
+     fn effects(self: *Hotty) Effects {
+-        return .{ .ctx = self, .reply = onReply, .place = onPlace, .remove = onRemove, .hide = onHide, .clipboard = onClipboard, .paste = onPaste, .edit = onEdit, .menu = onMenu };
++        return .{ .ctx = self, .reply = onReply, .place = onPlace, .remove = onRemove, .hide = onHide, .clipboard = onClipboard, .paste = onPaste, .edit = onEdit, .menu = onMenu, .cells = onCells };
+     }
+ 
+     /// hottyterm-shot: whether what the stream asked of the surfaces is
+@@ -1493,7 +1500,7 @@ pub const Hotty = struct {
+             const img = t.screens.active.kitty_images.imageById(p.image_id) orelse continue;
+             if (img.format != .rgba or img.compression != .none) continue;
+             const px = img.data.bytes() orelse continue;
+-            ls.keep(name, p.image_id, img.width, img.height, px);
++            ls.keepCells(name, p.image_id, img.width, img.height, px, p.cells);
+         }
+         if (ls.endSync()) {
+             layersChanged(global.io(), &t.screens.active.kitty_images);
+@@ -1621,6 +1628,12 @@ pub const Hotty = struct {
+         }) catch self.alloc.free(name);
+     }
+ 
++    /// Cells have no image: placing them only moves the cursor.
++    fn onCells(ctx: ?*anyopaque, _: [*:0]const u8, _: u16, rows: u16, move_cursor: bool) callconv(.c) void {
++        const self: *Hotty = @ptrCast(@alignCast(ctx.?));
++        if (move_cursor) self.cells_rows = rows;
++    }
++
+     fn onHide(ctx: ?*anyopaque, surface: [*:0]const u8) callconv(.c) void {
+         const self: *Hotty = @ptrCast(@alignCast(ctx.?));
+         const name = self.alloc.dupe(u8, std.mem.span(surface)) catch return;
+@@ -1702,6 +1715,12 @@ pub const Hotty = struct {
+         self.feedback_checked = false;
+         if (self.host) |h| {
+             self.inlet = hotty_host_inlet(h);
++            // GTK draws cells in a motion stage (SPEC §5.6) under its layer;
++            // HOTTY_NATIVE_CELLS=0 turns it off.
++            if (comptime apprt.runtime == apprt.gtk) {
++                const off = if (std.posix.system.getenv("HOTTY_NATIVE_CELLS")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
++                if (self.layers().on() and !off) hotty_host_set_native_cells(h, onCellPose);
++            }
+             // The pointer passes through what a surface does not take
+             // (SPEC §9.3): `hit` asks the surface.
+             hotty_host_set_passthrough(h, true);
+@@ -1927,6 +1946,8 @@ pub const Hotty = struct {
+     /// Carries out what the host asked for: deletions, then placements (which
+     /// need their first frame now, at the cursor where the command arrived).
+     fn apply(self: *Hotty, t: *terminal.Terminal) void {
++        if (self.cells_rows > 0) moveCursor(t, self.cells_rows);
++        self.cells_rows = 0;
+         for (self.removes.items) |name| {
+             if (self.placed.fetchRemove(name)) |kv| {
+                 self.deleteImage(t, kv.value);
+@@ -2574,9 +2595,16 @@ pub const Hotty = struct {
+ 
+     const RenderCtx = struct { sink: Sink, self: *Hotty, t: *terminal.Terminal, drew: bool = false };
+ 
++    fn onCellPose(raw: ?*anyopaque, pose: *const hotty_layers.CellPose) callconv(.c) void {
++        const sink: *Sink = @ptrCast(@alignCast(raw.?));
++        sink.cells = pose.*;
++    }
++
+     /// What every render's ctx holds (`RenderCtx`, `Paint`), and the ctx
+     /// hotty-blitz gets: where loops go (`onLoops`).
+     const Sink = struct {
++        /// The native cells in the frame to come.
++        cells: ?hotty_layers.CellPose = null,
+         layers: *hotty_layers.Layers,
+         /// A layer took a frame, or loops.
+         layered: bool = false,
+@@ -2755,6 +2783,7 @@ pub const Hotty = struct {
+         sink: Sink,
+ 
+         const Frame = struct {
++            cells: ?hotty_layers.CellPose = null,
+             name: [:0]u8,
+             w: u32,
+             h: u32,
+@@ -2774,6 +2803,8 @@ pub const Hotty = struct {
+             paste,
+             edit: []u8,
+             menu: struct { surface: [:0]u8, cols: u16, rows: u16 },
++            /// The rows the cursor moves by.
++            cells: u16,
+         };
+ 
+         fn deinit(self: *Paint) void {
+@@ -2793,12 +2824,12 @@ pub const Hotty = struct {
+                 .remove, .hide => |n| alloc.free(n),
+                 .place => |p| alloc.free(p.surface),
+                 .menu => |m| alloc.free(m.surface),
+-                .paste => {},
++                .paste, .cells => {},
+             }
+         }
+ 
+         fn effects(self: *Paint) Effects {
+-            return .{ .ctx = self, .reply = Paint.onReply, .place = Paint.onPlace, .remove = Paint.onRemove, .hide = Paint.onHide, .clipboard = Paint.onClipboard, .paste = Paint.onPaste, .edit = Paint.onEdit, .menu = Paint.onMenu };
++            return .{ .ctx = self, .reply = Paint.onReply, .place = Paint.onPlace, .remove = Paint.onRemove, .hide = Paint.onHide, .clipboard = Paint.onClipboard, .paste = Paint.onPaste, .edit = Paint.onEdit, .menu = Paint.onMenu, .cells = Paint.onCells };
+         }
+ 
+         /// Carries out the effects collected, as the host would have
+@@ -2813,6 +2844,7 @@ pub const Hotty = struct {
+                 .paste => Hotty.onPaste(hotty),
+                 .edit => |b| Hotty.onEdit(hotty, b.ptr, b.len),
+                 .menu => |m| Hotty.onMenu(hotty, m.surface.ptr, m.cols, m.rows),
++                .cells => |rows| hotty.cells_rows = rows,
+             };
+         }
+ 
+@@ -2868,6 +2900,11 @@ pub const Hotty = struct {
+             self.add(.{ .menu = .{ .surface = self.dupeZ(surface) orelse return, .cols = cols, .rows = rows } });
+         }
+ 
++        fn onCells(ctx: ?*anyopaque, _: [*:0]const u8, _: u16, rows: u16, move_cursor: bool) callconv(.c) void {
++            const self: *Paint = @ptrCast(@alignCast(ctx.?));
++            if (move_cursor) self.add(.{ .cells = rows });
++        }
++
+         /// A frame, copied: the whole of it in straight alpha when it is
+         /// all new, else only its damaged rectangles, as `edit` would
+         /// write them.
+@@ -2885,7 +2922,8 @@ pub const Hotty = struct {
+             const sink: *Sink = @ptrCast(@alignCast(ctx_ptr.?));
+             const self: *Paint = @fieldParentPtr("sink", sink);
+             // A layer's frame needs no image, only its size when that changes.
+-            if (sink.layers.write(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full)) {
++            defer sink.cells = null;
++            if (sink.layers.writeCells(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full, sink.cells)) {
+                 sink.layered = true;
+                 if (!full) return;
+             }
+@@ -2920,7 +2958,7 @@ pub const Hotty = struct {
+                     off += @as(usize, r.w) * r.h * 4;
+                 }
+             }
+-            try self.frames.append(self.alloc, .{ .name = name, .w = w, .h = h, .data = data, .rects = rs, .full = whole });
++            try self.frames.append(self.alloc, .{ .cells = self.sink.cells, .name = name, .w = w, .h = h, .data = data, .rects = rs, .full = whole });
+         }
+     };
+ 
+@@ -2943,7 +2981,7 @@ pub const Hotty = struct {
+         for (self.places.items) |p| {
+             if (p.shown or !std.mem.eql(u8, p.surface, name)) continue;
+             if (!f.full) return false;
+-            self.place(t, name, p, f.w, f.h, f.data) catch |err| log.warn("hotty place failed: {}", .{err});
++            self.place(t, name, p, f.w, f.h, f.data, f.cells) catch |err| log.warn("hotty place failed: {}", .{err});
+             return true;
+         }
+ 
+@@ -3031,7 +3069,7 @@ pub const Hotty = struct {
+             screen.cursorAbsolute(cur.x, cur.y);
+             screen.cursor.pending_wrap = cur.pending_wrap;
+         }
+-        try self.place(t, p.surface, shown, w, h, data);
++        try self.place(t, p.surface, shown, w, h, data, null);
+         self.menu_shown = true;
+     }
+ 
+@@ -3048,6 +3086,7 @@ pub const Hotty = struct {
+     ) callconv(.c) void {
+         const sink: *Sink = @ptrCast(@alignCast(ctx_ptr.?));
+         const ctx: *RenderCtx = @fieldParentPtr("sink", sink);
++        defer sink.cells = null;
+         const drew = ctx.drew;
+         ctx.drew = true;
+         const self = ctx.self;
+@@ -3070,12 +3109,12 @@ pub const Hotty = struct {
+             if (p.shown or !std.mem.eql(u8, p.surface, name)) continue;
+             const data = straight(self.alloc, frame, stride, .{ .x = 0, .y = 0, .w = w, .h = h }) catch return;
+             defer self.alloc.free(data);
+-            self.place(t, name, p, w, h, data) catch |err| log.warn("hotty place failed: {}", .{err});
++            self.place(t, name, p, w, h, data, sink.cells) catch |err| log.warn("hotty place failed: {}", .{err});
+             return;
+         }
+ 
+         // A layer's frame needs no image, only its size when that changes.
+-        if (self.layers().write(name, w, h, frame, stride, layerRects(rects, nrects), full)) {
++        if (self.layers().writeCells(name, w, h, frame, stride, layerRects(rects, nrects), full, sink.cells)) {
+             self.layered = true;
+             if (!full) {
+                 ctx.drew = drew;
+@@ -3317,7 +3356,7 @@ pub const Hotty = struct {
+         return false;
+     }
+ 
+-    fn place(self: *Hotty, t: *terminal.Terminal, name: []const u8, p: Place, w: u32, h: u32, data: []const u8) !void {
++    fn place(self: *Hotty, t: *terminal.Terminal, name: []const u8, p: Place, w: u32, h: u32, data: []const u8, cells: ?hotty_layers.CellPose) !void {
+         // One image per placement: a surface placed again moves. What the
+         // host heard of it stays, for `see` to change.
+         var seen = true;
+@@ -3347,6 +3386,7 @@ pub const Hotty = struct {
+         const owned = try self.alloc.dupe(u8, name);
+         errdefer self.alloc.free(owned);
+         const entry: Placed = .{
++            .cells = cells,
+             .image_id = id,
+             .cols = p.cols,
+             .rows = p.rows,
