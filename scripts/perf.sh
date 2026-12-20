@@ -22,6 +22,7 @@
 # (the installed /usr/lib/hottyterm/bin/hottyterm takes a library the same
 # way, ahead of its RUNPATH).
 # PERF_EXAMPLE=overlay runs a reversible slide at OVERLAY_HZ (default 60).
+# OVERLAY_WIRE=plain emits unacknowledged deltas. The default SDK stamps ack.
 # PERF_EXAMPLE (dash), PERF_WARMUP (4) and PERF_SECS (10) set the rest.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"

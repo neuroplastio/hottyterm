@@ -30,11 +30,11 @@ Measure both before attributing a slow swipe to the stage.
    buffer that the presenter holds immutable. Skip a stale rectangle only
    when a single new write covers all of it. This applies to the layer store
    and to the Wayland shared-memory buffers.
-2. **Locate missed refreshes on the live path.** Correlate input, application
+2. **Trace and coalesce burst paints** (patch 0052). Correlate input, application
    output, PTY arrival, layout, paint, copy, upload and presentation by pose.
    Compare a live swipe with replay of the same deltas. If input or the app
    is late, address that before tuning rasterization. For superseded work,
-   apply deltas in order but paint only the latest pose per refresh. Keep
+   apply deltas in order and paint the latest pose when timing permits. Keep
    start, release, cancellation, final state and replies. Verify a reversal
    through zero, a hold and a single commit on release.
 3. **Move translation to the GPU.** Extend the existing retained feedback
@@ -59,6 +59,119 @@ copied, per-thread counters, display rate, scale and load. Include 1× and
 2×, horizontal and vertical reversals, small dashboard updates and a busy
 terminal behind the overlay. Keep a fallback or revert the individual
 patch if it changes pixels, drops gesture boundaries or regresses cadence.
+
+### Burst scheduling, 2026-12-20
+
+Patch 0052 lets the GTK paint thread wait briefly for a second update
+to the same image. All bytes still go through both parsers. The host
+applies every operation in order, sends the replies and paints the latest
+state. Input, another paint request or a timeout can end the wait. The
+thread releases the terminal mutex while it waits. The final pose needs
+no further input to become visible.
+
+The hint is intentionally narrow. It accepts one short, complete delta
+per read with the action and surface first, optionally inside synchronized
+output with cursor controls. It excludes acknowledgements, retained
+feedback layers, bound cells, backdrops, mixed text and split commands.
+The first request paints immediately. With a recent GTK snapshot, the host
+looks for updates closer together than three quarters of a refresh. It
+allows time for the previous paint cost, at least 4 ms for asynchronous
+work, and 2 ms for dispatch and drawing. If two paints plus that margin would
+use the entire refresh, the host skips the wait. It waits early if a second pose
+would fit, or late if the next refresh is already out of reach and a pose
+is in flight. A second delta releases the wait immediately. The monitor
+rate bounds the GTK estimate, which can read 60 Hz on a 120 Hz output.
+
+#### Live swipe
+
+Compared `c98408b` with 0052, both using hotty-blitz `257e73b`.
+A disposable PLX profile had a parent and two children in a pinned
+split. Both builds used the same private input adapter to drive GTK
+touch and trackpad gestures. The public builds omit the private adapter.
+On headless Wayland at 2400×1500 and scale 2, the fixture sent 72 touch moves
+over about 365 ms, first left then back. The program sent roughly
+40 poses during that time. The trackpad generally delivered movement
+at the display rate or slower.
+
+The rig matched cumulative input positions to outgoing HTML transforms
+and traced their arrival, paint and delivery. It associated the latest
+overlay buffer attached before each compositor output commit with that
+commit. The counts include only commits with a fresh buffer. The latency
+estimates run from the gesture report at the application to that output
+commit, using positions that could be matched. These exclude hardware
+input delay and physical scanout. A GTK snapshot alone cannot tell
+whether a new overlay was shown.
+
+Three alternating pairs ran at each display rate, using both build orders.
+Totals cover the movement windows, including the initial overlay paint.
+Times in ms are pooled p50 / p95. Run boundaries and input batching
+differ slightly.
+
+| Touch, 2× | Paints | Output commits with a fresh overlay | Interval | Estimated latency |
+| --- | ---: | ---: | --- | --- |
+| 60 Hz, c98408b | 121 | 63 | 16.32 / 16.78 | 14.03 / 19.62 |
+| 60 Hz, + 0052 | 94 | 63 | 16.30 / 16.60 | 14.20 / 20.19 |
+| 120 Hz, c98408b | 120 | 111 | 8.20 / 16.49 | 13.22 / 18.11 |
+| 120 Hz, + 0052 | 121 | 110 | 8.23 / 16.51 | 13.71 / 18.03 |
+
+The 60 Hz touch runs saved 22% of overlay paints with the same number
+of fresh buffers reaching the output. Median estimated latency rose by
+0.17 ms and p95 rose by 0.57 ms. The trackpad vertical swipe delivered
+69 and 68 fresh updates across the three runs, respectively. Neither
+input showed a sustained FPS gain. One attempt hit a notification over
+the header and was repeated after verifying that the notification had
+received the scroll events.
+
+At 120 Hz the tighter budget bypassed the wait in all three trials.
+At 1×, a separate 60 Hz touch run used 29 paints instead of 40 for 21
+fresh overlay updates on each build. Both builds passed hold, reversal
+through zero, cancellation and single-visit checks at both scales.
+
+#### Production build
+
+Replayed the recorded 1672×1320 overlay without the input adapter,
+three alternating runs per build on a 60 Hz headless display at 2×.
+Each input rate ran for three seconds per run.
+
+| Input | Deltas handled on each build | Paints before → after | Layer store GB before → after | GTK presentations before → after |
+| --- | ---: | --- | --- | --- |
+| 60 Hz | 540 | 540 → 540 | 4.77 → 4.77 | 539 → 540 |
+| 120 Hz | 1,080 | 1,080 → 758 | 9.53 → 6.68 | 555 → 553 |
+
+At the faster rate total time in `blitz.paint` fell from 2.84 s to
+2.16 s. GTK presentation intervals were 16.19 / 16.51 ms before and
+16.17 / 16.36 ms after (p50 / p95). Ten held screenshot checkpoints
+matched across all six runs, including the final frame after stopping
+input. A separate stress run handled all 3,864 deltas at nine rates from
+120 to 240 Hz, settled to the expected images and answered the query
+following the burst.
+
+The Python SDK automatically stamps `ack=0` even for this unpaced
+surface. Keep it as a control. To reproduce the desktop sender's
+unacknowledged deltas, run the following in a hottyterm checkout with
+`HOTTY_DIR` and `HOTTY_BLITZ_DIR` set.
+
+```sh
+PERF_EXAMPLE=overlay OVERLAY_WIRE=plain OVERLAY_HZ=120 \
+    PERF_WARMUP=2 PERF_SECS=6 scripts/perf.sh 3 \
+    base=/path/to/c98408b/zig-out new=/path/to/new/zig-out
+```
+
+Untraced means from three alternating pairs at load 1.98–3.75, per
+six seconds after two seconds of warm-up. The display ran at 60 Hz.
+
+| Workload | User instructions (M) | User cycles (M) | CPU seconds |
+| --- | ---: | ---: | ---: |
+| Plain 120 updates/s | 21,276 → 14,246 | 16,954 → 11,345 | 5.95 → 4.00 |
+| Plain 60 updates/s | 10,741 → 10,742 | 9,250 → 9,489 | 3.31 → 3.43 |
+| SDK 120 updates/s | 21,281 → 21,268 | 16,451 → 16,070 | 5.95 → 5.61 |
+| SDK 60 updates/s | 10,731 → 10,719 | 8,448 → 8,371 | 3.08 → 3.00 |
+| Dashboard | 1,930 → 1,943 | 1,993 → 2,125 | 0.76 → 0.76 |
+
+The fast plain stream saved 33% of instructions. Every other workload
+changed by under 1% in instructions and had overlapping CPU time ranges.
+At 60 updates/s plain CPU time rose by 0.12 s on average. The benefit
+depends on the sender outrunning the display.
 
 ### First measurement, 2026-12-20
 

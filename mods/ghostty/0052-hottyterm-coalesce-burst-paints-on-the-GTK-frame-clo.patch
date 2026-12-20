@@ -1,0 +1,396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 21:06:27 +0100
+Subject: [PATCH 52/52] hottyterm: coalesce burst paints on the GTK frame clock
+
+Apply each delta and briefly wait for the next pose if two would land in the same refresh. Use the Zig 0.17 condition wait that accounts for signals racing with timeout. Two added lines in upstream files.
+---
+ src/apprt/gtk/class/render_surface.zig |   1 +
+ src/termio/Termio.zig                  |   2 +-
+ src/termio/hotty.zig                   | 176 ++++++++++++++++++++++++-
+ src/termio/hotty_ready.zig             |  53 ++++++++
+ 4 files changed, 226 insertions(+), 6 deletions(-)
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index 3f8b350d..69025848 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -269,6 +269,7 @@ pub const RenderSurface = extern struct {
+         const core = priv.core_surface orelse return;
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
++        hotty.noteSnapshot(core, self.as(gtk.Widget));
+         priv.layer_presenter.beginCells(priv.texture.?);
+         defer priv.layer_presenter.endCells();
+         const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index ccb00988..895d317f 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -757,7 +757,7 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+     }
+ 
+     // hottyterm: surfaces render once per batch of output.
+-    self.terminal_stream.handler.hotty.flush(&self.terminal);
++    self.terminal_stream.handler.hotty.flushOutput(&self.terminal, output.burst);
+ 
+     // If our stream handling caused messages to be sent to the mailbox
+     // thread, then we need to wake it up so that it processes them.
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 0da76b4b..1d344e5f 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -52,6 +52,78 @@ const ready_output = @import("hotty_ready.zig");
+ 
+ const log = std.log.scoped(.hotty);
+ 
++/// The GTK clock is sampled on the main thread. The painter only reads
++/// the period and timestamp. Old samples expire, including when hidden.
++pub fn noteSnapshot(s: *Surface, widget: anytype) void {
++    const clock = widget.getFrameClock() orelse return;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    var us: i64 = 0;
++    var presentation: i64 = 0;
++    clock.getRefreshInfo(clock.getFrameTime(), &us, &presentation);
++    if (us <= 0 or us > 25000) return;
++    hs.cadence.period.store(@intCast(us * 1000), .monotonic);
++    hs.cadence.snapshot.store(trace.clock(), .release);
++}
++
++/// Only the paint thread waits. Deltas still reach Blitz and replies
++/// still leave in order. Never extend the deadline for a waiting paint.
++const Cadence = struct {
++    period: std.atomic.Value(u32) = .init(0),
++    snapshot: std.atomic.Value(u64) = .init(0),
++    image: ?u32 = null,
++    requested: u64 = 0,
++    started: u64 = 0,
++    cost: u64 = 0,
++    due: u64 = 0,
++
++    // GDK can briefly report its default 60 Hz even on a faster
++    // display. Never pace below the monitor rate when it is known.
++    fn interval(self: *const Cadence, mhz: u32) u64 {
++        const sample = self.period.load(.monotonic);
++        if (mhz == 0) return sample;
++        return @min(sample, @as(u64, std.time.ns_per_s * 1000) / mhz);
++    }
++
++    fn request(self: *Cadence, image: ?u32, now: u64, pending: bool, mhz: u32) void {
++        const last = self.requested;
++        const same = image != null and self.image == image;
++        self.image = image;
++        self.requested = now;
++        if (!same) {
++            self.due = 0;
++            return;
++        }
++        // Once the next delta arrives, paint it immediately. Pacing
++        // never postpones a job waiting for a worker or another input.
++        if (pending) {
++            if (self.due > now) trace.instant("term.paint.coalesced");
++            self.due = 0;
++            return;
++        }
++        self.due = 0;
++        const snap = self.snapshot.load(.acquire);
++        const ns = self.interval(mhz);
++        const gap = now -| last;
++        if (snap == 0 or now -| snap >= ns or gap >= ns * 3 / 4) return;
++        // A piped render may hand off before rasterization is done.
++        const cost = @max(self.cost, 4 * std.time.ns_per_ms);
++        const lead = cost + 2 * std.time.ns_per_ms;
++        // With less than two paints of room, jitter in an otherwise
++        // display-rate stream must not hold back the second update.
++        if (lead + cost >= ns) return;
++        const remaining = snap + ns - now;
++        if (remaining >= lead + gap) {
++            // Early in the cycle. Another pose fits before this paint.
++            self.due = snap + ns - lead;
++        } else if (remaining <= cost and self.started + cost >= snap) {
++            // The previous pose is in flight and this one would arrive
++            // too late. Leave time to paint for the following refresh.
++            self.due = now + @min(gap + std.time.ns_per_ms, remaining + ns - lead);
++        } else return;
++        trace.emit("term.paint.defer", now, null, "\"wait\":{d},\"period\":{d}", .{ self.due - now, ns });
++    }
++};
++
+ /// The name a person reads hottyterm's version by (gov P-5 rule 6): the
+ /// release's, then the hotty version it speaks and hotty-blitz's, as in
+ /// `26.10.21-dev.1e81d70 · hotty 0.4 (hotty-blitz 0.4.0)`. The build takes
+@@ -1348,6 +1420,7 @@ pub const Hotty = struct {
+     /// repaint what is dirty, or stop.
+     paint_thread: ?std.Thread = null,
+     paint_wanted: bool = false,
++    cadence: Cadence = .{},
+     /// The paint asked for shows the program's output (`wantPaint`), and
+     /// holds the renderer until it is in. A paint for input the host
+     /// handles alone (`inputPaint`) holds nothing: no cells change with
+@@ -1774,6 +1847,7 @@ pub const Hotty = struct {
+     pub const Output = struct {
+         previous: ?*const anyopaque,
+         quiet: bool,
++        burst: ?u32 = null,
+         screen: terminal.ScreenSet.Key,
+         image_dirty: u64,
+         delta: ?struct {
+@@ -1821,6 +1895,14 @@ pub const Hotty = struct {
+             .image_dirty = t.screens.active.kitty_images.dirty,
+             .delta = null,
+         };
++        if (self.cadence.period.load(.monotonic) != 0 and self.layers().on() and !t.modes.get(.synchronized_output)) {
++            if (ready_output.singleDelta(bytes orelse &.{})) |name| {
++                if (self.placed.get(name)) |p| {
++                    if (!p.hidden and !p.backdrop and p.screen == self.screen and p.z >= 0 and p.cells == null and
++                        !self.layers().hasFeedback(name)) output.burst = p.image_id;
++                }
++            }
++        }
+         if (self.layers().onFeedback()) {
+             if (ready_output.batch(bytes orelse &.{})) |batch| {
+                 if (self.retainedPlacement(t, batch.surface)) |placement| {
+@@ -2100,7 +2182,12 @@ pub const Hotty = struct {
+     /// once per command. The paint thread paints, and the stream goes on
+     /// parsing meanwhile (gov R-22, S1).
+     pub fn flush(self: *Hotty, t: *terminal.Terminal) void {
++        self.flushOutput(t, null);
++    }
++
++    pub fn flushOutput(self: *Hotty, t: *terminal.Terminal, burst: ?u32) void {
+         if (self.host == null) return;
++        if (burst == null) self.cadence.request(null, 0, false, 0);
+         self.recolored(t);
+         // The paint thread has the host: it looks again when it is done,
+         // and the end of a batch waits for that. An update begun since
+@@ -2109,7 +2196,7 @@ pub const Hotty = struct {
+         // ends this one doesn't keep it (Ghostty's own timeout shows the
+         // cells).
+         if (self.painting and self.paint_thread != null) {
+-            if (!t.modes.get(.synchronized_output)) self.wantPaint(t) else self.unhold();
++            if (!t.modes.get(.synchronized_output)) self.wantPaint(t, burst) else self.unhold();
+             return;
+         }
+         const h = self.hostReady() orelse return;
+@@ -2120,7 +2207,7 @@ pub const Hotty = struct {
+         // Nothing left to paint, and no paint under way: the update's
+         // surfaces are in.
+         if (!hotty_host_has_dirty(h)) return self.unhold();
+-        self.wantPaint(t);
++        self.wantPaint(t, burst);
+         self.sendReplies();
+     }
+ 
+@@ -2175,7 +2262,7 @@ pub const Hotty = struct {
+     /// Asks the paint thread to repaint what is dirty, the renderer held
+     /// until it is in. Without a paint thread, paints here. The caller
+     /// holds the lock and has the host.
+-    fn wantPaint(self: *Hotty, t: *terminal.Terminal) void {
++    fn wantPaint(self: *Hotty, t: *terminal.Terminal, burst: ?u32) void {
+         const sh = self.streamHandler();
+         // Without a paint thread, the lock stays held, so nothing shows the
+         // cells beside the pixels before them.
+@@ -2183,6 +2270,9 @@ pub const Hotty = struct {
+             if (self.render(t)) sh.queueRender() catch {};
+             return;
+         }
++        if (burst != null) {
++            self.cadence.request(burst, trace.clock(), self.paint_wanted, self.refresh_mhz);
++        } else self.cadence.due = 0;
+         self.holdRenderer(false);
+         self.paint_wanted = true;
+         self.paint_holds = true;
+@@ -2202,6 +2292,18 @@ pub const Hotty = struct {
+             while (!self.paint_quit and (!self.paint_wanted or self.painting or self.host_waiters > 0))
+                 self.host_cond.waitUncancelable(io, mutex);
+             if (self.paint_quit) return;
++            if (self.cadence.due != 0) {
++                const remaining = self.cadence.due -| trace.clock();
++                if (remaining > 0) {
++                    // Drop the lock and recheck all predicates on wake,
++                    // including shutdown, input and any new output.
++                    self.host_cond.waitTimeout(io, mutex, .{
++                        .duration = .{ .raw = .fromNanoseconds(remaining), .clock = .awake },
++                    }) catch {};
++                    continue;
++                }
++                self.cadence.due = 0;
++            }
+             self.paint_wanted = false;
+             // This paint covers every update ended so far.
+             self.hold_wanted = false;
+@@ -2215,7 +2317,12 @@ pub const Hotty = struct {
+                 // A batch begun since waits for its own end.
+                 if (t.modes.get(.synchronized_output)) break :paint;
+                 if (hotty_host_has_dirty(h)) {
++                    // A worker can wake us again to collect an asynchronous
++                    // render. Only time the paint requested by output.
++                    const start = if (self.cadence.requested > self.cadence.started) trace.clock() else 0;
++                    if (start != 0) self.cadence.started = start;
+                     drew = self.renderUnlocked(t, hold);
++                    if (start != 0) self.cadence.cost = trace.clock() -| start;
+                     break :paint;
+                 }
+                 // What a resize told the program (`caps`), with nothing to draw.
+@@ -2440,7 +2547,7 @@ pub const Hotty = struct {
+         }
+         if (self.hostReady()) |h| {
+             self.redeliverAsked(h);
+-            if (!t.modes.get(.synchronized_output) and hotty_host_has_dirty(h)) self.wantPaint(t);
++            if (!t.modes.get(.synchronized_output) and hotty_host_has_dirty(h)) self.wantPaint(t, null);
+         }
+         self.schedule(t);
+     }
+@@ -2578,7 +2685,8 @@ pub const Hotty = struct {
+         const cfg = self.config(t);
+         hotty_host_configure(h, &cfg);
+         self.rewindow(t);
+-        self.wantPaint(t);
++        self.cadence.request(null, 0, false, 0);
++        self.wantPaint(t, null);
+         // `caps`, with the new `cellcss`, and `fit` (SPEC §4, §5.2) go out
+         // now: a resize runs from the IO thread's coalescing timer, not
+         // from output, which wakes the mailbox after it.
+@@ -3887,6 +3995,7 @@ pub const Hotty = struct {
+             hotty_host_events(h, &fx);
+             return;
+         }
++        self.cadence.due = 0;
+         self.paint_wanted = true;
+         self.host_cond.broadcast(global.io());
+     }
+@@ -5847,6 +5956,63 @@ test {
+     _ = ready_output;
+ }
+ 
++test "burst paints release on the next pose or a change of target" {
++    const ms = std.time.ns_per_ms;
++    var c: Cadence = .{};
++    c.request(7, 85 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.period.store(16 * ms, .monotonic);
++    c.snapshot.store(100 * ms, .release);
++    c.cost = 3 * ms;
++    c.request(7, 101 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.request(7, 105 * ms, false, 0);
++    try std.testing.expectEqual(110 * ms, c.due);
++    c.request(7, 108 * ms, true, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.started = 108 * ms;
++    c.request(7, 114 * ms, false, 0);
++    try std.testing.expectEqual(121 * ms, c.due);
++    c.request(8, 115 * ms, true, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.request(8, 115 * ms, false, 0);
++    try std.testing.expect(c.due > 115 * ms);
++    c.request(null, 0, true, 0);
++    try std.testing.expectEqual(0, c.due);
++}
++
++test "burst paints respect a faster monitor than GTK estimates" {
++    var c: Cadence = .{};
++    c.period.store(16_667_000, .monotonic);
++    try std.testing.expectEqual(16_667_000, c.interval(0));
++    try std.testing.expectEqual(8_333_333, c.interval(120_000));
++    c.snapshot.store(20_000_000, .release);
++    c.request(1, 13_000_000, false, 120_000);
++    c.request(1, 21_000_000, false, 120_000);
++    try std.testing.expectEqual(0, c.due);
++}
++
++test "burst paints bypass stale clocks, ordinary cadence and slow paints" {
++    const ms = std.time.ns_per_ms;
++    var c: Cadence = .{};
++    c.period.store(8 * ms, .monotonic);
++    c.snapshot.store(20 * ms, .release);
++    c.request(3, 13 * ms, false, 0);
++    c.request(3, 21 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.started = 21 * ms;
++    c.request(3, 25 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.period.store(16 * ms, .monotonic);
++    c.cost = 7 * ms;
++    c.request(3, 26 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++    c.cost = 1 * ms;
++    c.request(3, 38 * ms, false, 0);
++    c.request(3, 40 * ms, false, 0);
++    try std.testing.expectEqual(0, c.due);
++}
++
+ test asksPace {
+     try std.testing.expect(asksPace("a=place:s=a:pace=1;"));
+     try std.testing.expect(asksPace("pace=1:a=edit"));
+diff --git a/src/termio/hotty_ready.zig b/src/termio/hotty_ready.zig
+index 4e4fd805..c085b7ac 100644
+--- a/src/termio/hotty_ready.zig
++++ b/src/termio/hotty_ready.zig
+@@ -15,6 +15,44 @@ pub const Batch = struct {
+     kind: enum { ready, delta },
+ };
+ 
++/// A scheduling hint only. Allow one unchunked delta without an ack,
++/// optionally wrapped in a synchronized update and cursor controls
++/// (hide, position, show). Mixed or split batches paint immediately.
++pub fn singleDelta(bytes: []const u8) ?[]const u8 {
++    var rest = bytes;
++    const sync = "\x1b[?2026h";
++    const wrapped = std.mem.startsWith(u8, rest, sync);
++    if (wrapped) {
++        rest = rest[sync.len..];
++        if (std.mem.startsWith(u8, rest, "\x1b[?25l")) rest = rest[6..];
++    }
++    const start = prefix ++ "a=delta:s=";
++    if (!std.mem.startsWith(u8, rest, start)) return null;
++    rest = rest[start.len..];
++    const stop = std.mem.findAny(u8, rest, ":;") orelse return null;
++    if (stop == 0 or stop > max_name) return null;
++    const name = rest[0..stop];
++    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return null;
++    rest = rest[stop..];
++    if (std.mem.startsWith(u8, rest, ":q=2")) rest = rest[4..];
++    if (rest.len == 0 or rest[0] != ';') return null;
++    const st = std.mem.findAny(u8, rest, "\x1b\x07") orelse return null;
++    if (!completePayload(rest[1..st])) return null;
++    rest = rest[st..];
++    if (!std.mem.startsWith(u8, rest, "\x1b\\")) return null;
++    rest = rest[2..];
++    if (wrapped) {
++        if (std.mem.startsWith(u8, rest, "\x1b[")) {
++            var i: usize = 2;
++            while (i < rest.len and (std.ascii.isDigit(rest[i]) or rest[i] == ';')) i += 1;
++            if (i < rest.len and rest[i] == 'H') rest = rest[i + 1 ..];
++        }
++        if (std.mem.startsWith(u8, rest, "\x1b[?25h")) rest = rest[6..];
++        if (!std.mem.eql(u8, rest, "\x1b[?2026l")) return null;
++    } else if (rest.len != 0) return null;
++    return name;
++}
++
+ pub fn batch(bytes: []const u8) ?Batch {
+     var rest = bytes;
+     var target: ?Batch = null;
+@@ -114,6 +152,21 @@ pub fn active(current: *const anyopaque) bool {
+     return owner == current;
+ }
+ 
++test "paint hint only for complete isolated deltas" {
++    const plain = prefix ++ "a=delta:s=one;YQ==\x1b\\";
++    const quiet = prefix ++ "a=delta:s=two:q=2;YQ==\x1b\\";
++    const sync = "\x1b[?2026h";
++    const finish = "\x1b[?2026l";
++    try std.testing.expectEqualStrings("one", singleDelta(plain).?);
++    try std.testing.expectEqualStrings("one", singleDelta(sync ++ plain ++ finish).?);
++    try std.testing.expectEqualStrings("two", singleDelta(sync ++ "\x1b[?25l" ++ quiet ++ "\x1b[11;87H\x1b[?25h" ++ finish).?);
++    for ([_][]const u8{
++        "",                                             plain ++ quiet,                           "x" ++ quiet,                         quiet ++ "x",
++        prefix ++ "a=delta:s=one:ack=1:q=2;YQ==\x1b\\", prefix ++ "a=delta:s=one:m=1;YQ==\x1b\\", prefix ++ "a=doc:s=one;YQ==\x1b\\",   prefix ++ "a=delta:s=one;YQ==\x1b",
++        sync ++ plain,                                  sync ++ plain ++ "x" ++ finish,           sync ++ plain ++ "\x1b[2J" ++ finish, sync ++ quiet ++ finish ++ "x",
++    }) |bytes| try std.testing.expect(singleDelta(bytes) == null);
++}
++
+ test "ready-only output names just one surface and contains complete OSCs" {
+     const st = "\x1b\\";
+     const a = prefix ++ "a=ready:s=a-b:ack=2:q=1" ++ st;

@@ -4,7 +4,7 @@ import os
 import shutil
 import time
 
-from hotty import Hotty, attr
+from hotty import Hotty, attr, delta
 
 STYLE = """<style>
 body { margin:0; overflow:hidden; background:#152435 }
@@ -23,6 +23,9 @@ def run(term):
     cols, rows = min(size.columns, 88), min(size.lines, 33)
     width = cols * caps.cell_css.w
     hz = int(os.getenv("OVERLAY_HZ", "60"))
+    wire = os.getenv("OVERLAY_WIRE", "sdk")
+    if wire not in ("sdk", "plain"):
+        raise ValueError("OVERLAY_WIRE must be sdk or plain")
     if not 1 <= hz <= 240:
         raise ValueError("OVERLAY_HZ must be between 1 and 240")
     text = "".join(f"<div>line {i:02}   ready</div>" for i in range(32))
@@ -52,7 +55,14 @@ def run(term):
                 continue
             tick = max(tick, int((time.monotonic() - start) * hz))
             offset = width * (1 - abs(tick % (2 * hz) / hz - 1))
-            term.delta("overlay", move("current", -offset), move("next", width - offset))
+            ops = move("current", -offset), move("next", width - offset)
+            if wire == "plain":
+                # This overlay never requests pacing. Match a sender that
+                # emits the encoded command without the SDK's ack stamp.
+                term.out.write(delta("overlay", *ops).encode())
+                term.out.flush()
+            else:
+                term.delta("overlay", *ops)
             tick += 1
     finally:
         term.delete("overlay")

@@ -96,7 +96,9 @@ Each line after the header is one event, a JSON object:
 | `term.parse` | span | a batch of output parsed on `io-reader` (`a.n`), with every hotty command in it |
 | `term.osc` | span | one hotty command handed to hotty-blitz and applied (`a.n`) |
 | `term.lock` | span | a thread waits 20 µs or more for the terminal's lock (`a.fn`: where): GTK's main thread on the input path (a key, the pointer, the IME's point), or the renderer at the start of a frame (`updateFrame`). `io-reader` holds the lock while it parses and paints output |
-| `term.render` | span | hotty-blitz renders the dirty surfaces into their images: on `io-reader` after output, on GTK's main thread after input the host handles (hover, a field, the wheel) |
+| `term.paint.defer` | instant | GTK host schedules a short wait for a newer delta. `a.wait` is the maximum requested wait and `a.period` the display interval, both in ns. Any new paint request can end the wait early. |
+| `term.paint.coalesced` | instant | Another update to the same image arrived before the deadline. The painter can now render both updates together. |
+| `term.render` | span | hotty-blitz renders dirty surfaces or collects an asynchronous result. Output repaints usually run on the paint thread. Count `blitz.paint` for actual raster work. |
 | `term.draw` | span | the renderer thread draws a frame and exports it |
 | `term.upload` | span | inside `term.draw`: the images' textures updated |
 | `term.redraw` | instant | the renderer's redraw reaches GTK's main thread, which queues a draw |
