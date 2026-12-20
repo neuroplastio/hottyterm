@@ -21,6 +21,7 @@
 # HOTTYTERM_BIN is that binary: the fork's build by default, or a release's
 # (the installed /usr/lib/hottyterm/bin/hottyterm takes a library the same
 # way, ahead of its RUNPATH).
+# PERF_EXAMPLE=overlay runs a reversible slide at OVERLAY_HZ (default 60).
 # PERF_EXAMPLE (dash), PERF_WARMUP (4) and PERF_SECS (10) set the rest.
 set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,6 +36,11 @@ HOTTY="$(find_dir SPEC.md "${HOTTY_DIR:-}" "$(dirname "$HERE")/../hotty/main")" 
 BIN="${HOTTYTERM_BIN:-$FORK/zig-out/bin/hottyterm}"
 command -v perf >/dev/null || { echo "perf is not installed" >&2; exit 1; }
 EX="${PERF_EXAMPLE:-dash}"; WARM="${PERF_WARMUP:-4}"; SECS="${PERF_SECS:-10}"
+example="$HOTTY/examples/$EX.py"
+if [ "$EX" = overlay ]; then
+  example="$HERE/scripts/perf-overlay.py"
+  export PYTHONPATH="$HOTTY/clients/python${PYTHONPATH:+:$PYTHONPATH}"
+fi
 ROUNDS=1
 case "${1:-}" in [0-9]*) ROUNDS=$1; shift ;; esac
 [ $# -gt 0 ] || set -- "build="
@@ -63,7 +69,7 @@ while [ $r -lt "$ROUNDS" ]; do
     if [ -n "$dir" ] && [ -x "$dir/bin/hottyterm" ]; then bin="$dir/bin/hottyterm"; else lib=$dir; fi
     o="$OUT/$name.$r"
     LD_LIBRARY_PATH="$lib" "$bin" --gtk-single-instance=false \
-      --window-decoration=false -e python3 "$HOTTY/examples/$EX.py" 2>"$o.log" &
+      --window-decoration=false -e python3 "$example" 2>"$o.log" &
     pid=$!
     sleep "$WARM"
     a=$(cpu $pid)

@@ -9,7 +9,100 @@ behind it, which also weighed GPU rendering, is neuroplastio's research note
 R-5. How long an input takes to reach the screen is
 [feel.md](feel.md).
 
-## The case measured
+## Transition performance plan
+
+Aim for one distinct pose per refresh during continuous movement. At 60 Hz
+the budget is 16.67 ms, at 120 Hz it is 8.33 ms. On a real display, target
+fewer than 1% missed refreshes and p95 input-to-presentation below two
+refresh intervals. Track first movement, steady motion and settling
+separately. A GTK snapshot counts work submitted by the host. Only
+presentation feedback or a display recording can confirm what was shown.
+
+The desktop swipe currently moves two panes by sending HTML deltas.
+Blitz paints the overlay on the CPU. The terminal can use GL to show it
+and still pay for painting and copying the pixels on every move. A 0.13
+motion stage is a separate path with host-local timing and CPU composition.
+Measure both before attributing a slow swipe to the stage.
+
+### Order of work
+
+1. **Remove redundant pixel copies** (patch 0051, results below). Keep the
+   buffer that the presenter holds immutable. Skip a stale rectangle only
+   when a single new write covers all of it. This applies to the layer store
+   and to the Wayland shared-memory buffers.
+2. **Locate missed refreshes on the live path.** Correlate input, application
+   output, PTY arrival, layout, paint, copy, upload and presentation by pose.
+   Compare a live swipe with replay of the same deltas. If input or the app
+   is late, address that before tuning rasterization. For superseded work,
+   apply deltas in order but paint only the latest pose per refresh. Keep
+   start, release, cancellation, final state and replies. Verify a reversal
+   through zero, a hold and a single commit on release.
+3. **Move translation to the GPU.** Extend the existing retained feedback
+   layers to two independently moving panes. Cache their pixels once, then
+   send fractional transforms, clips, opacity and stacking order to the
+   presenter. Start with simple clipped translations in GTK. Compare with
+   the flat path and keep it for unsupported effects. Invalidate on content,
+   geometry, font, theme or scale change. Bound cache memory and release
+   unused textures. The steady-state target is zero full-pane rasterizations,
+   copies or uploads for a transform alone.
+4. **Reuse those layers for local motion stages and native cells.** Capture
+   visible cells once on the GPU, animate the snapshot and return to the
+   live grid at rest without resizing the PTY. Keep live docks outside the
+   moving region interactive. Verify paint bounds, hit testing, focus and
+   cancellation before using stages over an inset desktop. Track any new
+   containment semantics separately from renderer optimizations. Verify
+   the same cases on Metal.
+
+Ship each improvement separately after `make check`, visual comparisons
+and alternating runs against the prior build. Record p50/p95 times, bytes
+copied, per-thread counters, display rate, scale and load. Include 1× and
+2×, horizontal and vertical reversals, small dashboard updates and a busy
+terminal behind the overlay. Keep a fallback or revert the individual
+patch if it changes pixels, drops gesture boundaries or regresses cadence.
+
+### First measurement, 2026-12-20
+
+Compared `ed37622` and that build with 0051, both with hotty-blitz
+`257e73b`, on a headless 2400×1500 Wayland display at 2×. Replayed a
+recorded PLX overlay independently of its application, three alternating
+runs per build, three seconds per input rate per run. Each 1672×1320
+RGBA image is 8,828,160 bytes. Times below are pooled across runs.
+
+| Input | Layer store median bytes, before → after | Store p50 / p95 (ms) | GTK snapshot interval p50 / p95 (ms) |
+| --- | --- | --- | --- |
+| 60 Hz | 17,656,320 → 8,828,160 | 1.035 / 1.394 → 0.540 / 0.829 | 16.65 / 22.10 → 16.68 / 21.79 |
+| 120 Hz | 17,656,320 → 8,828,160 | 1.034 / 1.535 → 0.527 / 0.755 | 16.18 / 16.45 → 16.17 / 16.43 |
+
+All six held screenshot checkpoints matched byte for byte across the
+six runs. The store counter excludes the Wayland copy. The 120 Hz input
+still produced about 60 snapshots/s on this display. The store saved
+about half a millisecond per update. Cadence barely moved. The isolated
+replay did not reproduce the low FPS reported in the full application.
+
+For a public equivalent workload, use the two-pane reversing slide with
+the Hotty 0.13 Python SDK. Pass two build directories containing
+`bin/hottyterm` and set `HOTTY_DIR` to the protocol checkout.
+
+```sh
+PERF_EXAMPLE=overlay PERF_WARMUP=2 PERF_SECS=6 scripts/perf.sh 3 \
+    new=/path/to/new/zig-out old=/path/to/old/zig-out
+```
+
+With tracing off, 60 updates/s and load 2.19–2.75, the three alternating
+rounds averaged the following per six seconds.
+
+| Build | User instructions | User cycles | CPU time |
+| --- | ---: | ---: | ---: |
+| ed37622 | 10,896 M | 9,193 M | 3.31 s |
+| + 0051 | 10,742 M | 9,032 M | 3.36 s |
+
+Instructions fell 1.4%. Cycle and CPU time ranges overlapped. This is
+a measured reduction in memory traffic with little change to total cost.
+Set `OVERLAY_HZ=120` for the faster feed. Run separately with
+`HOTTY_TRACE` pointing to a directory to examine
+`term.layer.store_flat_copy` and `term.snapshot`.
+
+## Dashboard baseline
 
 The test case is `dash.py`, one of hotty's examples: a single surface redrawn
 at 10 Hz. On hotty-blitz's headless display (2400×1500 at scale 2) the

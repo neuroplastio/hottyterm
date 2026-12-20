@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 20 Dec 2026 19:51:32 +0100
+Subject: [PATCH 51/51] hottyterm: skip layer repairs covered by new pixels
+
+A full-size delta otherwise copies the preceding frame before overwriting it. Do the coverage check at the store and at the Wayland buffer. Coalesce pending full-frame damage. Zero added lines in upstream files.
+---
+ src/apprt/gtk/hotty_subsurfaces.zig |  5 ++-
+ src/renderer/hotty_layers.zig       | 59 +++++++++++++++++++++++++++--
+ 2 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
+index 01a4d557..44ac931a 100644
+--- a/src/apprt/gtk/hotty_subsurfaces.zig
++++ b/src/apprt/gtk/hotty_subsurfaces.zig
+@@ -636,7 +636,10 @@ fn refresh(self: *Subsurfaces, s: *Sub) void {
+         return;
+     };
+     var bounds: ?Box = null;
+-    for (b.stale.rects.items) |r| unite(&bounds, writeRect(b, s.layout, t, r));
++    for (b.stale.rects.items) |r| {
++        if (hotty_layers.overwritten(r, changed)) continue;
++        unite(&bounds, writeRect(b, s.layout, t, r));
++    }
+     for (changed) |r| unite(&bounds, writeRect(b, s.layout, t, r));
+     b.stale.rects.clearRetainingCapacity();
+     for (s.buffers.items) |o| if (o != b and !o.retired) for (changed) |r| o.stale.add(r);
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index fcde156d..f425b612 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -75,6 +75,18 @@ pub const Region = struct {
+     }
+ };
+ 
++/// A buffer can skip repairing a stale rectangle only if a new write
++/// replaces every pixel in it. A bounding box around several writes can
++/// contain gaps. Keep the old repair in that case.
++pub fn overwritten(stale: Rect, writes: []const Rect) bool {
++    for (writes) |r| {
++        if (r.x <= stale.x and r.y <= stale.y and
++            @as(u64, r.x) + r.w >= @as(u64, stale.x) + stale.w and
++            @as(u64, r.y) + r.h >= @as(u64, stale.y) + stale.h) return true;
++    }
++    return false;
++}
++
+ fn bounds(a: Rect, b: Rect) Rect {
+     const x0 = @min(a.x, b.x);
+     const y0 = @min(a.y, b.y);
+@@ -696,13 +708,18 @@ const Layer = struct {
+     /// all of it.
+     fn write(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool, version: u64) ?usize {
+         const whole = [_]Rect{.{ .x = 0, .y = 0, .w = self.w, .h = self.h }};
+-        const rs: []const Rect = if (full) &whole else rects;
++        // A delta can damage the entire surface, for example when the
++        // contents of an overlay move together. The newest image then
++        // replaces all pending damage, including any skipped frames.
++        const replaces = full or overwritten(whole[0], rects);
++        const rs: []const Rect = if (replaces) &whole else rects;
+         const b = self.writable() orelse return null;
+         var copied: usize = 0;
+         // Up to date first with what changed since it was the newest, unless
+         // all of it is written now.
+-        if (!full) if (self.newest) |n| {
++        if (!replaces) if (self.newest) |n| {
+             for (b.stale.items()) |r| {
++                if (overwritten(r, rs)) continue;
+                 copy(b.data, self.w, n.data, @as(usize, self.w) * 4, r);
+                 copied +|= @as(usize, r.w) * r.h * 4;
+             }
+@@ -712,7 +729,12 @@ const Layer = struct {
+             copy(b.data, self.w, frame, stride, r);
+             copied +|= @as(usize, r.w) * r.h * 4;
+         }
+-        for (self.bufs.items) |o| if (o != b) for (rs) |r| o.stale.add(r);
++        for (self.bufs.items) |o| {
++            if (o == b) continue;
++            if (replaces) o.stale.len = 0;
++            for (rs) |r| o.stale.add(r);
++        }
++        if (replaces) self.pending.len = 0;
+         for (rs) |r| self.pending.add(r);
+         self.newest = b;
+         self.version = version;
+@@ -1418,6 +1440,37 @@ test "a write goes to a buffer the apprt does not hold, brought up to date" {
+     third.buffer.release();
+ }
+ 
++test "flat layer skips stale pixels overwritten by whole and partial deltas" {
++    const all: Rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 };
++    const middle: Rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 };
++    const left: Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    const right: Rect = .{ .x = 3, .y = 0, .w = 1, .h = 1 };
++    try std.testing.expect(!overwritten(middle, &.{ left, right }));
++    try std.testing.expect(overwritten(middle, &.{ left, all }));
++
++    var l: Layer = .{ .image_id = 1, .w = 4, .h = 2, .version = 0 };
++    defer l.deinit();
++    var px: [32]u8 = @splat(1);
++    try std.testing.expectEqual(32, l.write(&px, 16, &.{}, true, 1).?);
++    @memset(&px, 2);
++    try std.testing.expectEqual(32, l.write(&px, 16, &.{all}, false, 2).?);
++    @memset(&px, 3);
++    try std.testing.expectEqual(32, l.write(&px, 16, &.{all}, false, 3).?);
++    try std.testing.expectEqualSlices(u8, &px, l.newest.?.data);
++    try std.testing.expectEqualSlices(Rect, &.{all}, l.pending.items());
++
++    // The other buffer is stale everywhere. Repair it before the patch.
++    @memset(px[4..12], 4);
++    try std.testing.expectEqual(40, l.write(&px, 16, &.{middle}, false, 4).?);
++    @memset(px[4..12], 5);
++    try std.testing.expectEqual(8, l.write(&px, 16, &.{middle}, false, 5).?);
++    // Two new writes straddle the stale middle. It must still be repaired.
++    @memset(px[0..4], 6);
++    @memset(px[12..16], 7);
++    try std.testing.expectEqual(16, l.write(&px, 16, &.{ left, right }, false, 6).?);
++    try std.testing.expectEqualSlices(u8, &px, l.newest.?.data);
++}
++
+ test "a sync lets go of what it does not keep" {
+     var ls: Layers = .{};
+     defer ls.deinit();
