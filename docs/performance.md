@@ -60,6 +60,48 @@ copied, per-thread counters, display rate, scale and load. Include 1× and
 terminal behind the overlay. Keep a fallback or revert the individual
 patch if it changes pixels, drops gesture boundaries or regresses cadence.
 
+### Docked overview on GTK
+
+The inset overview is a regular HTML surface. A style delta with translation
+and uniform scale identifies a possible camera. Blitz compares the paint
+commands at a common transform. It keeps visible 512-pixel tiles, gives
+each an extra pixel for linear sampling and clips their edges to disjoint
+rectangles. The compositor transforms those tiles while the document stays
+at the current pose for hit testing. A repeating gradient can use one
+interior block across the background. Fixed controls have separate images.
+
+At rest a 120 ms timer requests a fresh flat paint at the final scale.
+Unsupported effects, a rejected scene, moving beyond the recorded margin
+or the memory limit also return to a full paint. During motion scaled text
+can soften and repeated dots can round to adjacent pixels. Set
+`HOTTY_CAMERA_LAYERS=0` to compare with flat rendering. This needs the
+v4 presenter and makes no change to PLX input, pacing or the 0.13 wire.
+
+Three alternating pairs on Yaga used PLX desktop ee4a66cba, 25 coloured
+pods, a visible navigation stripe and the same four 1.5 s pan and pinch
+gestures as the stage experiment below. At 2400×1500, scale 2, 60 Hz,
+load 1.4–2.5, the table gives mean process counts over the trial, total
+layer-store copies over twelve gesture windows and pooled p50 / p95 times
+in ms. Render calls under 50 µs are excluded. The output interval measures
+damage in the headless compositor. It cannot count distinct visible poses.
+
+| Camera | Instructions | CPU time | Copies | Host render | Output interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flat | 55.55 billion | 7.47 s | 12.03 GB | 3.27 / 11.19 | 16.17 / 16.49 |
+| Tiled | 9.76 billion | 2.17 s | 0.95 GB | 2.49 / 7.56 | 16.14 / 16.31 |
+
+The flat case already sustained the headless display rate. Two tiled pan
+intervals out of 1,100 output intervals exceeded 25 ms (50 and 62 ms).
+First-use uploads and switching back to flat paint still cost time.
+A separate GTK fixture compared a pan, zoom and reversal with the flat
+path. The settled PNGs were byte-identical.
+
+At 1200×750, scale 1, a single pair had 1.08 GB / 106 MB copied.
+Render p50 rose from 0.68 to 2.39 ms and p95 fell from 8.15 to 5.61 ms.
+The flat path includes cheap calls to drain queued work. The tiled path
+does its recording and presentation together. The p95 presentation
+interval stayed at 16.3 ms.
+
 ### Retained stage textures on GTK
 
 Patch 0057 negotiates version 4 of the hotty-blitz feedback presenter.

@@ -160,6 +160,9 @@ The hooks:
 - **[PLX desktop gestures](docs/plx-navigation.md)** on GTK let a client
   register swipe zones over ordinary cells, follow reversals until lift
   and open the overview with a pinch. This extension uses OSC 7280.
+- **[Docked overview on GTK](docs/performance.md#docked-overview-on-gtk)**
+  reuses visible tiles while panning and zooming an HTML surface. The host
+  paints the exact scale at rest. Set `HOTTY_CAMERA_LAYERS=0` to disable it.
 - **[Sliding panes on GTK](docs/performance.md#retained-pane-textures-on-gtk)** can
   reuse two textures over a fixed background. The compositor translates
   them in fractional pixels. Set `HOTTY_PANE_LAYERS=0` to turn this off
