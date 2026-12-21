@@ -102,6 +102,29 @@ The flat path includes cheap calls to drain queued work. The tiled path
 does its recording and presentation together. The p95 presentation
 interval stayed at 16.3 ms.
 
+### Retained views on Metal
+
+Patch 0058 uses the v4 presenter on macOS. A complete snapshot from the
+layer store pins its source buffers. The presenter uploads each unique
+visible buffer once to an sRGB IOSurface and shares it between views.
+Core Animation positions the images inside clipped layers. A pose alone
+changes layer geometry and opacity. Changed buffers still cost a CPU
+format conversion and upload. The terminal requests a flat frame if a
+scene cannot be installed.
+
+At rest a transparent rectangle exposes native cells. On the first moving
+frame a Metal blit takes the bound rectangle from the presented terminal
+texture into its own Display P3 target. The presenter waits for that
+one blit, then reuses the result, including across a switch to an HTML
+source during a reversible drag. Returning to live cells drops the
+snapshot. This does not resize the PTY or change how programs write text.
+
+`HOTTY_TRACE` records `term.metal.pose` (layer count),
+`term.metal.upload` and `term.metal.freeze` (bytes), and
+`term.metal.reject` (image ID). Use `HOTTY_STAGE_LAYERS=0` to compare
+with software composition. `HOTTY_NATIVE_CELLS=0` disables the cells
+capability independently. The PLX gesture zones on GTK are separate.
+
 ### Retained stage textures on GTK
 
 Patch 0057 negotiates version 4 of the hotty-blitz feedback presenter.
@@ -124,7 +147,7 @@ grid reappears. No PTY resize is needed.
 
 This applies to `motion=1`. A regular HTML surface with CSS pan and
 zoom, including the docked PLX overview, takes a different path.
-Input routing, inset containment and Metal are unchanged.
+Patch 0057 leaves input routing, inset containment and Metal unchanged.
 
 #### Stage measurements on 2026-12-20 and 2026-12-21
 

@@ -147,12 +147,13 @@ The hooks:
   `blitz.pace.answer` and `blitz.pace.flush`.
 - **Motion stages and native cells** (hotty 0.13, SPEC §5.6): a program
   prepares several arrangements of its surfaces, and hotty-blitz shows the
-  move between them under the pointer, on its own clock. On GTK a view can
+  move between them under the pointer, on its own clock. On GTK and macOS a view can
   be cells of the screen: they move as they were when the motion began, and
-  are live again at rest. GTK [reuses textures](docs/performance.md#retained-stage-textures-on-gtk)
+  are live again at rest. [GTK](docs/performance.md#retained-stage-textures-on-gtk)
+  and [Metal](docs/performance.md#retained-views-on-metal) reuse textures
   for camera moves and transitions, including a frozen grid during reversal.
   Set `HOTTY_STAGE_LAYERS=0` to use software composition with the same
-  protocol. macOS has stages without cells. `HOTTY_MOTION=0`
+  protocol. `HOTTY_MOTION=0`
   turns both off and `HOTTY_NATIVE_CELLS=0` the cells; programs then hear
   that the terminal lacks them, and everything else works as before.
   hotty-blitz's [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
@@ -160,10 +161,10 @@ The hooks:
 - **[PLX desktop gestures](docs/plx-navigation.md)** on GTK let a client
   register swipe zones over ordinary cells, follow reversals until lift
   and open the overview with a pinch. This extension uses OSC 7280.
-- **[Docked overview on GTK](docs/performance.md#docked-overview-on-gtk)**
+- **[Docked overview on GTK and macOS](docs/performance.md#docked-overview-on-gtk)**
   reuses visible tiles while panning and zooming an HTML surface. The host
   paints the exact scale at rest. Set `HOTTY_CAMERA_LAYERS=0` to disable it.
-- **[Sliding panes on GTK](docs/performance.md#retained-pane-textures-on-gtk)** can
+- **[Sliding panes on GTK and macOS](docs/performance.md#retained-pane-textures-on-gtk)** can
   reuse two textures over a fixed background. The compositor translates
   them in fractional pixels. Set `HOTTY_PANE_LAYERS=0` to turn this off
   independently of canvas feedback.

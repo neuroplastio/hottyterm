@@ -1,0 +1,559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 21 Dec 2026 09:46:30 +0100
+Subject: [PATCH 58/58] hottyterm: composite views and native cells on Metal
+
+Attach before the first PTY query. Keep source buffers until the replacement tree is ready, and blit one frozen grid per move. Change two existing hook lines in upstream Metal.zig and add one hook in Surface.zig. All other code lives in Hotty files.
+---
+ src/Surface.zig                    |   2 +
+ src/renderer/Metal.zig             |   4 +-
+ src/renderer/hotty_layers.zig      |   7 +-
+ src/renderer/metal/HottyLayers.zig | 324 ++++++++++++++++++++++++++++-
+ src/termio/hotty.zig               |  16 +-
+ 5 files changed, 340 insertions(+), 13 deletions(-)
+
+diff --git a/src/Surface.zig b/src/Surface.zig
+index aa99e98b..5c162103 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -653,6 +653,8 @@ pub fn init(
+         .config_conditional_state = app.config_conditional_state,
+     };
+ 
++    hotty.attachLayers(self); // hottyterm: before a program can query the host
++
+     // The command we're going to execute
+     const command: ?configpkg.Command = command: {
+         if (app.first) {
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+index 83633524..1864c4a1 100644
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -153,7 +153,7 @@ pub fn init(
+ 
+     return .{
+         .layer = layer,
+-        .hotty = HottyLayers.create(layer.layer) catch null,
++        .hotty = HottyLayers.create(layer.layer, queue) catch null,
+         .device = device,
+         .queue = queue,
+         .blending = opts.config.blending,
+@@ -276,7 +276,7 @@ pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
+         const renderer: *Renderer = @alignCast(@fieldParentPtr("api", self));
+         return renderer.pushFrame(try Headless.read(target.surface, target.width, target.height));
+     }
+-    if (self.hotty) |h| h.stage(target.surface, target.hotty_geometry.items);
++    if (self.hotty) |h| h.stage(target.surface, target.texture, target.hotty_geometry.items);
+     if (sync) {
+         self.layer.setSurfaceSync(target.surface, self.hotty);
+     } else {
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 67565428..9a44e7a3 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -379,6 +379,8 @@ pub const FeedbackRun = struct {
+ 
+ /// An immutable presentation, retained independently of subsequent writes.
+ pub const FeedbackSnapshot = struct {
++    width: u32 = 0,
++    height: u32 = 0,
+     views: ?*Views = null,
+     panes: ?[2]Pane = null,
+     generation: u64,
+@@ -1507,7 +1509,10 @@ pub const Layers = struct {
+         const l = self.forImage(image_id) orelse return .{ .flat = null };
+         if (l.feedback) |*scene| {
+             scene.taken = scene.sequence;
+-            return .{ .feedback = scene.snapshot() };
++            var snap = scene.snapshot();
++            snap.width = l.w;
++            snap.height = l.h;
++            return .{ .feedback = snap };
+         }
+         return .{ .flat = if (flat_version) |version| takeFlat(l, version, changed) else null };
+     }
+diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
+index 0bd01b43..5f1a0818 100644
+--- a/src/renderer/metal/HottyLayers.zig
++++ b/src/renderer/metal/HottyLayers.zig
+@@ -39,6 +39,8 @@ const MAX_SLOTS = 4;
+ refs: std.atomic.Value(u32) = .init(1),
+ /// The terminal's layer, which holds `container`.
+ root: objc.Object,
++queue: objc.Object,
++terminal: ?objc.Object = null,
+ /// Holds the layers, flipped so they lay out from the top left as the
+ /// terminal does.
+ container: ?objc.Object = null,
+@@ -55,6 +57,7 @@ entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+ changed: std.ArrayListUnmanaged(Rect) = .empty,
+ 
+ const Staged = struct {
++    texture: ?objc.Object = null,
+     surface: ?*IOSurface = null,
+     geometry: std.ArrayListUnmanaged(Geometry) = .empty,
+ };
+@@ -66,6 +69,7 @@ const Slot = struct {
+ };
+ 
+ const Entry = struct {
++    scene: Scene = .{},
+     /// Clips to where the surface shows; `content` shows its pixels.
+     clip: objc.Object,
+     content: objc.Object,
+@@ -114,6 +118,7 @@ const Entry = struct {
+     }
+ 
+     fn deinit(self: *Entry) void {
++        self.scene.deinit();
+         self.dropSlots();
+         self.slots.deinit(alloc);
+         self.dropLoopLayers();
+@@ -126,9 +131,9 @@ const Entry = struct {
+     }
+ };
+ 
+-pub fn create(root: objc.Object) !*HottyLayers {
++pub fn create(root: objc.Object, queue: objc.Object) !*HottyLayers {
+     const self = try alloc.create(HottyLayers);
+-    self.* = .{ .root = root.retain() };
++    self.* = .{ .root = root.retain(), .queue = queue.retain() };
+     return self;
+ }
+ 
+@@ -146,7 +151,12 @@ pub fn release(self: *HottyLayers) void {
+         c.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
+         c.release();
+     }
+-    for (&self.staged) |*s| s.geometry.deinit(alloc);
++    for (&self.staged) |*s| {
++        if (s.texture) |tex| tex.release();
++        s.geometry.deinit(alloc);
++    }
++    if (self.terminal) |tex| tex.release();
++    self.queue.release();
+     self.geometry.deinit(alloc);
+     hotty_layers.Layers.freeRects(&self.changed);
+     self.root.release();
+@@ -159,6 +169,8 @@ pub fn attach(self: *HottyLayers, store: *hotty_layers.Layers) void {
+     store.setNotifier(.{ .ctx = self, .f = &notify });
+     self.store.store(store, .release);
+     store.plays_loops.store(true, .release);
++    store.feedback_texture_limit.store(16384, .release);
++    store.plays_feedback.store(true, .release);
+     store.enabled.store(true, .release);
+ }
+ 
+@@ -186,12 +198,14 @@ fn queuedUpdate(ctx: ?*anyopaque) callconv(.c) void {
+ 
+ /// Where the layers show in the terminal frame drawn into `surface`.
+ /// The frame's completion, before it is shown.
+-pub fn stage(self: *HottyLayers, surface: *IOSurface, geometry: []const Geometry) void {
++pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geometry: []const Geometry) void {
+     if (self.store.load(.acquire) == null) return;
+     self.staged_mutex.lockUncancelable(global.io());
+     defer self.staged_mutex.unlock(global.io());
+     const s = &self.staged[self.staged_next];
+     self.staged_next = (self.staged_next + 1) % self.staged.len;
++    if (s.texture) |tex| tex.release();
++    s.texture = texture.retain();
+     s.surface = surface;
+     s.geometry.clearRetainingCapacity();
+     s.geometry.appendSlice(alloc, geometry) catch {
+@@ -212,6 +226,9 @@ pub fn presented(self: *HottyLayers, surface: *IOSurface) void {
+             if (self.staged[k].surface == surface) break &self.staged[k];
+         } else return;
+         std.mem.swap(std.ArrayListUnmanaged(Geometry), &self.geometry, &found.geometry);
++        if (self.terminal) |tex| tex.release();
++        self.terminal = found.texture;
++        found.texture = null;
+         found.surface = null;
+     }
+     self.update(true);
+@@ -255,7 +272,7 @@ fn update(self: *HottyLayers, laid_out: bool) void {
+             gop.value_ptr.* = .{ .clip = clip, .content = content };
+         }
+         const e = gop.value_ptr;
+-        const r = self.refresh(store, g.image_id, e, scale);
++        const r = self.refresh(store, g, e, scale);
+         if (!laid_out and !r.resized and !r.looped and gop.found_existing) continue;
+         if (e.w == 0 or e.h == 0 or g.source_w == 0 or g.source_h == 0) continue;
+         e.clip.setProperty("zPosition", @as(f64, @floatFromInt(i)));
+@@ -279,6 +296,7 @@ fn update(self: *HottyLayers, laid_out: bool) void {
+         e.kx = sx / scale;
+         e.ky = sy / scale;
+         e.layoutLoops();
++        e.scene.layout(e, scale);
+     }
+ 
+     if (!laid_out) return;
+@@ -303,7 +321,25 @@ const Refreshed = struct {
+ 
+ /// Writes image `id`'s new pixels into an IOSurface of `e` the window
+ /// server is not reading, and shows it, with the loops that play over it.
+-fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry, scale: f64) Refreshed {
++fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, g: Geometry, e: *Entry, scale: f64) Refreshed {
++    const id = g.image_id;
++    const t = switch (store.takePresentation(id, e.version, &self.changed)) {
++        .flat => |f| f orelse return .{},
++        .feedback => |snap| {
++            var keep = false;
++            defer if (!keep) snap.release();
++            if (snap.rejected) return .{};
++            if (e.scene.snapshot) |old| if (old.generation == snap.generation and old.sequence == snap.sequence) return .{};
++            e.scene.install(self, g, e, snap) catch {
++                trace.instantN("term.metal.reject", id);
++                _ = store.rejectFeedback(id, snap.generation);
++                return .{};
++            };
++            trace.instantN("term.metal.pose", e.scene.parts.items.len);
++            keep = true;
++            return .{ .resized = true };
++        },
++    };
+     // A slot to write first: one not shown, else a new one.
+     var free: ?usize = null;
+     for (e.slots.items, 0..) |s, i| {
+@@ -317,7 +353,6 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry,
+         free = if (e.newest == 0) 1 else 0;
+     }
+ 
+-    const t = store.take(id, e.version, &self.changed) orelse return .{};
+     defer t.buffer.release();
+     var loops = t.loops;
+     defer if (loops) |l| l.release();
+@@ -356,6 +391,8 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry,
+     };
+     const result: Refreshed = .{ .resized = resized, .looped = looped };
+     if (changed.len == 0 and e.newest != null) {
++        e.scene.flat(self, g, e, t.cells);
++        e.scene.layout(e, scale);
+         e.version = t.version;
+         return result;
+     }
+@@ -412,6 +449,8 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, id: u32, e: *Entry,
+     e.newest = at;
+     e.version = t.version;
+     e.content.setProperty("contents", slot.surface);
++    e.scene.flat(self, g, e, t.cells);
++    e.scene.layout(e, scale);
+     return result;
+ }
+ 
+@@ -584,3 +623,274 @@ extern "c" fn IOSurfaceIsInUse(surface: *IOSurface) bool;
+ extern "c" fn CACurrentMediaTime() f64;
+ const mc = macos.c;
+ extern "c" fn dispatch_async_f(queue: *anyopaque, ctx: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
++
++// A retained scene lives on the main thread. The snapshot pins buffer
++// identities until the next complete scene is ready. Multiple views of a
++// source share one IOSurface. Only poses change on a transform-only frame.
++const Target = @import("Target.zig");
++const trace = @import("../../termio/hotty.zig").trace;
++const mtl = @import("api.zig");
++const Snapshot = hotty_layers.FeedbackSnapshot;
++
++const Part = struct {
++    clip: objc.Object,
++    image: objc.Object,
++    bounds: Rect = undefined,
++    dest: [4]f32 = undefined,
++
++    fn create() !Part {
++        const clip = (try IOSurfaceLayer.init()).layer;
++        errdefer clip.release();
++        const image = (try IOSurfaceLayer.init()).layer;
++        clip.setProperty("masksToBounds", true);
++        image.setProperty("contentsGravity", macos.animation.kCAGravityResize);
++        clip.msgSend(void, objc.sel("addSublayer:"), .{image.value});
++        return .{ .clip = clip, .image = image };
++    }
++
++    fn deinit(p: *Part) void {
++        p.clip.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
++        p.image.release();
++        p.clip.release();
++    }
++
++    fn show(p: *Part, surface: *IOSurface, bounds: Rect, dest: [4]f32, alpha: f32) void {
++        p.bounds = bounds;
++        p.dest = dest;
++        p.image.setProperty("contents", surface);
++        p.image.setProperty("opacity", alpha);
++    }
++
++    fn layout(p: *const Part, kx: f64, ky: f64, scale: f64) void {
++        const r = p.bounds;
++        const x: f64 = @floatFromInt(r.x);
++        const y: f64 = @floatFromInt(r.y);
++        p.clip.setProperty("contentsScale", scale);
++        p.image.setProperty("contentsScale", scale);
++        p.clip.setProperty("frame", graphics.Rect.init(x * kx, y * ky, @as(f64, @floatFromInt(r.w)) * kx, @as(f64, @floatFromInt(r.h)) * ky));
++        p.image.setProperty("frame", graphics.Rect.init((p.dest[0] - x) * kx, (p.dest[1] - y) * ky, p.dest[2] * kx, p.dest[3] * ky));
++    }
++};
++
++const Images = struct {
++    map: std.AutoHashMapUnmanaged(*hotty_layers.Buffer, *IOSurface) = .empty,
++    ground: ?*IOSurface = null,
++
++    fn deinit(images: *Images, kept: ?*const Images) void {
++        var it = images.map.iterator();
++        while (it.next()) |kv| {
++            if (kept) |other| if (other.map.contains(kv.key_ptr.*)) continue;
++            kv.value_ptr.*.deinit();
++        }
++        images.map.deinit(alloc);
++        if (images.ground) |s| if (kept == null or kept.?.ground != s) s.deinit();
++        images.* = .{};
++    }
++
++    fn upload(w: u32, h: u32, rgba: []const u8) !*IOSurface {
++        const space = try graphics.ColorSpace.createNamed(.sRGB);
++        defer space.release();
++        const s = try IOSurface.init(.{ .width = @intCast(w), .height = @intCast(h), .pixel_format = .@"32BGRA", .bytes_per_element = 4, .colorspace = space });
++        errdefer s.deinit();
++        if (IOSurfaceLock(s, 0, null) != 0) return error.SurfaceBusy;
++        defer _ = IOSurfaceUnlock(s, 0, null);
++        writeBgra(@ptrCast(IOSurfaceGetBaseAddress(s)), IOSurfaceGetBytesPerRow(s), rgba, w, .{ .x = 0, .y = 0, .w = w, .h = h });
++        trace.instantN("term.metal.upload", @as(usize, w) * h * 4);
++        return s;
++    }
++
++    fn add(images: *Images, old: *const Images, b: *hotty_layers.Buffer, w: u32, h: u32) !void {
++        if (images.map.contains(b)) return;
++        try images.map.ensureUnusedCapacity(alloc, 1);
++        const surface = old.map.get(b) orelse try upload(w, h, b.data);
++        images.map.putAssumeCapacity(b, surface);
++    }
++};
++
++const Scene = struct {
++    snapshot: ?Snapshot = null,
++    images: Images = .{},
++    parts: std.ArrayListUnmanaged(Part) = .empty,
++    frozen: ?Target = null,
++    // Flat motion puts the frozen grid behind the hole in the HTML.
++    behind: ?Part = null,
++
++    fn dropScene(scene: *Scene) void {
++        for (scene.parts.items) |*p| p.deinit();
++        scene.parts.clearRetainingCapacity();
++        scene.images.deinit(null);
++        if (scene.snapshot) |snap| snap.release();
++        scene.snapshot = null;
++    }
++
++    fn dropBehind(scene: *Scene) void {
++        if (scene.behind) |*p| p.deinit();
++        scene.behind = null;
++    }
++
++    fn thaw(scene: *Scene) void {
++        if (scene.frozen) |*target| target.deinit();
++        scene.frozen = null;
++    }
++
++    fn deinit(scene: *Scene) void {
++        scene.dropScene();
++        scene.dropBehind();
++        scene.thaw();
++        scene.parts.deinit(alloc);
++    }
++
++    fn layout(scene: *Scene, e: *const Entry, scale: f64) void {
++        for (scene.parts.items) |*p| p.layout(e.kx, e.ky, scale);
++        if (scene.behind) |*p| p.layout(e.kx, e.ky, scale);
++    }
++
++    // One cropped blit on the terminal's own queue. Keep it through the
++    // switch to an HTML backing, since the user can reverse across it.
++    fn freeze(scene: *Scene, host: *HottyLayers, g: Geometry, src: [4]u32) !void {
++        if (scene.frozen != null) return;
++        const tex = host.terminal orelse return error.NoTerminal;
++        const x = @as(i64, g.x) - g.source_x + src[0];
++        const y = @as(i64, g.y) - g.source_y + src[1];
++        if (x < 0 or y < 0 or src[2] == 0 or src[3] == 0 or
++            x + src[2] > tex.getProperty(c_ulong, "width") or y + src[3] > tex.getProperty(c_ulong, "height")) return error.InvalidCrop;
++        var target = try Target.init(.{
++            .device = tex.msgSend(objc.Object, objc.sel("device"), .{}),
++            .width = src[2],
++            .height = src[3],
++            .pixel_format = @fromBackingInt(@intCast(tex.getProperty(c_ulong, "pixelFormat"))),
++            .storage_mode = .shared,
++        });
++        errdefer target.deinit();
++        const cb = host.queue.msgSend(objc.Object, objc.sel("commandBuffer"), .{});
++        const blit = cb.msgSend(objc.Object, objc.sel("blitCommandEncoder"), .{});
++        const zero: c_ulong = 0;
++        blit.msgSend(void, objc.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), .{
++            tex,                                                          zero,           zero, mtl.MTLOrigin{ .x = @intCast(x), .y = @intCast(y), .z = 0 },
++            mtl.MTLSize{ .width = src[2], .height = src[3], .depth = 1 }, target.texture, zero, zero,
++            mtl.MTLOrigin{ .x = 0, .y = 0, .z = 0 },
++        });
++        blit.msgSend(void, objc.sel("endEncoding"), .{});
++        cb.msgSend(void, objc.sel("commit"), .{});
++        cb.msgSend(void, objc.sel("waitUntilCompleted"), .{});
++        if (cb.getProperty(c_ulong, "status") != 4) return error.MetalFailed;
++        trace.instantN("term.metal.freeze", @as(usize, src[2]) * src[3] * 4);
++        scene.frozen = target;
++    }
++
++    fn flat(scene: *Scene, host: *HottyLayers, g: Geometry, e: *Entry, cells: ?hotty_layers.CellPose) void {
++        scene.dropScene();
++        const c = cells orelse {
++            scene.dropBehind();
++            scene.thaw();
++            return;
++        };
++        if (c.live) {
++            scene.dropBehind();
++            scene.thaw();
++            return;
++        }
++        scene.freeze(host, g, c.source) catch {
++            scene.dropBehind();
++            return;
++        };
++        if (scene.behind == null) {
++            scene.behind = Part.create() catch return;
++            scene.behind.?.clip.setProperty("zPosition", @as(f64, -1));
++            e.clip.msgSend(void, objc.sel("addSublayer:"), .{scene.behind.?.clip.value});
++        }
++        var dest = c.dest;
++        dest[0] -= @floatFromInt(g.source_x);
++        dest[1] -= @floatFromInt(g.source_y);
++        scene.behind.?.show(scene.frozen.?.surface, .{ .x = 0, .y = 0, .w = g.source_w, .h = g.source_h }, dest, 1);
++    }
++
++    // Prepare everything that can fail before changing the displayed tree.
++    // On success the scene owns the store snapshot until its replacement.
++    fn install(scene: *Scene, host: *HottyLayers, g: Geometry, e: *Entry, t: Snapshot) !void {
++        var next: Images = .{};
++        errdefer next.deinit(&scene.images);
++        var count: usize = 0;
++        var bound = false;
++        if (t.views) |views| {
++            const bg = views.ground;
++            bound = bg[3] != 0;
++            if (bound) {
++                const prior = if (scene.snapshot) |snap| snap.views else null;
++                next.ground = if (prior != null and std.meta.eql(prior.?.ground, bg)) scene.images.ground else try Images.upload(1, 1, &bg);
++                count += 1;
++            }
++            for (views.list) |v| {
++                if (v.key == 0) {
++                    try scene.freeze(host, g, v.cells);
++                } else {
++                    const src = views.sources.get(v.key).?;
++                    try next.add(&scene.images, src.buffer, src.w, src.h);
++                }
++                count += 1;
++            }
++        } else {
++            for (t.runs) |run| if (run) |r| {
++                try next.add(&scene.images, r.buffer, r.w, r.h);
++                count += 1;
++            };
++        }
++        try scene.parts.ensureTotalCapacity(alloc, count);
++        const start = scene.parts.items.len;
++        errdefer while (scene.parts.items.len > start) {
++            var p = scene.parts.pop().?;
++            p.deinit();
++        };
++        while (scene.parts.items.len < count) scene.parts.appendAssumeCapacity(try Part.create());
++        for (start..@max(start, count)) |i| e.content.msgSend(void, objc.sel("addSublayer:"), .{scene.parts.items[i].clip.value});
++        while (scene.parts.items.len > count) {
++            var p = scene.parts.pop().?;
++            p.deinit();
++        }
++        scene.dropBehind();
++        if (!bound) scene.thaw();
++        const whole: Rect = .{ .x = 0, .y = 0, .w = t.width, .h = t.height };
++        var index: usize = 0;
++        if (t.views) |views| {
++            if (next.ground) |s| {
++                scene.parts.items[0].show(s, whole, .{ 0, 0, @floatFromInt(t.width), @floatFromInt(t.height) }, 1);
++                index += 1;
++            }
++            for (views.list) |v| {
++                const s = if (v.key == 0) scene.frozen.?.surface else next.map.get(views.sources.get(v.key).?.buffer).?;
++                scene.parts.items[index].show(s, v.clip, v.dest, v.alpha);
++                index += 1;
++            }
++        } else {
++            for (t.runs, 0..) |run, i| if (run) |r| {
++                var bounds = whole;
++                var dest = [4]f32{ 0, 0, @floatFromInt(r.w), @floatFromInt(r.h) };
++                if (t.panes) |panes| {
++                    if (i != 0) {
++                        dest[0] = panes[i - 1].x;
++                        dest[1] = panes[i - 1].y;
++                    }
++                } else if (i == 1) {
++                    bounds = t.clip;
++                    dest[0] = @floatFromInt(@as(i64, t.origin_x) + t.dx);
++                    dest[1] = @floatFromInt(@as(i64, t.origin_y) + t.dy);
++                }
++                scene.parts.items[index].show(next.map.get(r.buffer).?, bounds, dest, 1);
++                index += 1;
++            };
++        }
++        scene.images.deinit(&next);
++        if (scene.snapshot) |snap| snap.release();
++        scene.images = next;
++        scene.snapshot = t;
++        if (e.loops) |l| l.release();
++        e.loops = null;
++        e.dropLoopLayers();
++        e.loop_rects.clearRetainingCapacity();
++        e.dropSlots();
++        e.version = 0;
++        e.w = t.width;
++        e.h = t.height;
++        e.content.setProperty("contents", @as(?*anyopaque, null));
++    }
++};
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 204e6065..7f5e56a2 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -52,6 +52,16 @@ const ready_output = @import("hotty_ready.zig");
+ 
+ const log = std.log.scoped(.hotty);
+ 
++/// A query can be the first bytes from the PTY, before any kitty image
++/// update. Announce native cells only once the Metal presenter is attached.
++pub fn attachLayers(s: *Surface) void {
++    if (comptime builtin.os.tag == .macos and !build_config.hottyterm_headless) {
++        if (comptime @hasDecl(@TypeOf(s.renderer.api), "hottyLayers")) {
++            s.renderer.api.hottyLayers(&s.renderer_state.hotty_layers);
++        }
++    }
++}
++
+ /// The GTK clock is sampled on the main thread. The painter only reads
+ /// the period and timestamp. Old samples expire, including when hidden.
+ pub fn noteSnapshot(s: *Surface, widget: anytype) void {
+@@ -1800,9 +1810,9 @@ pub const Hotty = struct {
+         self.feedback_checked = false;
+         if (self.host) |h| {
+             self.inlet = hotty_host_inlet(h);
+-            // GTK draws cells in a motion stage (SPEC §5.6) under its layer;
++            // GTK and Metal draw cells in a motion stage (SPEC §5.6);
+             // HOTTY_NATIVE_CELLS=0 turns it off.
+-            if (comptime apprt.runtime == apprt.gtk) {
++            if (comptime apprt.runtime == apprt.gtk or (builtin.os.tag == .macos and !build_config.hottyterm_headless)) {
+                 const off = if (std.posix.system.getenv("HOTTY_NATIVE_CELLS")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+                 if (self.layers().on() and !off) hotty_host_set_native_cells(h, onCellPose);
+             }
+@@ -2747,7 +2757,7 @@ pub const Hotty = struct {
+     fn playLoops(self: *Hotty, h: *Host) void {
+         self.redeliverAsked(h);
+         const ls = self.layers();
+-        if (comptime apprt.runtime == apprt.gtk) {
++        if (comptime apprt.runtime == apprt.gtk or (builtin.os.tag == .macos and !build_config.hottyterm_headless)) {
+             if (!self.feedback_checked and ls.onFeedback()) {
+                 self.feedback_checked = true;
+                 const opt = std.posix.system.getenv("HOTTY_FEEDBACK_LAYERS");
