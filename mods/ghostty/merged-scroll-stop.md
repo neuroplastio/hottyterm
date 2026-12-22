@@ -11,6 +11,6 @@ also sends wheel steps to the terminal. That can move a live pane under
 the canvas.
 
 Consume the combined event when Hotty took its movement. Let empty stops
-reach GTK to finish its own scrolling, except for a captured PLX swipe.
+reach GTK to finish its own scrolling.
 Ordinary terminal scrolling still gets its full event stream. The two
 input routes meet in the Hotty adapter, which is specific to this fork.

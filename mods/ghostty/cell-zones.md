@@ -18,8 +18,7 @@ two fingers on a surface no element asks a gesture of reach the zone
 beneath. A pinch over the cells reaches hotty-blitz and stays Ghostty's
 zoom where no zone takes it. With another finger down, on the cells or a
 surface, every move of a finger on the cells reaches the host, and before
-a second finger touches, where the first on the cells has gone. The private PLX swipe
-path still comes first. While a paint is under way, a scroll waits for
+a second finger touches, where the first on the cells has gone. While a paint is under way, a scroll waits for
 the surface that took the last only on the same stream, and what waits
 goes before anything new.
 

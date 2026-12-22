@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 21 Dec 2026 09:46:30 +0100
-Subject: [PATCH 58/58] hottyterm: composite views and native cells on Metal
+Subject: [PATCH 58/59] hottyterm: composite views and native cells on Metal
 
 Attach before the first PTY query. Keep source buffers until the replacement tree is ready, and blit one frozen grid per move. Change two existing hook lines in upstream Metal.zig and add one hook in Surface.zig. All other code lives in Hotty files.
 ---
@@ -13,7 +13,7 @@ Attach before the first PTY query. Keep source buffers until the replacement tre
  5 files changed, 340 insertions(+), 13 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index aa99e98b..5c162103 100644
+index cea65255..098bc70f 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -653,6 +653,8 @@ pub fn init(
@@ -516,7 +516,7 @@ index 0bd01b43..5f1a0818 100644
 +    }
 +};
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 204e6065..7f5e56a2 100644
+index 63fd9ffc..7c6af266 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -52,6 +52,16 @@ const ready_output = @import("hotty_ready.zig");
@@ -536,7 +536,7 @@ index 204e6065..7f5e56a2 100644
  /// The GTK clock is sampled on the main thread. The painter only reads
  /// the period and timestamp. Old samples expire, including when hidden.
  pub fn noteSnapshot(s: *Surface, widget: anytype) void {
-@@ -1800,9 +1810,9 @@ pub const Hotty = struct {
+@@ -1788,9 +1798,9 @@ pub const Hotty = struct {
          self.feedback_checked = false;
          if (self.host) |h| {
              self.inlet = hotty_host_inlet(h);
@@ -548,7 +548,7 @@ index 204e6065..7f5e56a2 100644
                  const off = if (std.posix.system.getenv("HOTTY_NATIVE_CELLS")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
                  if (self.layers().on() and !off) hotty_host_set_native_cells(h, onCellPose);
              }
-@@ -2747,7 +2757,7 @@ pub const Hotty = struct {
+@@ -2723,7 +2733,7 @@ pub const Hotty = struct {
      fn playLoops(self: *Hotty, h: *Host) void {
          self.redeliverAsked(h);
          const ls = self.layers();

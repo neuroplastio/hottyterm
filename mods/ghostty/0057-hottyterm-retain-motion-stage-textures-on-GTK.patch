@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 23:53:01 +0100
-Subject: [PATCH 57/57] hottyterm: retain motion stage textures on GTK
+Subject: [PATCH 57/59] hottyterm: retain motion stage textures on GTK
 
 Negotiate v4 views with hotty-blitz. Share textures across poses and keep the frozen grid through a reversal. Reject unsupported frames and keep the existing software fallback. Adds zero lines to upstream files.
 ---
@@ -467,10 +467,10 @@ index 2ad9c917..67565428 100644
 +    try std.testing.expect(!ls.hasFeedback("stage"));
 +}
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index fa67c07f..204e6065 100644
+index dfb0408f..63fd9ffc 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
-@@ -2760,7 +2760,10 @@ pub const Hotty = struct {
+@@ -2736,7 +2736,10 @@ pub const Hotty = struct {
                      if (register) |set| {
                          const panes = std.posix.system.getenv("HOTTY_PANE_LAYERS");
                          const paired = panes == null or !std.mem.eql(u8, std.mem.span(panes.?), "0");

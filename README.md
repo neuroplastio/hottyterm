@@ -158,9 +158,6 @@ The hooks:
   that the terminal lacks them, and everything else works as before.
   hotty-blitz's [docs/motion.md](https://github.com/neuroplastio/hotty-blitz/blob/main/docs/motion.md)
   has how it is built and what it costs.
-- **[PLX desktop gestures](docs/plx-navigation.md)** on GTK let a client
-  register swipe zones over ordinary cells, follow reversals until lift
-  and open the overview with a pinch. This extension uses OSC 7280.
 - **[Docked overview on GTK and macOS](docs/performance.md#docked-overview-on-gtk)**
   reuses visible tiles while panning and zooming an HTML surface. The host
   paints the exact scale at rest. Set `HOTTY_CAMERA_LAYERS=0` to disable it.
@@ -243,7 +240,7 @@ The hooks:
   (Super and Cmd included) become the zone's events and do nothing else; a
   pinch elsewhere stays the zoom. A touchpad swipes there on macOS and on
   Wayland (`padswipe`); X11 tells no touch or lift, so it has zones without
-  it. Losing focus cuts what a zone holds. PLX's swipes come first.
+  it. Losing focus cuts what a zone holds.
 - **Moving what is on the screen** (SPEC §9.14, hotty 0.13, `parts`): a
   program moves panes that are already on the screen, parts of the cells and
   of placed surfaces, without sending them again. hottyterm keeps the frame

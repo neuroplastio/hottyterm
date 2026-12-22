@@ -1,44 +1,40 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 21:35:24 +0100
-Subject: [PATCH 54/54] hottyterm: consume merged scroll stops on GTK
+Subject: [PATCH 54/59] hottyterm: consume merged scroll stops on GTK
 
 Deliver final movement taken by a Hotty surface once. No added lines in upstream files.
 ---
- src/termio/hotty.zig | 23 +++++++++++++++++++----
- 1 file changed, 19 insertions(+), 4 deletions(-)
+ src/termio/hotty.zig | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
 
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 667c783a..5bae79d6 100644
+index 9758295c..00980d13 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
-@@ -6121,10 +6121,25 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+@@ -5799,8 +5799,23 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
          break :took took;
      };
      deliver(s, drew);
--    // GTK may merge the final delta with the stop. The controllers
--    // never saw a captured swipe, so also consume its stop. Otherwise
--    // they replay that last delta as a wheel after our end.
--    return navigation or (took and !stop);
-+    return consumeGtkScroll(navigation, took, stop, dx, dy);
+-    // The stop goes on to the controllers, which end their own gesture.
+-    return took and !stop;
++    return consumeGtkScroll(took, stop, dx, dy);
 +}
 +
 +// Let an empty stop end the GTK controllers' own scroll. A stop with
 +// movement already taken by a Hotty target would replay that movement
-+// as SGR wheel steps in the terminal. A captured PLX swipe owns even
-+// the empty stop since the controllers never saw the swipe.
-+fn consumeGtkScroll(navigation: bool, took: bool, stop: bool, dx: f64, dy: f64) bool {
-+    return navigation or (took and (!stop or dx != 0 or dy != 0));
++// as SGR wheel steps in the terminal.
++fn consumeGtkScroll(took: bool, stop: bool, dx: f64, dy: f64) bool {
++    return took and (!stop or dx != 0 or dy != 0);
 +}
 +
 +test "GTK merged scroll stops deliver the final movement once" {
 +    const expect = std.testing.expect;
-+    try expect(consumeGtkScroll(false, true, true, 0, -6));
-+    try expect(consumeGtkScroll(false, true, true, 9, 0));
-+    try expect(consumeGtkScroll(false, true, false, 0, 6));
-+    try expect(!consumeGtkScroll(false, true, true, 0, 0));
-+    try expect(!consumeGtkScroll(false, false, true, 0, 6));
-+    try expect(consumeGtkScroll(true, true, true, 0, 0));
++    try expect(consumeGtkScroll(true, true, 0, -6));
++    try expect(consumeGtkScroll(true, true, 9, 0));
++    try expect(consumeGtkScroll(true, false, 0, 6));
++    try expect(!consumeGtkScroll(true, true, 0, 0));
++    try expect(!consumeGtkScroll(false, true, 0, 6));
  }
  
  /// A GDK pointer event's time and its pen's pressure.

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 22:43:33 +0100
-Subject: [PATCH 56/56] hottyterm: composite translated pane pairs on GTK
+Subject: [PATCH 56/59] hottyterm: composite translated pane pairs on GTK
 
 Negotiate version 3 of the feedback presenter with Blitz. Reuse the three texture slots and accept fractional poses without replacing the buffers. No lines added to upstream files.
 ---
@@ -244,10 +244,10 @@ index f425b612..2ad9c917 100644
 +    try std.testing.expect(!ls.feedback("pair", u));
 +}
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index b17b78de..fa67c07f 100644
+index 9692a864..dfb0408f 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
-@@ -2758,7 +2758,9 @@ pub const Hotty = struct {
+@@ -2734,7 +2734,9 @@ pub const Hotty = struct {
                          .linkage = .weak,
                      });
                      if (register) |set| {

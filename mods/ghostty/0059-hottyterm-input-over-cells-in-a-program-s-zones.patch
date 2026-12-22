@@ -27,19 +27,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 337 insertions(+), 36 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 5c162103..d7998766 100644
+index 098bc70f..b282ff44 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
-@@ -3584,6 +3584,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
+@@ -3583,6 +3583,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
+     // If our focus state is unchanged we do nothing else.
      if (self.focused == focused) return;
      self.focused = focused;
-     if (!focused) hotty.cancelPodsNav(self);
 +    if (!focused) hotty.cancelCellsInput(self);
  
      // Notify our render thread of the new state
      _ = self.renderer_thread.mailbox.push(global.io(), .{
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 7f5e56a2..13d83f40 100644
+index 7c6af266..95f43c09 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -883,6 +883,22 @@ pub const Pinch = extern struct {
@@ -90,7 +90,7 @@ index 7f5e56a2..13d83f40 100644
      /// On the cells, in an area of the program's (`a=touch`, SPEC §9.6).
      area: bool = false,
      /// It began over a surface or in an area, which has its taps.
-@@ -1275,7 +1299,7 @@ pub const Hotty = struct {
+@@ -1270,7 +1294,7 @@ pub const Hotty = struct {
      /// fingers a surface has (`pending_moves`), and the scrolls since,
      /// added up. Only once the host has said whose the gesture is: a pan
      /// (`.scroll`), a scroll a surface took (`wheel_took`).
@@ -99,7 +99,7 @@ index 7f5e56a2..13d83f40 100644
      /// The latest mouse move with no button held, for hover: a move that
      /// came while the paint thread had the host waits for it here, rather
      /// than the app's thread waiting out the paint.
-@@ -1303,11 +1327,15 @@ pub const Hotty = struct {
+@@ -1298,11 +1322,15 @@ pub const Hotty = struct {
      /// The phase the platform gave the scroll it hands
      /// Surface.scrollCallback next (AppKit's, `appKitScrollPhase`).
      next_phase: ?ScrollPhase = null,
@@ -115,7 +115,7 @@ index 7f5e56a2..13d83f40 100644
      pinch_angle: f64 = 0,
      /// The scale of GDK's last pinch event before its end (`gtkPinch`).
      gtk_pinch_scale: f64 = 1,
-@@ -1330,7 +1358,16 @@ pub const Hotty = struct {
+@@ -1322,7 +1350,16 @@ pub const Hotty = struct {
      /// event came, in the platform's milliseconds, and its latest deltas,
      /// for the fingers' velocity as they lift (`liftVelocity`).
      swipe: ?struct { at: u32, n: usize = 0, recent: [8]struct { at: u32, dx: f64, dy: f64 } = undefined } = null,
@@ -132,7 +132,7 @@ index 7f5e56a2..13d83f40 100644
      /// This wheel's surface already schedules GTK presentation on publication.
      wheel_layer: bool = false,
      wheel_at: i96 = 0,
-@@ -1821,6 +1858,10 @@ pub const Hotty = struct {
+@@ -1809,6 +1846,10 @@ pub const Hotty = struct {
              hotty_host_set_passthrough(h, true);
              // Clicks carry the platform's count (SPEC §9): `clickCount`.
              hotty_host_set_counts(h, true);
@@ -143,7 +143,7 @@ index 7f5e56a2..13d83f40 100644
              // Backdrops are drawn under the cells (hotty 0.6, V6-06): a
              // kitty z below the backgrounds' line (`stackZ`).
              hotty_host_set_backdrops(h, true);
-@@ -3780,6 +3821,17 @@ pub const Hotty = struct {
+@@ -3756,6 +3797,17 @@ pub const Hotty = struct {
          return hotty_host_input(h, name, &stamped, mouse, nmouse, fx);
      }
  
@@ -161,7 +161,7 @@ index 7f5e56a2..13d83f40 100644
      /// A button's press or release by its DOM number (SPEC §9), the
      /// primary's included; `context` for the platform's context gesture.
      /// True if the surface owns or swallows it.
-@@ -3851,34 +3903,65 @@ pub const Hotty = struct {
+@@ -3827,34 +3879,65 @@ pub const Hotty = struct {
      /// there (SPEC §5.3), or an element took the wheel (SPEC §9.9). Over
      /// the cells, or while the program holds the pointer, the gesture is
      /// the terminal's, even where it goes on over a surface.
@@ -244,7 +244,7 @@ index 7f5e56a2..13d83f40 100644
          self.wheel_layer = false;
          const h = self.hostReady() orelse return false;
          const fx = self.effects();
-@@ -3889,9 +3972,12 @@ pub const Hotty = struct {
+@@ -3865,9 +3948,12 @@ pub const Hotty = struct {
          else
              null;
          var here = sc;
@@ -260,7 +260,7 @@ index 7f5e56a2..13d83f40 100644
          self.wheel_took = took;
          if (took) if (target) |tg| {
              self.wheel_layer = self.layers().hasFeedback(tg.name);
-@@ -3912,7 +3998,7 @@ pub const Hotty = struct {
+@@ -3888,7 +3974,7 @@ pub const Hotty = struct {
          // hands its update over, as a scroll's, rather than GTK's thread
          // waiting out the paint, which kept it from presenting any frame
          // while the fingers moved.
@@ -269,7 +269,7 @@ index 7f5e56a2..13d83f40 100644
              !self.taking and !self.program_hold)
          {
              if (self.pending_pinch) |*w| {
-@@ -3930,12 +4016,16 @@ pub const Hotty = struct {
+@@ -3906,12 +3992,16 @@ pub const Hotty = struct {
          const h = self.hostReady() orelse return false;
          if (p.phase == 0) {
              self.pinch_len = 0;
@@ -291,7 +291,7 @@ index 7f5e56a2..13d83f40 100644
          if (self.pinch_len == 0) return false;
          self.pinch_angle += turn;
          const own = self.pinch_name[0..self.pinch_len];
-@@ -3949,13 +4039,58 @@ pub const Hotty = struct {
+@@ -3925,13 +4015,58 @@ pub const Hotty = struct {
              here.y = q.y;
          } else here.phase = 3;
          const fx = self.effects();
@@ -351,7 +351,7 @@ index 7f5e56a2..13d83f40 100644
      /// A touchpad's scroll by (`dx`, `dy`) device pixels at the platform's
      /// `time` (milliseconds), or its `stop`: its phase, a begin after a
      /// stop or a pause, and at the stop the fingers' velocity.
-@@ -3970,7 +4105,13 @@ pub const Hotty = struct {
+@@ -3946,7 +4081,13 @@ pub const Hotty = struct {
              self.swipe = null;
              return sc;
          }
@@ -366,7 +366,7 @@ index 7f5e56a2..13d83f40 100644
          if (fresh) self.swipe = .{ .at = time };
          sc.phase = if (fresh) .begin else .update;
          const w = &self.swipe.?;
-@@ -4061,7 +4202,7 @@ pub const Hotty = struct {
+@@ -4037,7 +4178,7 @@ pub const Hotty = struct {
          for (self.pending_moves[0..n]) |m| _ = self.finger(t, m.seq, .move, m.px, m.py, m.mods, false);
          if (self.pending_wheel) |w| {
              self.pending_wheel = null;
@@ -375,7 +375,7 @@ index 7f5e56a2..13d83f40 100644
          }
          if (self.pending_pinch) |w| {
              self.pending_pinch = null;
-@@ -4143,6 +4284,27 @@ pub const Hotty = struct {
+@@ -4119,6 +4260,27 @@ pub const Hotty = struct {
          self.nfingers += 1;
      }
  
@@ -403,7 +403,7 @@ index 7f5e56a2..13d83f40 100644
      fn fingerOf(self: *Hotty, seq: usize) ?*Finger {
          for (self.fingers[0..self.nfingers]) |*f| if (f.seq == seq) return f;
          return null;
-@@ -4173,14 +4335,17 @@ pub const Hotty = struct {
+@@ -4149,14 +4311,17 @@ pub const Hotty = struct {
          const p = self.at(t, own, px, py);
          const fx = self.effects();
          const ph: TouchPhase = if (p == null) .cancel else phase;
@@ -423,7 +423,7 @@ index 7f5e56a2..13d83f40 100644
          if (p == null) f.name_len = 0;
          // A gesture took over a finger the terminal scrolled with: its
          // scroll stops there.
-@@ -4204,8 +4369,20 @@ pub const Hotty = struct {
+@@ -4180,8 +4345,20 @@ pub const Hotty = struct {
      /// hears its touch and its lift, which end an area's drag, and none of
      /// its moves, which it would do nothing with.
      fn cellsFinger(self: *Hotty, t: *terminal.Terminal, h: *Host, f: *Finger, phase: TouchPhase, px: f64, py: f64, mods: u32, reports: bool) Touch {
@@ -445,7 +445,7 @@ index 7f5e56a2..13d83f40 100644
          var flags: u32 = 0;
          if (reports) flags |= input_reports;
          if (t.screens.active.viewportIsBottom()) flags |= input_at_screen;
-@@ -4219,6 +4396,11 @@ pub const Hotty = struct {
+@@ -4195,6 +4372,11 @@ pub const Hotty = struct {
              .flags = if (phase == .down) flags else 0,
          }, &self.mouse, &self.mouse_len, &fx);
          if (phase == .down) f.area = r != 0;
@@ -457,7 +457,7 @@ index 7f5e56a2..13d83f40 100644
          // The lift ends the pan it scrolled with.
          if (phase == .up or phase == .cancel) self.endPan(h, f);
          // A press on the cells gives the keyboard back (SPEC §10.1).
-@@ -5492,8 +5674,10 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
+@@ -5468,8 +5650,10 @@ pub fn surfaceScroll(s: *Surface, xoff: f64, yoff: f64, scroll_mods: input.Scrol
          // GTK's scrolls reached the host whole, before its controllers
          // (`gtkScroll`): only a finger's pan comes this way.
          if (comptime apprt.runtime == apprt.gtk) if (hs.pan == null) break :took false;
@@ -469,7 +469,7 @@ index 7f5e56a2..13d83f40 100644
          // A retained group wakes GTK from afterPaint. A fallback that
          // changes the terminal image still requests its draw when published.
          drew = hs.drew or (took and !hs.wheel_layer);
-@@ -5607,6 +5791,75 @@ pub fn appKitScrollPhase(s: *Surface, phase: u32, momentum: u32) void {
+@@ -5583,6 +5767,75 @@ pub fn appKitScrollPhase(s: *Surface, phase: u32, momentum: u32) void {
      lockState(s, @src());
      defer s.renderer_state.mutex.unlock(global.io());
      s.io.terminal_stream.handler.hotty.next_phase = appKitPhase(phase, momentum);
@@ -545,16 +545,16 @@ index 7f5e56a2..13d83f40 100644
  }
  
  fn appKitPhase(phase: u32, momentum: u32) ?ScrollPhase {
-@@ -6122,6 +6375,8 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+@@ -5799,6 +6052,8 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+         lockState(s, @src());
+         defer s.renderer_state.mutex.unlock(global.io());
          const hs = &s.io.terminal_stream.handler.hotty;
-         navigation = precise and hs.pods_nav.scroll(hs, s, tp.x, tp.y, dx * k, dy * k, stop, mods);
-         if (navigation) break :took true;
 +        // A wheel's notch: any touchpad scroll whose stop was lost is over.
 +        if (!precise) hs.swipe = null;
          const single = precise and stop and hs.swipe == null;
          var sc: Scroll = if (precise) hs.swipeScroll(ev.getTime(), dx * k, dy * k * m.precision, stop, mods) else .{
              .kind = .mouse,
-@@ -6131,9 +6386,11 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
+@@ -5808,9 +6063,11 @@ fn gtkScroll(s: *Surface, event: *@import("gdk").ScrollEvent, render_widget: *@i
              .mods = mods,
          };
          const end = if (single) splitGtkStop(&sc) else null;
@@ -568,7 +568,7 @@ index 7f5e56a2..13d83f40 100644
          // A retained group wakes GTK from afterPaint. A fallback that
          // changes the terminal image still requests its draw when published.
          drew = hs.drew or (took and !layer);
-@@ -6156,6 +6413,49 @@ fn splitGtkStop(step: *Scroll) ?Scroll {
+@@ -5833,6 +6090,49 @@ fn splitGtkStop(step: *Scroll) ?Scroll {
      return end;
  }
  

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Tue, 22 Dec 2026 22:22:30 +0100
+Subject: [PATCH 53/59] hottyterm: keep GTK touch ownership and cancels
+
+Check whether hotty owns a touch again when the press bubbles up, since
+GTK's capture-phase drag can run first, and pass a touch cancel on even
+when GDK gives it no position. Three added lines in upstream files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/surface.zig | 5 ++++-
+ src/termio/hotty.zig            | 6 ++++--
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index 6078752c..e45fe160 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -3020,7 +3020,10 @@ pub const Surface = extern struct {
+         const button = translateMouseButton(gesture.as(gtk.GestureSingle).getCurrentButton());
+         if (gesture.as(gtk.GestureSingle).getCurrentSequence() == null) {
+             priv.mouse_buttons.press(button);
+-        } else if (priv.touch_hotty) return;
++        } else if (priv.core_surface) |core_surface| {
++            priv.touch_hotty = hotty.touchOwned(core_surface, gesture.as(gtk.GestureSingle).getCurrentSequence());
++            if (priv.touch_hotty) return;
++        }
+         if (priv.core_surface) |core_surface| {
+             if (button == .left) hotty.surfaceClickCount(core_surface, n_press);
+         }
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 1d344e5f..9758295c 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -5626,7 +5626,8 @@ pub fn surfaceTouch(s: *Surface, seq: usize, phase: TouchPhase, pos: apprt.Curso
+ 
+ /// Whether finger `seq` (GDK's event sequence) began over a surface or in
+ /// an area of the program's, which has its taps: the apprt's gestures ask,
+-/// after the finger's touch reached `surfaceTouch`.
++/// after the finger's touch reached `surfaceTouch`. GTK's capture-phase
++/// drag can run first, so check again when the press bubbles up.
+ pub fn touchOwned(s: *Surface, seq: ?*anyopaque) bool {
+     lockState(s, @src());
+     defer s.renderer_state.mutex.unlock(global.io());
+@@ -5667,7 +5668,8 @@ fn gtkTouch(s: *Surface, event: *@import("gdk").Event, render_widget: *@import("
+         .touch_cancel => .cancel,
+         else => return,
+     };
+-    const pos = gtkEventPos(event, render_widget) orelse return;
++    const pos = gtkEventPos(event, render_widget) orelse
++        if (phase == .cancel) apprt.CursorPos{ .x = 0, .y = 0 } else return;
+     const mods = @import("../apprt/gtk/key.zig").translateMods(event.getModifierState());
+     _ = surfaceTouch(s, @intFromPtr(event.getEventSequence()), phase, pos, mods);
+ }
