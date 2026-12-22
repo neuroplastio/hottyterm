@@ -13,9 +13,12 @@ platform tells a touchpad's touch and lift (AppKit, and GDK on Wayland;
 X11 gets zones without it), whether a scroll's begin follows a stop rather
 than a pause (where the platform tells each lift, a pause is the fingers
 resting, and the scroll goes on to its stop), AppKit's cancelled phase, the scrollback shown, and over a
-surface the pointer's point on the screen. A pinch over the cells reaches
-hotty-blitz and stays Ghostty's zoom where no zone takes it. With two
-fingers on the cells every move reaches the host. The private PLX swipe
+surface the pointer's point on the screen, a finger's included, so that
+two fingers on a surface no element asks a gesture of reach the zone
+beneath. A pinch over the cells reaches hotty-blitz and stays Ghostty's
+zoom where no zone takes it. With another finger down, on the cells or a
+surface, every move of a finger on the cells reaches the host, and before
+a second finger touches, where the first on the cells has gone. The private PLX swipe
 path still comes first. While a paint is under way, a scroll waits for
 the surface that took the last only on the same stream, and what waits
 goes before anything new.
