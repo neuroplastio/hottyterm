@@ -237,6 +237,13 @@ The hooks:
   selected, and Shift is left out unless `mouse-shift-capture` gives it to
   the program. The other way scrolls as any touch does.
   `scripts/touch-cells-check.py` is the manual check.
+- **Input over cells** (SPEC §9.13, hotty 0.13): a program that reads the
+  mouse names zones of its screen with `a=zones`. A swipe, two fingers'
+  gesture, a touchpad's pinch, or a wheel with the keys a zone asks for
+  (Super and Cmd included) become the zone's events and do nothing else; a
+  pinch elsewhere stays the zoom. A touchpad swipes there on macOS and on
+  Wayland (`padswipe`); X11 tells no touch or lift, so it has zones without
+  it. Losing focus cuts what a zone holds. PLX's swipes come first.
 - **The network** (SPEC §7.2): surfaces fetch nothing until the user grants
   it with `hotty-net`, in CSP syntax (`hotty-net = img-src https:`), and then
   only what a document also asks for with `<meta name="hotty-network">`.
