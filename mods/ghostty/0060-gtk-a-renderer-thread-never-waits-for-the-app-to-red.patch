@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 23 Dec 2026 19:47:22 +0100
+Subject: [PATCH] gtk: a renderer thread never waits for the app to redraw
+
+OpenGL's Frame.complete pushed .redraw to the app's mailbox and waited for
+room in it, with the renderer's draw mutex held. The app thread takes that
+mutex in displayUnrealized, as a surface closes, and it alone empties the
+mailbox: with the mailbox full, both waited forever. Several windows that
+drew while others closed on a slow machine were enough.
+
+A surface now has a flag that says a frame is ready, and the app thread
+redraws the surfaces that have it set after it has emptied the mailbox. Any
+number of frames ready before that ask for one redraw, and none is lost.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/App.zig                   | 2 ++
+ src/Surface.zig               | 9 +++++++++
+ src/apprt/surface.zig         | 7 +++++++
+ src/renderer/opengl/Frame.zig | 6 ++++--
+ 4 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/App.zig b/src/App.zig
+index f58b96444..df6224d9f 100644
+--- a/src/App.zig
++++ b/src/App.zig
+@@ -288,6 +288,8 @@ fn drainMailbox(self: *App) !void {
+             .surface_message => |msg| try self.surfaceMessage(msg.surface_id, msg.message),
+         }
+     }
++
++    for (self.surfaces.items) |v| v.core().redrawWanted();
+ }
+ 
+ pub fn focusSurface(self: *App, surface: *Surface) void {
+diff --git a/src/Surface.zig b/src/Surface.zig
+index d7998766f..08b27f7eb 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -69,6 +69,10 @@ const max_active_key_tables = 8;
+ /// values.
+ id: u64,
+ 
++/// A frame is ready that the apprt has not drawn yet. Set by the renderer
++/// thread (`apprt.surface.Mailbox.wantRedraw`), taken by the app thread.
++redraw_wanted: std.atomic.Value(bool) = .init(false),
++
+ /// Allocator
+ alloc: Allocator,
+ 
+@@ -1858,6 +1862,11 @@ fn updateScrollbar(self: *Surface, scrollbar: terminal.Scrollbar) void {
+ 
+ /// Called when the render thread has pushed a new frame.
+ /// Notifies the apprt to redraw this surface.
++/// Redraw if the renderer thread wants it.
++pub fn redrawWanted(self: *Surface) void {
++    if (self.redraw_wanted.swap(false, .acq_rel)) self.redraw();
++}
++
+ fn redraw(self: *Surface) void {
+     _ = self.rt_app.performAction(
+         .{ .surface = self },
+diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
+index 878912dd7..acd4d85d2 100644
+--- a/src/apprt/surface.zig
++++ b/src/apprt/surface.zig
+@@ -200,6 +200,13 @@ pub const Mailbox = struct {
+     surface: *Surface,
+     app: App.Mailbox,
+ 
++    /// Have the app thread redraw the surface. Never blocks, and wishes
++    /// that come before it does so are one.
++    pub fn wantRedraw(self: Mailbox) void {
++        self.surface.redraw_wanted.store(true, .release);
++        self.app.rt_app.wakeup();
++    }
++
+     /// Send a message to the surface.
+     pub fn push(
+         self: Mailbox,
+diff --git a/src/renderer/opengl/Frame.zig b/src/renderer/opengl/Frame.zig
+index eae6c6bf6..3d34d96a1 100644
+--- a/src/renderer/opengl/Frame.zig
++++ b/src/renderer/opengl/Frame.zig
+@@ -91,8 +91,10 @@ pub fn complete(self: *const Self, sync: bool) void {
+     if (presented_frame) |frame| {
+         self.renderer.pushFrame(frame);
+ 
+-        // Notify the surface that it should redraw
+-        _ = self.renderer.surface_mailbox.push(.redraw, .{ .forever = {} });
++        // Notify the surface that it should redraw. Not through the queue:
++        // this thread has the draw mutex, which the app thread takes to
++        // unrealize a surface, so waiting for room here can deadlock.
++        self.renderer.surface_mailbox.wantRedraw();
+     }
+ 
+     // Report the health to the renderer.
