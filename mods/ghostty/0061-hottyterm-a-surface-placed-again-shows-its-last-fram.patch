@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 23 Dec 2026 22:03:55 +0100
+Subject: [PATCH] hottyterm: a surface placed again shows its last frame
+
+A hidden surface keeps its image, and placed again at its size it shows
+that image. The image takes only whole frames, though: the partial ones
+go to the surface's layer. Another surface placed before it, in the same
+update, let the hidden one's layer go, and its image then showed an older
+frame, with the parts painted since on top. Such an image now waits for a
+whole frame, which hotty-blitz has.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/renderer/hotty_layers.zig | 27 ++++++++++++++++++
+ src/termio/hotty.zig          | 53 +++++++++++++++++++++++++++++++++--
+ 2 files changed, 78 insertions(+), 2 deletions(-)
+
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 9a44e7a35..b2e363d52 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -770,6 +770,8 @@ const Layer = struct {
+     newest: ?*Buffer = null,
+     /// What changed since the apprt last took the pixels.
+     pending: Damage = .{},
++    /// It took a part of a frame, which its image did not (`behind`).
++    parts: bool = false,
+     /// Stamped at each write from the layers' count (`Layers.stamp`), so
+     /// no two layers' pixels share one: what the apprt took is current
+     /// while its version is this one.
+@@ -1177,6 +1179,7 @@ pub const Layers = struct {
+             if (l.take_off) l.dropLoops();
+         }
+         l.dropFeedback();
++        l.parts = !full;
+         l.cells = cells;
+         self.stamp = stamp;
+         return true;
+@@ -1429,6 +1432,13 @@ pub const Layers = struct {
+         return self.layers.contains(name);
+     }
+ 
++    /// Whether layer `name`'s image has an older frame than the layer
++    /// (within a sync): an image takes only the whole frames.
++    pub fn behind(self: *Layers, name: []const u8) bool {
++        const l = self.layers.getPtr(name) orelse return false;
++        return l.parts or l.feedback != null;
++    }
++
+     /// Lets go of surface `name`'s layer (within a sync).
+     pub fn drop(self: *Layers, name: []const u8) void {
+         const kv = self.layers.fetchRemove(name) orelse return;
+@@ -1644,6 +1654,23 @@ test "flat layer skips stale pixels overwritten by whole and partial deltas" {
+     try std.testing.expectEqualSlices(u8, &px, l.newest.?.data);
+ }
+ 
++test "a layer's image is behind until a whole frame" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    const px: [8]u8 = @splat(255);
++    ls.beginSync();
++    ls.keep("a", 1, 2, 1, &px);
++    try std.testing.expect(!ls.behind("a"));
++    _ = ls.endSync();
++    const part: Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    try std.testing.expect(ls.write("a", 2, 1, &px, 8, &.{part}, false));
++    try std.testing.expect(ls.behind("a"));
++    try std.testing.expect(ls.write("a", 2, 1, &px, 8, &.{}, true));
++    try std.testing.expect(!ls.behind("a"));
++    try std.testing.expect(!ls.behind("b"));
++}
++
+ test "a sync lets go of what it does not keep" {
+     var ls: Layers = .{};
+     defer ls.deinit();
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 13d83f408..2a5c901d3 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1204,6 +1204,9 @@ const Placed = struct {
+     created: u32,
+     /// Hidden (SPEC §5.4): no placement, and the image kept to show again.
+     hidden: bool = false,
++    /// The image missed what its layer took before the layer went, so it
++    /// can't be shown again without a new frame.
++    behind: bool = false,
+     /// A backdrop (hotty 0.6's V6-06): drawn under the cells.
+     backdrop: bool = false,
+     /// The screen whose image storage holds it.
+@@ -1616,7 +1619,7 @@ pub const Hotty = struct {
+             const layer = !p.hidden and !p.backdrop and p.z >= 0 and p.screen == t.screens.active_key;
+             if (!layer) {
+                 if (ls.has(name)) {
+-                    ls.drop(name);
++                    letGo(ls, name, p);
+                     if (self.host) |h| if (!self.painting) {
+                         const z = self.alloc.dupeSentinel(u8, name, 0) catch continue;
+                         defer self.alloc.free(z);
+@@ -1636,6 +1639,13 @@ pub const Hotty = struct {
+         }
+     }
+ 
++    /// Lets go of a placed surface's layer (within a sync). A hidden one
++    /// is shown from its image next (`show`), if that has its last frame.
++    fn letGo(ls: *hotty_layers.Layers, name: []const u8, p: *Placed) void {
++        if (p.hidden and ls.behind(name)) p.behind = true;
++        ls.drop(name);
++    }
++
+     /// The layers changed: the renderer finds them again, as it does
+     /// when an image changes (`kittyRequiresUpdate`). The generation is a
+     /// fresh stamp from the global counter: one bumped by hand is the
+@@ -2145,10 +2155,12 @@ pub const Hotty = struct {
+     }
+ 
+     /// Shows a placed or hidden surface again from its image, if the
+-    /// terminal still has it at the surface's size. False if it needs pixels.
++    /// terminal still has it at the surface's size, with its last frame.
++    /// False if it needs pixels.
+     fn show(self: *Hotty, t: *terminal.Terminal, p: Place) bool {
+         const e = self.placed.getPtr(p.surface) orelse return false;
+         if (e.cols != p.cols or e.rows != p.rows or e.screen != t.screens.active_key) return false;
++        if (e.behind) return false;
+         const screen = t.screens.get(e.screen) orelse return false;
+         if (!screen.kitty_images.images.contains(e.image_id)) return false;
+         var cmd: kitty.graphics.Command = .{
+@@ -7325,6 +7337,43 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
+     try t.expectEqual(Hotty.Fate.left_alt, Hotty.fate(&term, p));
+ }
+ 
++test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const px: [64]u8 = @splat(255);
++    try s.kitty_images.addImage(io, alloc, s, .{ .id = id_base, .width = 4, .height = 4, .format = .rgba, .data = .{ .complete = try alloc.dupe(u8, &px) } });
++
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    const win: Window = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .screen = .primary });
++    const placed = hs.placed.getPtr("s").?;
++    const place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .move_cursor = false };
++    defer alloc.free(place.surface);
++
++    var ls: hotty_layers.Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    const part: hotty_layers.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    // Its layer took a whole frame, as its image did, then a part of one.
++    for ([_]bool{ true, false }) |full| {
++        ls.beginSync();
++        ls.keep("s", id_base, 4, 4, &px);
++        _ = ls.endSync();
++        try t.expect(ls.write("s", 4, 4, &px, 16, if (full) &.{} else &.{part}, full));
++        placed.hidden = true;
++        ls.beginSync();
++        Hotty.letGo(&ls, "s", placed);
++        _ = ls.endSync();
++        try t.expectEqual(full, hs.show(&term, place));
++        try t.expectEqual(!full, placed.hidden);
++    }
++}
++
+ test "Hotty.layersChanged: an image edited after it is drawn again" {
+     const t = std.testing;
+     const alloc = t.allocator;
