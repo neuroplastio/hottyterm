@@ -50,6 +50,10 @@ on:
         description: Swap Cmd and Ctrl (key-remap) and probe the menu with them
         type: boolean
         default: false
+      parts:
+        description: Move panes that are on the screen, and check what shows (scripts/probe-macos-parts.sh)
+        type: boolean
+        default: false
       idle:
         description: CPU and sample profiles of surfaces that only animate (scripts/probe-macos-idle.sh)
         type: boolean
@@ -116,7 +120,7 @@ jobs:
 
       - name: Probe
         env:
-          MODE: ${{ inputs.reduced_motion && 'reduced-motion' || inputs.emoji && 'emoji' || inputs.idle && 'idle' || inputs.latency && 'latency' || inputs.regions && 'regions' || inputs.remap && 'remap' || '' }}
+          MODE: ${{ inputs.reduced_motion && 'reduced-motion' || inputs.emoji && 'emoji' || inputs.parts && 'parts' || inputs.idle && 'idle' || inputs.latency && 'latency' || inputs.regions && 'regions' || inputs.remap && 'remap' || '' }}
           BASE: ${{ (inputs.baseline || inputs.baseline_run) && format('{0}/base/hottyterm.app', runner.temp) || '' }}
           LATENCY_ROUNDS: ${{ inputs.rounds }}
         run: scripts/probe-macos.sh /Applications/hottyterm.app probe "$MODE" "$BASE"
@@ -134,5 +138,8 @@ jobs:
             probe/motion/motion-*
             probe/emoji/emoji.png
             probe/emoji/app.log
+            probe/parts/program.log
+            probe/parts/program.json
+            probe/parts/app.log
             probe/idle/
           retention-days: 3

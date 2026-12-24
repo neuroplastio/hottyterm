@@ -244,6 +244,10 @@ The hooks:
   pinch elsewhere stays the zoom. A touchpad swipes there on macOS and on
   Wayland (`padswipe`); X11 tells no touch or lift, so it has zones without
   it. Losing focus cuts what a zone holds. PLX's swipes come first.
+- **Moving what is on the screen** (SPEC §9.14, hotty 0.13, `parts`): a
+  program moves panes that are already on the screen, parts of the cells and
+  of placed surfaces, without sending them again. hottyterm keeps the frame
+  they were in on the GPU and draws the moves from it, on GTK and Metal.
 - **The network** (SPEC §7.2): surfaces fetch nothing until the user grants
   it with `hotty-net`, in CSP syntax (`hotty-net = img-src https:`), and then
   only what a document also asks for with `<meta name="hotty-network">`.

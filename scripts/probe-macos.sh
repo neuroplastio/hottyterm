@@ -7,6 +7,7 @@
 #   scripts/probe-macos.sh /Applications/hottyterm.app <out dir> latency plx <bundle>
 #   scripts/probe-macos.sh /Applications/hottyterm.app <out dir> emoji        (probe-macos-emoji.sh)
 #   scripts/probe-macos.sh /Applications/hottyterm.app <out dir> idle [baseline.app]  (probe-macos-idle.sh)
+#   scripts/probe-macos.sh /Applications/hottyterm.app <out dir> parts        (probe-macos-parts.sh)
 #
 # `latency` times input through hottyterm's stage stamps (gov R-22,
 # docs/trace.md), there being no screen copies here: in each of
@@ -94,6 +95,10 @@ fi
 
 if [ "$MODE" = emoji ]; then
     exec "$(dirname "$0")/probe-macos-emoji.sh" "$APP" "$OUT"
+fi
+
+if [ "$MODE" = parts ]; then
+    exec "$(dirname "$0")/probe-macos-parts.sh" "$APP" "$OUT"
 fi
 
 if [ "$MODE" = regions ]; then

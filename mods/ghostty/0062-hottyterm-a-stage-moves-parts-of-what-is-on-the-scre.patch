@@ -1,0 +1,1604 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 24 Dec 2026 01:16:10 +0100
+Subject: [PATCH] hottyterm: a stage moves parts of what is on the screen
+
+A view of a motion stage can show a part of the terminal's cells or of a
+placed surface, and several can. While a move runs, one view may show the
+cells as they were before it and another as they are now, so a presenter
+keeps pictures of earlier frames, by number, for as long as a view names
+them. The library hears which frame of the terminal, and which scene of a
+stage, is on the screen: a move begins with its first frame that shows,
+and live cells replace a picture only once they are drawn.
+
+On GTK the pictures are textures of the frames that were drawn, on macOS
+their IOSurfaces.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/render_surface.zig |  12 +-
+ src/apprt/gtk/hotty_gl_layers.zig      | 153 ++++++++-----
+ src/renderer/Metal.zig                 |   2 +-
+ src/renderer/State.zig                 |   4 +
+ src/renderer/generic.zig               | 121 ++++++++++-
+ src/renderer/hotty_layers.zig          | 289 ++++++++++++++++++++++++-
+ src/renderer/metal/HottyLayers.zig     | 185 +++++++++++-----
+ src/renderer/metal/Target.zig          |   2 +
+ src/termio/hotty.zig                   |  69 +++++-
+ 9 files changed, 703 insertions(+), 134 deletions(-)
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index 69025848d..7e9e2676e 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -214,11 +214,16 @@ pub const RenderSurface = extern struct {
+         // build a texture from it. `take` closes any present that was
+         // still unconsumed in the queue, but not the texture we're
+         // currently displaying.
++        defer if (priv.core_surface) |core| core.renderer.frameDrawn();
+         if (priv.core_surface) |core| {
+-            if (core.renderer.takeFrameLayers(&priv.geometry_next)) |frame| {
++            var cells_mark: u64 = 0;
++            if (core.renderer.takeFrameLayers(&priv.geometry_next, &cells_mark)) |frame| {
+                 hotty.trace.instant(if (frame == .dmabuf) "term.snapshot" else "term.snapshot.cpu");
+                 if (self.rebuildTexture(frame)) {
+                     std.mem.swap(std.ArrayListUnmanaged(hotty_layers.Geometry), &priv.geometry, &priv.geometry_next);
++                    const ls = &core.renderer_state.hotty_layers;
++                    ls.cells_shown.store(cells_mark, .release);
++                    ls.showing(priv.geometry.items);
+                 } else |err| switch (err) {
+                     // GTK can't import our DMABUFs, e.g. due to an
+                     // incompatible format modifier on multi-GPU setups.
+@@ -494,7 +499,10 @@ pub const RenderSurface = extern struct {
+             priv.layer_presenter.prune(&.{}, &.{});
+         }
+         priv.core_surface = core;
+-        if (core) |c| c.renderer_state.hotty_layers.enabled.store(true, .release);
++        if (core) |c| {
++            c.renderer_state.hotty_layers.tells_frames.store(true, .release);
++            c.renderer_state.hotty_layers.enabled.store(true, .release);
++        }
+     }
+ 
+     /// Build a `GdkTexture` from the present and set it as our current
+diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
+index 6f98d6ccd..55f7ba7c8 100644
+--- a/src/apprt/gtk/hotty_gl_layers.zig
++++ b/src/apprt/gtk/hotty_gl_layers.zig
+@@ -18,13 +18,14 @@ pub const Presenter = struct {
+     layer_gl_limit: u32 = 0,
+     /// Probe settings for running both arms through the same presenter.
+     layer_gl_only: bool = false,
+-    /// Native cells in a stage (hotty_layers.CellPose), one region at a
+-    /// time. `terminal` is the frame being drawn, and `held` the last one
+-    /// the cells were live in. The renderer draws in its buffer again, so
+-    /// the first frame of a motion copies the cells out of it to `frozen`.
++    /// Native cells in a stage (hotty_layers.CellPose). `terminal` is the
++    /// frame being drawn, and `held` the one drawn before it. The renderer
++    /// draws in its buffer again, so the first frame that names a picture of
++    /// the cells copies the whole of `held`, and every view with that number
++    /// draws its part of the copy.
+     terminal: ?*gdk.Texture = null,
+     held: ?*gdk.Texture = null,
+-    frozen: ?*gdk.Texture = null,
++    shots: std.AutoArrayHashMapUnmanaged(u64, *gdk.Texture) = .empty,
+     used_cells: bool = false,
+     layer_feedback: bool = true,
+     /// The GL context the layers' textures are written in, shared with
+@@ -39,51 +40,80 @@ pub const Presenter = struct {
+     }
+ 
+     pub fn endCells(self: *Presenter) void {
++        const terminal = self.terminal orelse return;
+         self.terminal = null;
+-        if (!self.used_cells) self.dropCells();
++        if (!self.used_cells) {
++            self.keepShots(&.{});
++            self.dropHeld();
++            return;
++        }
++        if (self.held == terminal) return;
++        self.dropHeld();
++        _ = terminal.as(gobject.Object).ref();
++        self.held = terminal;
+     }
+ 
+-    fn dropCells(self: *Presenter) void {
+-        if (self.frozen) |t| t.as(gobject.Object).unref();
+-        self.frozen = null;
++    fn dropHeld(self: *Presenter) void {
+         if (self.held) |t| t.as(gobject.Object).unref();
+         self.held = null;
+     }
+ 
+-    fn appendCells(self: *Presenter, snap: *gtk.Snapshot, pose: hotty_layers.CellPose, x: f32, y: f32, kx: f32, ky: f32, ox: f32, oy: f32, scale: f32) void {
+-        const terminal = self.terminal orelse return;
+-        const src = pose.source;
+-        const dst = pose.dest;
+-        if (src[2] == 0 or src[3] == 0 or dst[2] <= 0 or dst[3] <= 0) return;
+-        self.used_cells = true;
+-        // At rest the cells are under the hole already.
+-        if (pose.live and self.frozen != null) self.dropCells();
+-        if ((pose.live or self.held == null) and self.held != terminal) {
+-            self.dropCells();
+-            _ = terminal.as(gobject.Object).ref();
+-            self.held = terminal;
+-        }
+-        if (pose.live) return;
+-        const t = self.held orelse return;
+-        if (self.frozen == null) {
+-            const widget = self.widget orelse return;
+-            const renderer = (widget.getNative() orelse return).getRenderer() orelse return;
+-            const shot = gtk.Snapshot.new();
+-            shot.appendTexture(t, &.{
+-                .f_origin = .{ .f_x = 0, .f_y = 0 },
+-                .f_size = .{ .f_width = @floatFromInt(t.getWidth()), .f_height = @floatFromInt(t.getHeight()) },
+-            });
+-            const node = shot.freeToNode() orelse return;
+-            defer node.unref();
+-            const crop: graphene.Rect = .{
+-                .f_origin = .{ .f_x = (x - ox) * scale + @as(f32, @floatFromInt(src[0])), .f_y = (y - oy) * scale + @as(f32, @floatFromInt(src[1])) },
+-                .f_size = .{ .f_width = @floatFromInt(src[2]), .f_height = @floatFromInt(src[3]) },
+-            };
+-            self.frozen = renderer.renderTexture(node, &crop);
++    /// Lets go of every picture of the cells that no view names.
++    fn keepShots(self: *Presenter, views: []const hotty_layers.View) void {
++        var i: usize = self.shots.count();
++        next: while (i > 0) {
++            i -= 1;
++            for (views) |v| if (v.key == 0 and v.revision == self.shots.keys()[i]) continue :next;
++            self.shots.values()[i].as(gobject.Object).unref();
++            self.shots.swapRemoveAt(i);
+         }
+-        snap.appendTexture(self.frozen.?, &.{
++    }
++
++    /// The terminal's frame that picture `id` is of: 0 is the one being
++    /// drawn, and a new number the one drawn before it.
++    fn shotOf(self: *Presenter, id: u64) ?*gdk.Texture {
++        if (id == 0) return self.terminal;
++        if (self.shots.get(id)) |t| return t;
++        const t = self.held orelse self.terminal orelse return null;
++        const widget = self.widget orelse return null;
++        const renderer = (widget.getNative() orelse return null).getRenderer() orelse return null;
++        const whole: graphene.Rect = .{
++            .f_origin = .{ .f_x = 0, .f_y = 0 },
++            .f_size = .{ .f_width = @floatFromInt(t.getWidth()), .f_height = @floatFromInt(t.getHeight()) },
++        };
++        const snap = gtk.Snapshot.new();
++        snap.appendTexture(t, &whole);
++        const node = snap.freeToNode() orelse return null;
++        defer node.unref();
++        const start = hotty.trace.now();
++        const copy = renderer.renderTexture(node, &whole);
++        hotty.trace.span("term.cells.copy", start);
++        self.shots.put(std.heap.c_allocator, id, copy) catch {
++            copy.as(gobject.Object).unref();
++            return null;
++        };
++        return copy;
++    }
++
++    fn appendCells(self: *Presenter, snap: *gtk.Snapshot, src: [4]u32, dst: [4]f32, shot: u64, x: f32, y: f32, kx: f32, ky: f32, ox: f32, oy: f32, scale: f32) void {
++        if (src[2] == 0 or src[3] == 0 or dst[2] <= 0 or dst[3] <= 0) return;
++        const f = self.shotOf(shot) orelse return;
++        const w = dst[2] * kx;
++        const h = dst[3] * ky;
++        const at: graphene.Rect = .{
+             .f_origin = .{ .f_x = x + dst[0] * kx, .f_y = y + dst[1] * ky },
+-            .f_size = .{ .f_width = dst[2] * kx, .f_height = dst[3] * ky },
++            .f_size = .{ .f_width = w, .f_height = h },
++        };
++        // The part's own scale: what one of its pixels is in the view.
++        const px = w / @as(f32, @floatFromInt(src[2]));
++        const py = h / @as(f32, @floatFromInt(src[3]));
++        const left = (x - ox) * scale + @as(f32, @floatFromInt(src[0]));
++        const top = (y - oy) * scale + @as(f32, @floatFromInt(src[1]));
++        snap.pushClip(&at);
++        defer snap.pop();
++        snap.appendTexture(f, &.{
++            .f_origin = .{ .f_x = at.f_origin.f_x - left * px, .f_y = at.f_origin.f_y - top * py },
++            .f_size = .{ .f_width = @as(f32, @floatFromInt(f.getWidth())) * px, .f_height = @as(f32, @floatFromInt(f.getHeight())) * py },
+         });
+     }
+ 
+@@ -94,7 +124,9 @@ pub const Presenter = struct {
+     }
+ 
+     pub fn unrealize(self: *Presenter) void {
+-        self.dropCells();
++        self.keepShots(&.{});
++        self.shots.deinit(std.heap.c_allocator);
++        self.dropHeld();
+         self.prune(&.{}, &.{});
+         self.layer_textures.deinit(std.heap.c_allocator);
+         self.layer_force_gtk.clearAndFree(std.heap.c_allocator);
+@@ -172,7 +204,18 @@ pub const Presenter = struct {
+             self.appendFeedback(snap, split, g.image_id, sx, sy, kx, ky, identity, ox, oy, scale);
+         } else if (flat) |tex| {
+             if (self.layer_textures.getPtr(g.image_id)) |item| {
+-                if (item.flat.cells) |pose| self.appendCells(snap, pose, sx, sy, kx, ky, ox, oy, scale);
++                // At rest the cells are under the hole already. A flat
++                // frame of a move has one picture, whatever its number.
++                if (item.flat.cells) |pose| {
++                    self.used_cells = true;
++                    if (pose.live) {
++                        self.keepShots(&.{});
++                    } else {
++                        const last = self.shots.count();
++                        const shot = if (last > 0) self.shots.keys()[last - 1] else std.math.maxInt(u64);
++                        self.appendCells(snap, pose.source, pose.dest, shot, sx, sy, kx, ky, ox, oy, scale);
++                    }
++                }
+             }
+             appendLayer(snap, tex, sx, sy, kx, ky, identity);
+         }
+@@ -464,6 +507,7 @@ pub const Presenter = struct {
+             c.DeleteSync.?(@ptrCast(sy));
+             s.sync = null;
+         }
++        const ready = if (tracing) hotty.trace.now() else 0;
+         // Up to date with the newest first, on the GPU; without one, all of
+         // it comes from the pixels.
+         const whole = [_]hotty_layers.Rect{.{ .x = 0, .y = 0, .w = t.w, .h = t.h }};
+@@ -521,8 +565,10 @@ pub const Presenter = struct {
+             return null;
+         }
+         for (cur.slots.items) |o| if (o != s) for (upload) |r| o.damaged(r);
++        const filled = if (tracing) hotty.trace.now() else 0;
+         s.sync = c.FenceSync.?(gl.c.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         if (s.sync != null) c.Flush.?() else c.Finish.?();
++        const flushed = if (tracing) hotty.trace.now() else 0;
+         cur.newest = s;
+ 
+         const builder = gdk.GLTextureBuilder.new();
+@@ -538,8 +584,8 @@ pub const Presenter = struct {
+             "term.layer.upload",
+             start,
+             hotty.trace.now() - start,
+-            "\"frame\":{d},\"image\":{d},\"generation\":{d},\"sequence\":{d},\"run\":{d},\"phase\":\"{s}\",\"bytes\":{d},\"gpu_copy_bytes\":{d}",
+-            .{ stamp.frame, stamp.image, stamp.generation, stamp.sequence, stamp.run, @tagName(stamp.phase), bytes, gpu_copy_bytes },
++            "\"frame\":{d},\"image\":{d},\"generation\":{d},\"sequence\":{d},\"run\":{d},\"phase\":\"{s}\",\"bytes\":{d},\"gpu_copy_bytes\":{d},\"slot_ns\":{d},\"fill_ns\":{d},\"flush_ns\":{d}",
++            .{ stamp.frame, stamp.image, stamp.generation, stamp.sequence, stamp.run, @tagName(stamp.phase), bytes, gpu_copy_bytes, ready - start, filled - ready, flushed - filled },
+         );
+         return builder.build(&releaseSlot, s);
+     }
+@@ -586,6 +632,9 @@ pub const Presenter = struct {
+                 switch (self.installFeedback(cur, t, id)) {
+                     .ready => {
+                         cur.failure = null;
++                        // Its textures are filled, and the frame being made
++                        // draws them.
++                        if (t.views != null) ls.noteShown(id, t.generation, t.sequence);
+                         return true;
+                     },
+                     .busy => {
+@@ -676,10 +725,10 @@ pub const Presenter = struct {
+ 
+     fn appendViews(self: *Presenter, snap: *gtk.Snapshot, split: *FeedbackTextures, views: *hotty_layers.Views, x: f32, y: f32, kx: f32, ky: f32, ox: f32, oy: f32, scale: f32) void {
+         const bg = views.ground;
+-        // A route may switch from the frozen grid to a document at
+-        // 65 percent, then reverse. Keep the original snapshot until
+-        // the stage returns to live cells or drops its binding.
+-        if (bg[3] != 0 and self.frozen != null) self.used_cells = true;
++        // A picture that a move may show again is named by a view with no
++        // opacity.
++        self.used_cells = true;
++        self.keepShots(views.list);
+         if (bg[3] != 0) snap.appendColor(&.{
+             .f_red = component(bg[0]),
+             .f_green = component(bg[1]),
+@@ -690,6 +739,10 @@ pub const Presenter = struct {
+             .f_size = .{ .f_width = @as(f32, @floatFromInt(split.clip.w)) * kx, .f_height = @as(f32, @floatFromInt(split.clip.h)) * ky },
+         });
+         for (views.list) |v| {
++            if (v.alpha == 0) {
++                if (v.key == 0) _ = self.shotOf(v.revision);
++                continue;
++            }
+             const clip = v.clip;
+             snap.pushClip(&.{
+                 .f_origin = .{ .f_x = x + @as(f32, @floatFromInt(clip.x)) * kx, .f_y = y + @as(f32, @floatFromInt(clip.y)) * ky },
+@@ -697,7 +750,7 @@ pub const Presenter = struct {
+             });
+             if (v.alpha < 1) snap.pushOpacity(v.alpha);
+             if (v.key == 0) {
+-                self.appendCells(snap, .{ .source = v.cells, .dest = v.dest, .live = false }, x, y, kx, ky, ox, oy, scale);
++                self.appendCells(snap, v.cells, v.dest, v.revision, x, y, kx, ky, ox, oy, scale);
+             } else {
+                 const src = views.sources.get(v.key).?;
+                 const tex = split.images.get(src.buffer).?.?;
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+index 1864c4a18..4e2584d8f 100644
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -276,7 +276,7 @@ pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
+         const renderer: *Renderer = @alignCast(@fieldParentPtr("api", self));
+         return renderer.pushFrame(try Headless.read(target.surface, target.width, target.height));
+     }
+-    if (self.hotty) |h| h.stage(target.surface, target.texture, target.hotty_geometry.items);
++    if (self.hotty) |h| h.stage(target.surface, target.texture, target.hotty_geometry.items, target.hotty_cells_mark);
+     if (sync) {
+         self.layer.setSurfaceSync(target.surface, self.hotty);
+     } else {
+diff --git a/src/renderer/State.zig b/src/renderer/State.zig
+index 2fe1cc8e1..529bd598e 100644
+--- a/src/renderer/State.zig
++++ b/src/renderer/State.zig
+@@ -43,6 +43,10 @@ hotty_hold: bool = false,
+ /// of the hold draws.
+ hotty_held: bool = false,
+ 
++/// hottyterm: `hotty_host_cells_mark` after the last hotty command, so what
++/// the program wrote before it is in the terminal.
++hotty_cells_mark: u64 = 0,
++
+ /// hottyterm: the hotty surfaces the apprt composites over the frame
+ /// (hotty_layers.zig).
+ hotty_layers: @import("hotty_layers.zig").Layers = .{},
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 59e1f7a60..0f8c72627 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -136,6 +136,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// (hotty_layers.zig), exported with it.
+         layer_geometry: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+ 
++        /// hottyterm: `State.hotty_cells_mark` of the cells that are drawn.
++        cells_mark: u64 = 0,
++
+         /// Current font metrics defining our grid.
+         grid_metrics: font.Metrics,
+ 
+@@ -351,9 +354,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             /// Get the next frame state to draw to. This will wait on the
+             /// semaphore to ensure that the frame is available. This must
+             /// always be paired with a call to releaseFrame.
+-            pub fn nextFrame(self: *SwapChain) *FrameState {
++            pub fn nextFrame(self: *SwapChain, latest: *LatestFrame) *FrameState {
+                 self.frame_sema.waitUncancelable(global.io());
+-                self.frame_index = (self.frame_index + 1) % buf_count;
++                // hottyterm: where the apprt takes frames, each is complete
++                // before the next is begun, so any may be drawn.
++                self.frame_index = if (comptime ExportedFrame == void or buf_count < 3)
++                    (self.frame_index + 1) % buf_count
++                else
++                    @intCast(latest.free(global.io(), self.frame_index, buf_count));
+                 return &self.frames[self.frame_index];
+             }
+ 
+@@ -1051,29 +1059,73 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             latest: ?ExportedFrame = null,
+             /// hottyterm: where the layers show in `latest`.
+             geometry: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+-
+-            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame, geometry: []const hotty_layers.Geometry) void {
++            /// hottyterm: the mark of the cells in `latest`.
++            cells_mark: u64 = 0,
++            /// hottyterm: which of the swap chain's frames `latest`, the
++            /// one the apprt shows and the one it showed before are.
++            slot: ?usize = null,
++            shown: ?usize = null,
++            before: ?usize = null,
++
++            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame, geometry: []const hotty_layers.Geometry, cells_mark: u64, slot: ?usize) void {
+                 if (comptime ExportedFrame == void) return;
+ 
+                 self.mutex.lockUncancelable(io);
+                 defer self.mutex.unlock(io);
+                 if (self.latest) |*old| old.deinit();
+                 self.latest = value;
++                self.cells_mark = cells_mark;
++                self.slot = slot;
+                 self.geometry.clearRetainingCapacity();
+                 self.geometry.appendSlice(std.heap.c_allocator, geometry) catch {};
+             }
+ 
+-            pub fn take(self: *LatestFrame, io: std.Io, geometry: ?*std.ArrayListUnmanaged(hotty_layers.Geometry)) ?ExportedFrame {
++            pub fn take(self: *LatestFrame, io: std.Io, geometry: ?*std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: ?*u64) ?ExportedFrame {
+                 if (comptime ExportedFrame == void) return null;
+ 
+                 self.mutex.lockUncancelable(io);
+                 defer self.mutex.unlock(io);
+                 const result = self.latest orelse return null;
+                 self.latest = null;
++                self.before = self.shown;
++                self.shown = self.slot;
++                self.slot = null;
+                 if (geometry) |g| std.mem.swap(std.ArrayListUnmanaged(hotty_layers.Geometry), g, &self.geometry);
++                if (cells_mark) |m| m.* = self.cells_mark;
+                 return result;
+             }
+ 
++            /// hottyterm: the frames are another swap chain's.
++            fn forget(self: *LatestFrame, io: std.Io) void {
++                self.mutex.lockUncancelable(io);
++                defer self.mutex.unlock(io);
++                self.slot = null;
++                self.shown = null;
++                self.before = null;
++            }
++
++            /// hottyterm: the frame of `count` to draw after `last`: none
++            /// that the apprt shows, however many are drawn before it next
++            /// looks. Its texture is the buffer that is drawn in, and it may
++            /// still take a picture of it. The one that nobody took goes
++            /// only where no other is left.
++            fn free(self: *LatestFrame, io: std.Io, last: usize, count: usize) usize {
++                self.mutex.lockUncancelable(io);
++                defer self.mutex.unlock(io);
++                for ([_]bool{ false, true }) |all| for (1..count + 1) |n| {
++                    const i = (last + n) % count;
++                    if (self.shown == i or self.before == i) continue;
++                    if (self.slot == i) {
++                        if (!all) continue;
++                        if (self.latest) |*old| old.deinit();
++                        self.latest = null;
++                        self.slot = null;
++                    }
++                    return i;
++                };
++                return (last + 1) % count;
++            }
++
+             pub fn deinit(self: *LatestFrame, io: std.Io) void {
+                 if (comptime ExportedFrame == void) return;
+ 
+@@ -1091,7 +1143,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// Has no effect for renderers that do not export frames
+         /// (i.e. `ExportedFrame == void`).
+         pub fn pushFrame(self: *Self, frame: ExportedFrame) void {
+-            return self.latest_frame.push(global.io(), frame, self.layer_geometry.items);
++            return self.latest_frame.push(global.io(), frame, self.layer_geometry.items, self.cells_mark, if (self.swap_chain) |*sc| sc.frame_index else null);
+         }
+ 
+         /// Take the latest completed frame for the apprt to composite.
+@@ -1101,14 +1153,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// Has no effect for renderers that do not export frames
+         /// (i.e. `ExportedFrame == void`).
+         pub fn takeFrame(self: *Self) ?ExportedFrame {
+-            return self.latest_frame.take(global.io(), null);
++            return self.latest_frame.take(global.io(), null, null);
+         }
+ 
+         /// hottyterm: `takeFrame`, with where the layers show in it
+         /// (hotty_layers.zig), swapped into `geometry`, whose items must
+-        /// come from the C allocator.
+-        pub fn takeFrameLayers(self: *Self, geometry: *std.ArrayListUnmanaged(hotty_layers.Geometry)) ?ExportedFrame {
+-            return self.latest_frame.take(global.io(), geometry);
++        /// come from the C allocator, and the mark of its cells.
++        pub fn takeFrameLayers(self: *Self, geometry: *std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: *u64) ?ExportedFrame {
++            return self.latest_frame.take(global.io(), geometry, cells_mark);
++        }
++
++        /// hottyterm: the apprt has no more use for the frame it showed
++        /// before the one it took last. Main thread.
++        pub fn frameDrawn(self: *Self) void {
++            self.latest_frame.mutex.lockUncancelable(global.io());
++            defer self.latest_frame.mutex.unlock(global.io());
++            self.latest_frame.before = null;
+         }
+ 
+         /// The display link output callback. CoreVideo invokes this on
+@@ -1444,6 +1504,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 preedit: ?renderer.State.Preedit,
+                 scrollbar: terminal.Scrollbar,
+                 overlay_features: []const Overlay.Feature,
++                cells_mark: u64,
+             };
+ 
+             // Update all our data as tightly as possible within the mutex.
+@@ -1607,6 +1668,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                     .preedit = preedit,
+                     .scrollbar = scrollbar,
+                     .overlay_features = overlay_features,
++                    .cells_mark = state.hotty_cells_mark,
+                 };
+             };
+ 
+@@ -1713,6 +1775,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                     log.warn("error rebuilding GPU cells err={}", .{err});
+                 };
+ 
++                // hottyterm: a stage waits to hear that these cells are on
++                // the screen, also where they are what they were.
++                if (self.cells_mark != critical.cells_mark) {
++                    self.cells_mark = critical.cells_mark;
++                    self.cells_rebuilt = true;
++                }
++
+                 // The scrollbar is only emitted during draws so we also
+                 // check the scrollbar cache here and update if needed.
+                 // This is pretty fast.
+@@ -1830,6 +1899,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                         self.api,
+                         self.has_custom_shaders,
+                     );
++                    self.latest_frame.forget(global.io());
+                     break :rebuild .{ &self.swap_chain.?, true };
+                 };
+ 
+@@ -1861,7 +1931,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             self.images_rebuilt = false;
+ 
+             // Wait for a frame to be available.
+-            const frame = swap_chain.nextFrame();
++            const frame = swap_chain.nextFrame(&self.latest_frame);
+             errdefer swap_chain.releaseFrame();
+             // log.debug("drawing frame index={}", .{swap_chain.frame_index});
+ 
+@@ -1985,6 +2055,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             if (comptime @hasField(GraphicsAPI.Target, "hotty_geometry")) {
+                 frame.target.hotty_geometry.clearRetainingCapacity();
+                 frame.target.hotty_geometry.appendSlice(std.heap.c_allocator, self.layer_geometry.items) catch {};
++                frame.target.hotty_cells_mark = self.cells_mark;
+             }
+ 
+             // Get a frame context from the graphics API.
+@@ -3789,3 +3860,31 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         }
+     };
+ }
++
++test "hottyterm: the renderer draws in no frame that the apprt shows" {
++    const OpenGL = @import("OpenGL.zig");
++    if (comptime @import("../build_config.zig").renderer != .opengl) return error.SkipZigTest;
++    const io = std.testing.io;
++    var l: Renderer(OpenGL).LatestFrame = .{};
++    // Frame 0 is shown, and nobody looks for a while.
++    l.shown = 0;
++    var last: usize = 0;
++    for ([_]usize{ 1, 2, 1, 2, 1 }) |want| {
++        last = l.free(io, last, 3);
++        try std.testing.expectEqual(want, last);
++        l.slot = last;
++    }
++    // The apprt takes one, and may still need the one before.
++    l.before = l.shown;
++    l.shown = l.slot;
++    l.slot = null;
++    try std.testing.expectEqual(2, l.free(io, 1, 3));
++    l.slot = 2;
++    try std.testing.expectEqual(2, l.free(io, 2, 3));
++    try std.testing.expectEqual(null, l.slot);
++    l.before = null;
++    l.slot = 2;
++    try std.testing.expectEqual(0, l.free(io, 2, 3));
++    l.forget(io);
++    try std.testing.expectEqual(1, l.free(io, 0, 3));
++}
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index b2e363d52..110618726 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -173,9 +173,14 @@ const ViewUpdate = extern struct {
+     views: ?[*]const View,
+     count: usize,
+     ground: [4]u8,
++    /// v5: the mark of the cells it belongs to (`Layers.cells_shown`). 0
++    /// for a scene to show at once.
++    needs: u64,
+ };
+ 
+-const View = extern struct {
++pub const View = extern struct {
++    /// 0 for the terminal's own cells. Its revision is then 0 for the frame
++    /// as it is, or the number of a picture of an earlier one.
+     key: u64,
+     revision: u64,
+     pixels: FeedbackUpdate.Pixels,
+@@ -219,7 +224,6 @@ pub const Views = struct {
+         self.* = .{ .list = list, .ground = u.ground };
+         var ok = false;
+         defer if (!ok) self.release();
+-        var grid = false;
+         for (list, 0..) |*item, i| {
+             const v = u.views.?[i];
+             if (v.clip.w == 0 or v.clip.h == 0 or !within(v.clip, extent.w, extent.h) or
+@@ -229,8 +233,7 @@ pub const Views = struct {
+             item.pixels.rgba = null;
+             const p = v.pixels;
+             if (v.key == 0) {
+-                if (grid or !p.empty() or v.cells[2] == 0 or v.cells[3] == 0 or u.ground[3] != 255) return null;
+-                grid = true;
++                if (!p.empty() or v.cells[2] == 0 or v.cells[3] == 0) return null;
+                 continue;
+             }
+             if (p.empty() or (limit != 0 and (p.width > limit or p.height > limit))) return null;
+@@ -499,6 +502,7 @@ const FeedbackScene = struct {
+     dy: i32,
+     content_kind: u32 = FeedbackUpdate.promote,
+     taken: u64 = 0,
++    needs: u64 = 0,
+     rejected: bool = false,
+     runs: [3]?FeedbackBacking = @splat(null),
+ 
+@@ -789,7 +793,13 @@ const Layer = struct {
+     declined: bool = false,
+     /// The version the apprt last took (`take`).
+     taken: u64 = 0,
++    /// The generation and sequence of the scene of views that the apprt drew
++    /// last, and whether the host is yet to hear of it.
++    shown: [2]u64 = @splat(0),
++    untold: bool = false,
+     feedback: ?FeedbackScene = null,
++    /// A newer scene of views, for when the apprt shows its cells (`needs`).
++    next: ?FeedbackScene = null,
+     /// The last promotion offered, retained even after a decline or answer.
+     feedback_generation: u64 = 0,
+ 
+@@ -876,6 +886,23 @@ const Layer = struct {
+     fn dropFeedback(self: *Layer) void {
+         if (self.feedback) |*scene| scene.deinit();
+         self.feedback = null;
++        self.dropNext();
++    }
++
++    fn dropNext(self: *Layer) void {
++        if (self.next) |*scene| scene.deinit();
++        self.next = null;
++    }
++
++    /// Takes up the next scene once the cells of mark `shown` are on the
++    /// screen.
++    fn arrive(self: *Layer, shown: u64) void {
++        const next = self.next orelse return;
++        if (next.needs > shown) return;
++        self.next = null;
++        self.dropFeedback();
++        self.dropLoops();
++        self.feedback = next;
+     }
+ 
+     fn dropLoops(self: *Layer) void {
+@@ -916,6 +943,9 @@ pub const Layers = struct {
+     plays_loops: std.atomic.Value(bool) = .init(false),
+     /// Set by a presenter that can compose one coherent feedback snapshot.
+     plays_feedback: std.atomic.Value(bool) = .init(false),
++    /// The mark (`State.hotty_cells_mark`) of the terminal's frame that the
++    /// apprt shows.
++    cells_shown: std.atomic.Value(u64) = .init(0),
+     /// A presenter may further bound a run's dimensions (e.g. GL textures).
+     pane_layers: std.atomic.Value(bool) = .init(true),
+     feedback_texture_limit: std.atomic.Value(u32) = .init(0),
+@@ -932,6 +962,11 @@ pub const Layers = struct {
+     wake_mutex: std.Io.Mutex = .init,
+     /// Surface name (owned) → its layer.
+     layers: std.StringHashMapUnmanaged(Layer) = .empty,
++    /// Layers that went, or whose surface was placed again, while the
++    /// apprt still shows a frame of the terminal that has them (`showing`),
++    /// for an apprt that says which it shows (`tells_frames`).
++    gone: std.ArrayListUnmanaged(Layer) = .empty,
++    tells_frames: std.atomic.Value(bool) = .init(false),
+     /// Whether the sync under way made or let go of a layer.
+     synced: bool = false,
+     /// How the apprt is told a layer has new pixels, when not by a redraw.
+@@ -979,6 +1014,7 @@ pub const Layers = struct {
+         defer self.unlock();
+         var it = self.layers.valueIterator();
+         while (it.next()) |l| {
++            if (l.next) |next| if (next.needs <= self.cells_shown.load(.acquire)) return true;
+             if (l.feedback) |scene| {
+                 if (scene.sequence != scene.taken) return true;
+             } else if (l.version != l.taken) return true;
+@@ -993,6 +1029,8 @@ pub const Layers = struct {
+             e.value_ptr.deinit();
+         }
+         self.layers.deinit(alloc);
++        for (self.gone.items) |*l| l.deinit();
++        self.gone.deinit(alloc);
+         freeNames(&self.redeliver);
+     }
+ 
+@@ -1021,6 +1059,33 @@ pub const Layers = struct {
+         return true;
+     }
+ 
++    /// The apprt draws this scene of views in the frame it is making.
++    pub fn noteShown(self: *Layers, image_id: u32, generation: u64, sequence: u64) void {
++        self.lock();
++        defer self.unlock();
++        const l = self.forImage(image_id) orelse return;
++        const scene: [2]u64 = .{ generation, sequence };
++        if (std.meta.eql(l.shown, scene)) return;
++        l.shown = scene;
++        l.untold = true;
++    }
++
++    /// Calls `f` with each scene shown since the last call. With the lock
++    /// held: `f` may not come back here.
++    pub fn takeShown(self: *Layers, ctx: *anyopaque, f: *const fn (*anyopaque, [*:0]const u8, u64, u64) void) void {
++        self.lock();
++        defer self.unlock();
++        var it = self.layers.iterator();
++        while (it.next()) |e| {
++            const l = e.value_ptr;
++            if (!l.untold) continue;
++            l.untold = false;
++            var buf: [256]u8 = undefined;
++            const name = std.fmt.bufPrintSentinel(&buf, "{s}", .{e.key_ptr.*}, 0) catch continue;
++            f(ctx, name.ptr, l.shown[0], l.shown[1]);
++        }
++    }
++
+     fn wakeForRedeliver(self: *Layers) void {
+         self.wake_mutex.lockUncancelable(global.io());
+         defer self.wake_mutex.unlock(global.io());
+@@ -1038,6 +1103,7 @@ pub const Layers = struct {
+             if (scene.generation != key.generation or scene.rejected) return false;
+             if (!self.appendRedelivery(e.key_ptr.*, key)) return false;
+             scene.rejected = true;
++            l.dropNext();
+             return true;
+         }
+         return false;
+@@ -1136,6 +1202,7 @@ pub const Layers = struct {
+             if (l.cells != null) return true;
+             if (l.feedback) |scene| if (scene.views) |views| {
+                 if (views.ground[3] != 0) return true;
++                for (views.list) |v| if (v.key == 0) return true;
+             };
+         }
+         return false;
+@@ -1219,16 +1286,17 @@ pub const Layers = struct {
+             if (update.size < @sizeOf(ViewUpdate) or update.clip.w != l.w or update.clip.h != l.h) return false;
+             var prior: ?*Views = null;
+             if (update.generation <= l.feedback_generation) {
+-                const old = l.feedback orelse return false;
++                const old = l.next orelse l.feedback orelse return false;
+                 if (old.rejected or old.generation != update.generation or old.sequence >= update.sequence) return false;
+                 prior = old.views orelse return false;
+             }
++            const needs = @as(*const ViewUpdate, @ptrCast(update)).needs;
+             const v = Views.create(@ptrCast(update), prior, limit, &copied) orelse return false;
+-            l.dropFeedback();
+-            l.dropLoops();
+             l.feedback_generation = update.generation;
+             self.feedback_generation = @max(self.feedback_generation, update.generation);
+-            l.feedback = .{ .generation = update.generation, .sequence = update.sequence, .clip = update.clip, .origin_x = 0, .origin_y = 0, .dx = 0, .dy = 0, .views = v, .content_kind = FeedbackUpdate.views };
++            l.dropNext();
++            l.next = .{ .generation = update.generation, .sequence = update.sequence, .clip = update.clip, .origin_x = 0, .origin_y = 0, .dx = 0, .dy = 0, .views = v, .content_kind = FeedbackUpdate.views, .needs = needs };
++            l.arrive(self.cells_shown.load(.acquire));
+             accepted = true;
+             return true;
+         }
+@@ -1443,11 +1511,58 @@ pub const Layers = struct {
+     pub fn drop(self: *Layers, name: []const u8) void {
+         const kv = self.layers.fetchRemove(name) orelse return;
+         alloc.free(kv.key);
+-        var l = kv.value;
+-        l.deinit();
++        self.retire(kv.value);
+         self.synced = true;
+     }
+ 
++    /// The most layers kept for a frame of the terminal that has them.
++    const max_gone = 32;
++
++    /// `layer` is no surface's any more (within a sync).
++    fn retire(self: *Layers, layer: Layer) void {
++        var l = layer;
++        if (!self.tells_frames.load(.acquire)) return l.deinit();
++        l.dropNext();
++        // Nothing is written to it again.
++        var i: usize = 0;
++        while (i < l.bufs.items.len) {
++            const b = l.bufs.items[i];
++            if (b == l.newest) {
++                i += 1;
++                continue;
++            }
++            _ = l.bufs.swapRemove(i);
++            b.release();
++        }
++        if (self.gone.items.len >= max_gone) {
++            var old = self.gone.orderedRemove(0);
++            old.deinit();
++        }
++        self.gone.append(alloc, l) catch l.deinit();
++    }
++
++    /// The apprt shows a frame of the terminal with these layers: those
++    /// that went and are not in it are not needed any more.
++    pub fn showing(self: *Layers, geometry: []const Geometry) void {
++        self.lock();
++        defer self.unlock();
++        var i = self.gone.items.len;
++        while (i > 0) {
++            i -= 1;
++            const id = self.gone.items[i].image_id;
++            // Hidden and shown again, it is a layer again.
++            var live = false;
++            var it = self.layers.valueIterator();
++            while (it.next()) |l| live = live or l.image_id == id;
++            for (geometry) |g| {
++                if (!live and g.image_id == id) break;
++            } else {
++                var l = self.gone.orderedRemove(i);
++                l.deinit();
++            }
++        }
++    }
++
+     /// Ends a sync: true if the layers are not the ones before it.
+     pub fn endSync(self: *Layers) bool {
+         defer self.unlock();
+@@ -1459,7 +1574,7 @@ pub const Layers = struct {
+             while (it.next()) |e| {
+                 if (e.value_ptr.kept) continue;
+                 const key = e.key_ptr.*;
+-                e.value_ptr.deinit();
++                self.retire(e.value_ptr.*);
+                 self.layers.removeByPtr(e.key_ptr);
+                 alloc.free(key);
+                 changed = true;
+@@ -1517,6 +1632,7 @@ pub const Layers = struct {
+         self.lock();
+         defer self.unlock();
+         const l = self.forImage(image_id) orelse return .{ .flat = null };
++        l.arrive(self.cells_shown.load(.acquire));
+         if (l.feedback) |*scene| {
+             scene.taken = scene.sequence;
+             var snap = scene.snapshot();
+@@ -1550,6 +1666,7 @@ pub const Layers = struct {
+     fn forImage(self: *Layers, image_id: u32) ?*Layer {
+         var it = self.layers.valueIterator();
+         while (it.next()) |l| if (l.image_id == image_id) return l;
++        for (self.gone.items) |*l| if (l.image_id == image_id) return l;
+         return null;
+     }
+ 
+@@ -2262,6 +2379,108 @@ test "feedback pane poses retain both images and reject malformed changes" {
+     try std.testing.expect(!ls.feedback("pair", u));
+ }
+ 
++test "the host hears once of each scene the apprt drew, and of the last one" {
++    const Heard = struct {
++        n: usize = 0,
++        last: [2]u64 = @splat(0),
++
++        fn f(ctx: *anyopaque, name: [*:0]const u8, generation: u64, sequence: u64) void {
++            const self: *@This() = @ptrCast(@alignCast(ctx));
++            if (std.mem.eql(u8, std.mem.span(name), "a")) self.n += 1;
++            self.last = .{ generation, sequence };
++        }
++    };
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var px = [_]u8{ 1, 2, 3, 255 };
++    ls.beginSync();
++    ls.keep("a", 7, 1, 1, &px);
++    _ = ls.endSync();
++    var heard: Heard = .{};
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(0, heard.n);
++    ls.noteShown(7, 3, 11);
++    ls.noteShown(7, 3, 12);
++    ls.noteShown(8, 9, 99);
++    ls.takeShown(&heard, Heard.f);
++    ls.noteShown(7, 3, 12);
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(1, heard.n);
++    try std.testing.expectEqual([2]u64{ 3, 12 }, heard.last);
++}
++
++test "a scene waits for the cells it belongs to" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    const flat: [32]u8 = @splat(18);
++    ls.beginSync();
++    ls.keep("stage", 7, 4, 2, &flat);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const clip: Rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 };
++    const items = [_]View{.{ .key = 123, .revision = 1, .pixels = .{ .width = 4, .height = 2, .rgba = &flat }, .dest = .{ 0, 0, 4, 2 }, .clip = clip, .alpha = 1, .cells = @splat(0) }};
++    var u: ViewUpdate = .{ .panes = .{ .patch = .{ .changed_runs = 0, .base = .{
++        .size = @sizeOf(ViewUpdate),
++        .kind = FeedbackUpdate.views,
++        .generation = 1,
++        .sequence = 1,
++        .clip = clip,
++        .origin_x = 0,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = @splat(.{}),
++    } }, .count = 0, .panes = undefined }, .views = &items, .count = 1, .ground = @splat(0), .needs = 0 };
++    const base = &u.panes.patch.base;
++    const shown = struct {
++        fn f(l: *Layers, rects: *std.ArrayListUnmanaged(Rect)) u64 {
++            const s = l.takePresentation(7, null, rects).feedback;
++            defer s.release();
++            return s.sequence;
++        }
++    }.f;
++    try std.testing.expect(ls.feedback("stage", base));
++    try std.testing.expectEqual(1, shown(&ls, &changed));
++    // Newer ones replace each other until the cells are there.
++    u.needs = 5;
++    for (2..4) |n| {
++        base.sequence = n;
++        try std.testing.expect(ls.feedback("stage", base));
++        try std.testing.expect(!ls.untaken());
++        try std.testing.expectEqual(1, shown(&ls, &changed));
++    }
++    try std.testing.expect(!ls.feedback("stage", base));
++    ls.cells_shown.store(4, .release);
++    try std.testing.expectEqual(1, shown(&ls, &changed));
++    ls.cells_shown.store(6, .release);
++    try std.testing.expect(ls.untaken());
++    try std.testing.expectEqual(3, shown(&ls, &changed));
++    try std.testing.expect(!ls.untaken());
++    base.sequence = 4;
++    try std.testing.expect(ls.feedback("stage", base));
++    try std.testing.expectEqual(4, shown(&ls, &changed));
++    // One that belongs to the cells on the screen takes the place of one
++    // that waits, and a flat frame that of both.
++    u.needs = 9;
++    base.sequence = 5;
++    try std.testing.expect(ls.feedback("stage", base));
++    u.needs = 0;
++    base.sequence = 6;
++    try std.testing.expect(ls.feedback("stage", base));
++    ls.cells_shown.store(9, .release);
++    try std.testing.expectEqual(6, shown(&ls, &changed));
++    u.needs = 12;
++    base.sequence = 7;
++    try std.testing.expect(ls.feedback("stage", base));
++    try std.testing.expect(ls.rejectFeedback(7, 1));
++    ls.cells_shown.store(12, .release);
++    try std.testing.expect(ls.takePresentation(7, null, &changed).feedback.rejected);
++}
++
+ test "feedback views share immutable source pixels and replace them atomically" {
+     var ls: Layers = .{};
+     defer ls.deinit();
+@@ -2287,7 +2506,7 @@ test "feedback views share immutable source pixels and replace them atomically"
+         .dx = 0,
+         .dy = 0,
+         .runs = @splat(.{}),
+-    } }, .count = 0, .panes = undefined }, .views = &items, .count = 2, .ground = @splat(0) };
++    } }, .count = 0, .panes = undefined }, .views = &items, .count = 2, .ground = @splat(0), .needs = 0 };
+     const base = &u.panes.patch.base;
+     try std.testing.expect(ls.feedback("stage", base));
+     const a = ls.takePresentation(7, null, &changed).feedback;
+@@ -2328,3 +2547,49 @@ test "feedback views share immutable source pixels and replace them atomically"
+     try std.testing.expect(ls.write("stage", 4, 2, &flat, 16, &.{}, true));
+     try std.testing.expect(!ls.hasFeedback("stage"));
+ }
++
++test "a layer that went stays for the terminal's frame that has it" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    const px = [_]u8{ 9, 9, 9, 255 };
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 7, 1, 1, &px);
++    ls.keep("b", 8, 1, 1, &px);
++    _ = ls.endSync();
++    // Both are placed again, and one goes.
++    ls.beginSync();
++    ls.keep("a", 9, 1, 1, &px);
++    try std.testing.expect(ls.endSync());
++    inline for (.{ 7, 8, 9 }) |id| {
++        const t = ls.take(id, 0, &changed).?;
++        t.buffer.release();
++    }
++    try std.testing.expect(!ls.composited(7));
++    const shows = struct {
++        fn f(store: *Layers, ids: []const u32) void {
++            var g: [2]Geometry = undefined;
++            for (ids, 0..) |id, i| {
++                g[i] = std.mem.zeroes(Geometry);
++                g[i].image_id = id;
++            }
++            store.showing(g[0..ids.len]);
++        }
++    }.f;
++    shows(&ls, &.{ 7, 8 });
++    try std.testing.expectEqual(2, ls.gone.items.len);
++    shows(&ls, &.{ 9, 8 });
++    try std.testing.expect(ls.take(7, 0, &changed) == null);
++    shows(&ls, &.{9});
++    try std.testing.expectEqual(0, ls.gone.items.len);
++    // An apprt that shows nothing for long keeps no more than so many.
++    for (10..100) |id| {
++        ls.beginSync();
++        ls.keep("a", @intCast(id), 1, 1, &px);
++        _ = ls.endSync();
++    }
++    try std.testing.expectEqual(Layers.max_gone, ls.gone.items.len);
++}
+diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
+index 5f1a08189..5788aebad 100644
+--- a/src/renderer/metal/HottyLayers.zig
++++ b/src/renderer/metal/HottyLayers.zig
+@@ -40,7 +40,10 @@ refs: std.atomic.Value(u32) = .init(1),
+ /// The terminal's layer, which holds `container`.
+ root: objc.Object,
+ queue: objc.Object,
++/// The texture of the terminal's frame that is shown, and of the one that
++/// was as the layers last changed: a picture of the cells is of that.
+ terminal: ?objc.Object = null,
++held: ?objc.Object = null,
+ /// Holds the layers, flipped so they lay out from the top left as the
+ /// terminal does.
+ container: ?objc.Object = null,
+@@ -60,6 +63,8 @@ const Staged = struct {
+     texture: ?objc.Object = null,
+     surface: ?*IOSurface = null,
+     geometry: std.ArrayListUnmanaged(Geometry) = .empty,
++    /// The mark of its cells (`Layers.cells_shown`).
++    cells_mark: u64 = 0,
+ };
+ 
+ const Slot = struct {
+@@ -156,6 +161,7 @@ pub fn release(self: *HottyLayers) void {
+         s.geometry.deinit(alloc);
+     }
+     if (self.terminal) |tex| tex.release();
++    if (self.held) |tex| tex.release();
+     self.queue.release();
+     self.geometry.deinit(alloc);
+     hotty_layers.Layers.freeRects(&self.changed);
+@@ -169,6 +175,7 @@ pub fn attach(self: *HottyLayers, store: *hotty_layers.Layers) void {
+     store.setNotifier(.{ .ctx = self, .f = &notify });
+     self.store.store(store, .release);
+     store.plays_loops.store(true, .release);
++    store.tells_frames.store(true, .release);
+     store.feedback_texture_limit.store(16384, .release);
+     store.plays_feedback.store(true, .release);
+     store.enabled.store(true, .release);
+@@ -196,9 +203,9 @@ fn queuedUpdate(ctx: ?*anyopaque) callconv(.c) void {
+     self.release();
+ }
+ 
+-/// Where the layers show in the terminal frame drawn into `surface`.
+-/// The frame's completion, before it is shown.
+-pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geometry: []const Geometry) void {
++/// Where the layers show in the terminal frame drawn into `surface`, and
++/// the mark of its cells. The frame's completion, before it is shown.
++pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geometry: []const Geometry, cells_mark: u64) void {
+     if (self.store.load(.acquire) == null) return;
+     self.staged_mutex.lockUncancelable(global.io());
+     defer self.staged_mutex.unlock(global.io());
+@@ -207,6 +214,7 @@ pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geom
+     if (s.texture) |tex| tex.release();
+     s.texture = texture.retain();
+     s.surface = surface;
++    s.cells_mark = cells_mark;
+     s.geometry.clearRetainingCapacity();
+     s.geometry.appendSlice(alloc, geometry) catch {
+         s.surface = null;
+@@ -230,6 +238,10 @@ pub fn presented(self: *HottyLayers, surface: *IOSurface) void {
+         self.terminal = found.texture;
+         found.texture = null;
+         found.surface = null;
++        if (self.store.load(.acquire)) |store| {
++            store.cells_shown.store(found.cells_mark, .release);
++            store.showing(self.geometry.items);
++        }
+     }
+     self.update(true);
+ }
+@@ -237,6 +249,11 @@ pub fn presented(self: *HottyLayers, surface: *IOSurface) void {
+ /// Brings the layers up to date with the store, and lays them out again
+ /// when `laid_out`. Main thread.
+ fn update(self: *HottyLayers, laid_out: bool) void {
++    defer if (self.terminal) |tex| {
++        const last = self.held;
++        self.held = tex.retain();
++        if (last) |t| t.release();
++    };
+     const store = self.store.load(.acquire) orelse return;
+     const scale = self.root.getProperty(f64, "contentsScale");
+     const container = self.container orelse c: {
+@@ -296,7 +313,7 @@ fn update(self: *HottyLayers, laid_out: bool) void {
+         e.kx = sx / scale;
+         e.ky = sy / scale;
+         e.layoutLoops();
+-        e.scene.layout(e, scale);
++        e.scene.layout(self, g, e, scale);
+     }
+ 
+     if (!laid_out) return;
+@@ -330,11 +347,12 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, g: Geometry, e: *Ent
+             defer if (!keep) snap.release();
+             if (snap.rejected) return .{};
+             if (e.scene.snapshot) |old| if (old.generation == snap.generation and old.sequence == snap.sequence) return .{};
+-            e.scene.install(self, g, e, snap) catch {
++            e.scene.install(self, e, snap) catch {
+                 trace.instantN("term.metal.reject", id);
+                 _ = store.rejectFeedback(id, snap.generation);
+                 return .{};
+             };
++            if (snap.views != null) store.noteShown(id, snap.generation, snap.sequence);
+             trace.instantN("term.metal.pose", e.scene.parts.items.len);
+             keep = true;
+             return .{ .resized = true };
+@@ -392,7 +410,7 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, g: Geometry, e: *Ent
+     const result: Refreshed = .{ .resized = resized, .looped = looped };
+     if (changed.len == 0 and e.newest != null) {
+         e.scene.flat(self, g, e, t.cells);
+-        e.scene.layout(e, scale);
++        e.scene.layout(self, g, e, scale);
+         e.version = t.version;
+         return result;
+     }
+@@ -450,7 +468,7 @@ fn refresh(self: *HottyLayers, store: *hotty_layers.Layers, g: Geometry, e: *Ent
+     e.version = t.version;
+     e.content.setProperty("contents", slot.surface);
+     e.scene.flat(self, g, e, t.cells);
+-    e.scene.layout(e, scale);
++    e.scene.layout(self, g, e, scale);
+     return result;
+ }
+ 
+@@ -632,11 +650,17 @@ const trace = @import("../../termio/hotty.zig").trace;
+ const mtl = @import("api.zig");
+ const Snapshot = hotty_layers.FeedbackSnapshot;
+ 
++/// What a layer shows of the terminal's cells: `src` of it, in pixels from
++/// the surface's corner. `shot` is the number of the picture it is from, and
++/// 0 for the terminal's frame as it is.
++const Cells = struct { src: [4]u32, shot: u64 };
++
+ const Part = struct {
+     clip: objc.Object,
+     image: objc.Object,
+     bounds: Rect = undefined,
+     dest: [4]f32 = undefined,
++    cells: ?Cells = null,
+ 
+     fn create() !Part {
+         const clip = (try IOSurfaceLayer.init()).layer;
+@@ -657,18 +681,52 @@ const Part = struct {
+     fn show(p: *Part, surface: *IOSurface, bounds: Rect, dest: [4]f32, alpha: f32) void {
+         p.bounds = bounds;
+         p.dest = dest;
++        p.cells = null;
+         p.image.setProperty("contents", surface);
+         p.image.setProperty("opacity", alpha);
+     }
+ 
+-    fn layout(p: *const Part, kx: f64, ky: f64, scale: f64) void {
+-        const r = p.bounds;
+-        const x: f64 = @floatFromInt(r.x);
+-        const y: f64 = @floatFromInt(r.y);
++    /// `layout` gives it its picture.
++    fn showCells(p: *Part, cells: Cells, bounds: Rect, dest: [4]f32, alpha: f32) void {
++        p.bounds = bounds;
++        p.dest = dest;
++        p.cells = cells;
++        p.image.setProperty("opacity", alpha);
++    }
++
++    fn layout(p: *const Part, scene: *const Scene, host: *const HottyLayers, g: Geometry, kx: f64, ky: f64, scale: f64) void {
++        var x0: f64 = @floatFromInt(p.bounds.x);
++        var y0: f64 = @floatFromInt(p.bounds.y);
++        var x1 = x0 + @as(f64, @floatFromInt(p.bounds.w));
++        var y1 = y0 + @as(f64, @floatFromInt(p.bounds.h));
++        var dest = [4]f64{ p.dest[0], p.dest[1], p.dest[2], p.dest[3] };
++        if (p.cells) |c| {
++            // The picture is of the whole terminal, and what is outside
++            // `src` is cut off.
++            const surface = scene.picture(host, c.shot) orelse {
++                p.clip.setProperty("frame", graphics.Rect.init(0, 0, 0, 0));
++                return;
++            };
++            x0 = @max(x0, dest[0]);
++            y0 = @max(y0, dest[1]);
++            x1 = @max(x0, @min(x1, dest[0] + dest[2]));
++            y1 = @max(y0, @min(y1, dest[1] + dest[3]));
++            const px = dest[2] / @as(f64, @floatFromInt(c.src[2]));
++            const py = dest[3] / @as(f64, @floatFromInt(c.src[3]));
++            const left = @as(i64, g.x) - g.source_x + c.src[0];
++            const top = @as(i64, g.y) - g.source_y + c.src[1];
++            dest = .{
++                dest[0] - @as(f64, @floatFromInt(left)) * px,
++                dest[1] - @as(f64, @floatFromInt(top)) * py,
++                @as(f64, @floatFromInt(surface.getWidth())) * px,
++                @as(f64, @floatFromInt(surface.getHeight())) * py,
++            };
++            p.image.setProperty("contents", surface);
++        }
+         p.clip.setProperty("contentsScale", scale);
+         p.image.setProperty("contentsScale", scale);
+-        p.clip.setProperty("frame", graphics.Rect.init(x * kx, y * ky, @as(f64, @floatFromInt(r.w)) * kx, @as(f64, @floatFromInt(r.h)) * ky));
+-        p.image.setProperty("frame", graphics.Rect.init((p.dest[0] - x) * kx, (p.dest[1] - y) * ky, p.dest[2] * kx, p.dest[3] * ky));
++        p.clip.setProperty("frame", graphics.Rect.init(x0 * kx, y0 * ky, (x1 - x0) * kx, (y1 - y0) * ky));
++        p.image.setProperty("frame", graphics.Rect.init((dest[0] - x0) * kx, (dest[1] - y0) * ky, dest[2] * kx, dest[3] * ky));
+     }
+ };
+ 
+@@ -711,8 +769,10 @@ const Scene = struct {
+     snapshot: ?Snapshot = null,
+     images: Images = .{},
+     parts: std.ArrayListUnmanaged(Part) = .empty,
+-    frozen: ?Target = null,
+-    // Flat motion puts the frozen grid behind the hole in the HTML.
++    /// The pictures of the terminal that a move shows, by their numbers. The
++    /// renderer draws in its surfaces again, so each is a copy.
++    shots: std.AutoArrayHashMapUnmanaged(u64, Target) = .empty,
++    // Flat motion puts a picture of the cells behind the hole in the HTML.
+     behind: ?Part = null,
+ 
+     fn dropScene(scene: *Scene) void {
+@@ -728,36 +788,53 @@ const Scene = struct {
+         scene.behind = null;
+     }
+ 
+-    fn thaw(scene: *Scene) void {
+-        if (scene.frozen) |*target| target.deinit();
+-        scene.frozen = null;
++    /// Lets go of every picture of the cells that no view names.
++    fn keepShots(scene: *Scene, views: []const hotty_layers.View) void {
++        var i: usize = scene.shots.count();
++        next: while (i > 0) {
++            i -= 1;
++            for (views) |v| if (v.key == 0 and v.revision == scene.shots.keys()[i]) continue :next;
++            scene.shots.values()[i].deinit();
++            scene.shots.swapRemoveAt(i);
++        }
+     }
+ 
+     fn deinit(scene: *Scene) void {
+         scene.dropScene();
+         scene.dropBehind();
+-        scene.thaw();
++        scene.keepShots(&.{});
++        scene.shots.deinit(alloc);
+         scene.parts.deinit(alloc);
+     }
+ 
+-    fn layout(scene: *Scene, e: *const Entry, scale: f64) void {
+-        for (scene.parts.items) |*p| p.layout(e.kx, e.ky, scale);
+-        if (scene.behind) |*p| p.layout(e.kx, e.ky, scale);
++    fn layout(scene: *Scene, host: *const HottyLayers, g: Geometry, e: *const Entry, scale: f64) void {
++        for (scene.parts.items) |*p| p.layout(scene, host, g, e.kx, e.ky, scale);
++        if (scene.behind) |*p| p.layout(scene, host, g, e.kx, e.ky, scale);
+     }
+ 
+-    // One cropped blit on the terminal's own queue. Keep it through the
+-    // switch to an HTML backing, since the user can reverse across it.
+-    fn freeze(scene: *Scene, host: *HottyLayers, g: Geometry, src: [4]u32) !void {
+-        if (scene.frozen != null) return;
+-        const tex = host.terminal orelse return error.NoTerminal;
+-        const x = @as(i64, g.x) - g.source_x + src[0];
+-        const y = @as(i64, g.y) - g.source_y + src[1];
+-        if (x < 0 or y < 0 or src[2] == 0 or src[3] == 0 or
+-            x + src[2] > tex.getProperty(c_ulong, "width") or y + src[3] > tex.getProperty(c_ulong, "height")) return error.InvalidCrop;
++    /// The terminal's frame that picture `id` is of.
++    fn picture(scene: *const Scene, host: *const HottyLayers, id: u64) ?*IOSurface {
++        if (scene.shots.getPtr(id)) |target| return target.surface;
++        if (id != 0) return null;
++        const tex = host.terminal orelse return null;
++        return tex.msgSend(?*IOSurface, objc.sel("iosurface"), .{});
++    }
++
++    /// Takes picture `id` unless it is there: the terminal's frame before
++    /// this one, whole, in one blit on the terminal's own queue.
++    fn shoot(scene: *Scene, host: *HottyLayers, id: u64) !void {
++        if (id == 0) {
++            if (host.terminal == null) return error.NoTerminal;
++            return;
++        }
++        if (scene.shots.contains(id)) return;
++        const tex = host.held orelse host.terminal orelse return error.NoTerminal;
++        const w = tex.getProperty(c_ulong, "width");
++        const h = tex.getProperty(c_ulong, "height");
+         var target = try Target.init(.{
+             .device = tex.msgSend(objc.Object, objc.sel("device"), .{}),
+-            .width = src[2],
+-            .height = src[3],
++            .width = w,
++            .height = h,
+             .pixel_format = @fromBackingInt(@intCast(tex.getProperty(c_ulong, "pixelFormat"))),
+             .storage_mode = .shared,
+         });
+@@ -766,31 +843,34 @@ const Scene = struct {
+         const blit = cb.msgSend(objc.Object, objc.sel("blitCommandEncoder"), .{});
+         const zero: c_ulong = 0;
+         blit.msgSend(void, objc.sel("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"), .{
+-            tex,                                                          zero,           zero, mtl.MTLOrigin{ .x = @intCast(x), .y = @intCast(y), .z = 0 },
+-            mtl.MTLSize{ .width = src[2], .height = src[3], .depth = 1 }, target.texture, zero, zero,
++            tex,                                                zero,           zero, mtl.MTLOrigin{ .x = 0, .y = 0, .z = 0 },
++            mtl.MTLSize{ .width = w, .height = h, .depth = 1 }, target.texture, zero, zero,
+             mtl.MTLOrigin{ .x = 0, .y = 0, .z = 0 },
+         });
+         blit.msgSend(void, objc.sel("endEncoding"), .{});
+         cb.msgSend(void, objc.sel("commit"), .{});
+         cb.msgSend(void, objc.sel("waitUntilCompleted"), .{});
+         if (cb.getProperty(c_ulong, "status") != 4) return error.MetalFailed;
+-        trace.instantN("term.metal.freeze", @as(usize, src[2]) * src[3] * 4);
+-        scene.frozen = target;
++        trace.instantN("term.metal.freeze", @as(usize, w) * h * 4);
++        try scene.shots.put(alloc, id, target);
+     }
+ 
+     fn flat(scene: *Scene, host: *HottyLayers, g: Geometry, e: *Entry, cells: ?hotty_layers.CellPose) void {
+         scene.dropScene();
+         const c = cells orelse {
+             scene.dropBehind();
+-            scene.thaw();
++            scene.keepShots(&.{});
+             return;
+         };
+         if (c.live) {
+             scene.dropBehind();
+-            scene.thaw();
++            scene.keepShots(&.{});
+             return;
+         }
+-        scene.freeze(host, g, c.source) catch {
++        // A flat frame of a move has one picture, whatever its number.
++        const last = scene.shots.count();
++        const shot = if (last > 0) scene.shots.keys()[last - 1] else std.math.maxInt(u64);
++        scene.shoot(host, shot) catch {
+             scene.dropBehind();
+             return;
+         };
+@@ -802,27 +882,25 @@ const Scene = struct {
+         var dest = c.dest;
+         dest[0] -= @floatFromInt(g.source_x);
+         dest[1] -= @floatFromInt(g.source_y);
+-        scene.behind.?.show(scene.frozen.?.surface, .{ .x = 0, .y = 0, .w = g.source_w, .h = g.source_h }, dest, 1);
++        scene.behind.?.showCells(.{ .src = c.source, .shot = shot }, .{ .x = 0, .y = 0, .w = g.source_w, .h = g.source_h }, dest, 1);
+     }
+ 
+     // Prepare everything that can fail before changing the displayed tree.
+     // On success the scene owns the store snapshot until its replacement.
+-    fn install(scene: *Scene, host: *HottyLayers, g: Geometry, e: *Entry, t: Snapshot) !void {
++    fn install(scene: *Scene, host: *HottyLayers, e: *Entry, t: Snapshot) !void {
+         var next: Images = .{};
+         errdefer next.deinit(&scene.images);
+         var count: usize = 0;
+-        var bound = false;
+         if (t.views) |views| {
+             const bg = views.ground;
+-            bound = bg[3] != 0;
+-            if (bound) {
++            if (bg[3] != 0) {
+                 const prior = if (scene.snapshot) |snap| snap.views else null;
+                 next.ground = if (prior != null and std.meta.eql(prior.?.ground, bg)) scene.images.ground else try Images.upload(1, 1, &bg);
+                 count += 1;
+             }
+             for (views.list) |v| {
+                 if (v.key == 0) {
+-                    try scene.freeze(host, g, v.cells);
++                    try scene.shoot(host, v.revision);
+                 } else {
+                     const src = views.sources.get(v.key).?;
+                     try next.add(&scene.images, src.buffer, src.w, src.h);
+@@ -842,13 +920,16 @@ const Scene = struct {
+             p.deinit();
+         };
+         while (scene.parts.items.len < count) scene.parts.appendAssumeCapacity(try Part.create());
+-        for (start..@max(start, count)) |i| e.content.msgSend(void, objc.sel("addSublayer:"), .{scene.parts.items[i].clip.value});
+         while (scene.parts.items.len > count) {
+             var p = scene.parts.pop().?;
+             p.deinit();
+         }
++        // The layers are in the order of the parts.
++        if (count != start) for (scene.parts.items) |p| {
++            e.content.msgSend(void, objc.sel("addSublayer:"), .{p.clip.value});
++        };
+         scene.dropBehind();
+-        if (!bound) scene.thaw();
++        scene.keepShots(if (t.views) |views| views.list else &.{});
+         const whole: Rect = .{ .x = 0, .y = 0, .w = t.width, .h = t.height };
+         var index: usize = 0;
+         if (t.views) |views| {
+@@ -857,8 +938,12 @@ const Scene = struct {
+                 index += 1;
+             }
+             for (views.list) |v| {
+-                const s = if (v.key == 0) scene.frozen.?.surface else next.map.get(views.sources.get(v.key).?.buffer).?;
+-                scene.parts.items[index].show(s, v.clip, v.dest, v.alpha);
++                const p = &scene.parts.items[index];
++                if (v.key == 0) {
++                    p.showCells(.{ .src = v.cells, .shot = v.revision }, v.clip, v.dest, v.alpha);
++                } else {
++                    p.show(next.map.get(views.sources.get(v.key).?.buffer).?, v.clip, v.dest, v.alpha);
++                }
+                 index += 1;
+             }
+         } else {
+diff --git a/src/renderer/metal/Target.zig b/src/renderer/metal/Target.zig
+index eb2d25fa6..68922b33a 100644
+--- a/src/renderer/metal/Target.zig
++++ b/src/renderer/metal/Target.zig
+@@ -39,6 +39,8 @@ texture: objc.Object,
+ /// hottyterm: where hotty's layers show in the frame drawn into it
+ /// (metal/HottyLayers.zig).
+ hotty_geometry: std.ArrayListUnmanaged(@import("../hotty_layers.zig").Geometry) = .empty,
++/// hottyterm: `State.hotty_cells_mark` of the cells drawn into it.
++hotty_cells_mark: u64 = 0,
+ 
+ /// Current width of this target.
+ width: usize,
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 2a5c901d3..27f5dbc04 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -940,6 +940,10 @@ const Loop = extern struct {
+ /// the surface's next frame follows in the same render.
+ const LoopsFn = *const fn (?*anyopaque, [*:0]const u8, ?[*]const Loop, usize) callconv(.c) bool;
+ 
++/// GTK and Metal draw a motion stage's views and the terminal's cells in
++/// them, and tell what of it is on the screen.
++const draws_stages = apprt.runtime == apprt.gtk or (builtin.os.tag == .macos and !build_config.hottyterm_headless);
++
+ extern fn hotty_host_new(cfg: *const Config) ?*Host;
+ extern fn hotty_host_free(h: *Host) void;
+ extern fn hotty_host_configure(h: *Host, cfg: *const Config) void;
+@@ -1000,6 +1004,20 @@ extern fn hotty_host_set_screen(h: *Host, alt: bool) void;
+ /// Where the cursor is as a command arrives: a motion stage is placed at
+ /// the top left of the alternate screen (SPEC §5.6).
+ extern fn hotty_host_set_cursor(h: *Host, col: u16, row: u16) void;
++/// The terminal draws several parts of its cells in a stage at once, on a
++/// screen of this size (`parts`). Only GTK's presenter does.
++extern fn hotty_host_set_parts(h: *Host, cols: u16, rows: u16) void;
++/// Whether a synchronized update is open: a stage keeps what it showed
++/// until it ends.
++extern fn hotty_host_set_updating(h: *Host, open: bool) void;
++/// Whether, and which of a stage's scenes are on the screen: a move begins
++/// with the first that is.
++extern fn hotty_host_set_tells_shown(h: *Host, on: bool) void;
++extern fn hotty_host_scene_shown(h: *Host, surface: [*:0]const u8, generation: u64, sequence: u64) void;
++/// And which of the terminal's cells are: a view that is to show live cells
++/// keeps its picture until those that the program wrote for it are drawn.
++extern fn hotty_host_cells_mark(h: *Host) u64;
++extern fn hotty_host_cells_shown(h: *Host, mark: u64) void;
+ /// The terminal draws native cells in a stage: the callback has where,
+ /// during hotty_host_render, just before the frame with their hole.
+ extern fn hotty_host_set_native_cells(h: *Host, cb: ?*const fn (?*anyopaque, *const hotty_layers.CellPose) callconv(.c) void) void;
+@@ -1599,17 +1617,23 @@ pub const Hotty = struct {
+         const ls = self.layers();
+         if (!ls.on()) return;
+         if (ls.settle()) self.layered = true;
+-        self.syncLayers(t);
++        const changed = self.syncLayers(t);
+         if (!self.layered) return;
+         self.layered = false;
+-        if (!ls.notify()) _ = self.streamHandler().surface_mailbox.push(.redraw, .{ .instant = {} });
++        // A layer in a subsurface of its own takes its pixels here only.
++        const shown = ls.notify();
++        // The renderer's next frame, which is asked for, shows the rest
++        // without a layer that went. Shown before it, a stage would move
++        // with that layer still there.
++        if (changed and comptime apprt.runtime == apprt.gtk) return;
++        if (!shown) _ = self.streamHandler().surface_mailbox.push(.redraw, .{ .instant = {} });
+     }
+ 
+     /// The layers are the surfaces placed on the active screen above the
+     /// text. One that stops being a layer while placed is drawn again whole
+     /// into its image, which missed what the layer took. When they change,
+-    /// the renderer finds them again.
+-    fn syncLayers(self: *Hotty, t: *terminal.Terminal) void {
++    /// the renderer finds them again, and this is true.
++    fn syncLayers(self: *Hotty, t: *terminal.Terminal) bool {
+         const ls = self.layers();
+         ls.beginSync();
+         var it = self.placed.iterator();
+@@ -1635,8 +1659,10 @@ pub const Hotty = struct {
+         }
+         if (ls.endSync()) {
+             layersChanged(global.io(), &t.screens.active.kitty_images);
+-            self.streamHandler().queueRender() catch {};
++            self.streamHandler().queueRender() catch return false;
++            return true;
+         }
++        return false;
+     }
+ 
+     /// Lets go of a placed surface's layer (within a sync). A hidden one
+@@ -1859,7 +1885,7 @@ pub const Hotty = struct {
+             self.inlet = hotty_host_inlet(h);
+             // GTK and Metal draw cells in a motion stage (SPEC §5.6);
+             // HOTTY_NATIVE_CELLS=0 turns it off.
+-            if (comptime apprt.runtime == apprt.gtk or (builtin.os.tag == .macos and !build_config.hottyterm_headless)) {
++            if (comptime draws_stages) {
+                 const off = if (std.posix.system.getenv("HOTTY_NATIVE_CELLS")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+                 if (self.layers().on() and !off) hotty_host_set_native_cells(h, onCellPose);
+             }
+@@ -2056,8 +2082,10 @@ pub const Hotty = struct {
+         self.syncScreen(t);
+         const cursor = &t.screens.active.cursor;
+         hotty_host_set_cursor(h, @intCast(cursor.x), @intCast(cursor.y));
++        if (comptime draws_stages) hotty_host_set_parts(h, t.cols, t.rows);
+         const fx = self.effects();
+         hotty_host_osc(h, if (held) null else body.ptr, body.len, &fx);
++        try self.markCells(h);
+         self.apply(t);
+         // Termio queues ordinary output before parsing. A retained batch
+         // uses the frame's usual wakeup, with a final terminal state check.
+@@ -2810,7 +2838,11 @@ pub const Hotty = struct {
+     fn playLoops(self: *Hotty, h: *Host) void {
+         self.redeliverAsked(h);
+         const ls = self.layers();
+-        if (comptime apprt.runtime == apprt.gtk or (builtin.os.tag == .macos and !build_config.hottyterm_headless)) {
++        if (comptime draws_stages) {
++            ls.takeShown(h, onShown);
++            hotty_host_cells_shown(h, ls.cells_shown.load(.acquire));
++        }
++        if (comptime draws_stages) {
+             if (!self.feedback_checked and ls.onFeedback()) {
+                 self.feedback_checked = true;
+                 const opt = std.posix.system.getenv("HOTTY_FEEDBACK_LAYERS");
+@@ -2826,7 +2858,9 @@ pub const Hotty = struct {
+                         ls.pane_layers.store(paired, .release);
+                         const stages = std.posix.system.getenv("HOTTY_STAGE_LAYERS");
+                         const retain = stages == null or !std.mem.eql(u8, std.mem.span(stages.?), "0");
+-                        if ((retain and set(h, 4, onFeedback)) or (paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
++                        const scenes = retain and set(h, 5, onFeedback);
++                        if (scenes) hotty_host_set_tells_shown(h, true);
++                        if (scenes or (paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
+                     }
+                 }
+             }
+@@ -2840,6 +2874,10 @@ pub const Hotty = struct {
+         self.loops_on = true;
+     }
+ 
++    fn onShown(ctx: *anyopaque, surface: [*:0]const u8, generation: u64, sequence: u64) void {
++        hotty_host_scene_shown(@ptrCast(@alignCast(ctx)), surface, generation, sequence);
++    }
++
+     fn onFeedback(ctx: ?*anyopaque, surface: [*:0]const u8, update: *const hotty_layers.FeedbackUpdate) callconv(.c) bool {
+         const sink: *Sink = @ptrCast(@alignCast(ctx.?));
+         if (!sink.layers.feedback(std.mem.span(surface), update)) return false;
+@@ -2892,6 +2930,7 @@ pub const Hotty = struct {
+         const h = self.hostReady() orelse return false;
+         const t0 = trace.now();
+         defer trace.span("term.render", t0);
++        hotty_host_set_updating(h, t.modes.get(.synchronized_output));
+         self.playLoops(h);
+         var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
+         hotty_host_render(h, &ctx.sink, onFrame);
+@@ -2901,10 +2940,22 @@ pub const Hotty = struct {
+         hotty_host_events(h, &fx);
+         self.applyMenu(t, h, &ctx);
+         if (ctx.sink.layered) self.layered = true;
++        self.markCells(h) catch {};
+         self.afterPaint(t);
+         return ctx.drew;
+     }
+ 
++    /// The cells with the surfaces under them, as the next frame shows them,
++    /// are those of the host's mark. A frame asked for before may be drawn
++    /// already, and what changes no cells asks for no other (`a=live`).
++    fn markCells(self: *Hotty, h: *Host) !void {
++        const sh = self.streamHandler();
++        const mark = hotty_host_cells_mark(h);
++        if (mark == sh.renderer_state.hotty_cells_mark) return;
++        sh.renderer_state.hotty_cells_mark = mark;
++        try sh.queueRender();
++    }
++
+     /// `render`, with the terminal's lock let go while hotty-blitz paints
+     /// (gov R-22, S1): the frames and the effects are collected (`Paint`)
+     /// and carried out once the lock is taken again. The caller holds the
+@@ -2919,6 +2970,7 @@ pub const Hotty = struct {
+         defer trace.span("term.render", t0);
+         const io = global.io();
+         const mutex = self.streamHandler().renderer_state.mutex;
++        hotty_host_set_updating(h, t.modes.get(.synchronized_output));
+         self.playLoops(h);
+         var paint: Paint = .{ .alloc = self.alloc, .sink = .{ .layers = self.layers() } };
+         defer paint.deinit();
+@@ -2952,6 +3004,7 @@ pub const Hotty = struct {
+             again = true;
+         }
+         if (again and self.render(t)) ctx.drew = true;
++        self.markCells(h) catch {};
+         if (paint.sink.layered) self.layered = true;
+         self.afterPaint(t);
+         // Output that came during an input's paint keeps its hold.
