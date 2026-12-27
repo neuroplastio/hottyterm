@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sat, 26 Dec 2026 21:57:31 +0100
+Subject: [PATCH 64/64] hottyterm: an update's hold lasts until its surfaces'
+ frames are in
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A terminal must not show a state from inside a synchronized update (SPEC
+§6.3), so the renderer is held from the update's end until the surfaces
+it changed are drawn. It was held until hotty-blitz had nothing dirty. A
+surface drawn on hotty-blitz's raster thread is clean once its frame is
+asked for, and the frame comes later: the cells after the update were
+shown beside the surface of before it.
+
+hotty-blitz is now told where an update begins and ends
+(hotty_inlet_set_updating) and asked which update still waits for a
+frame (hotty_host_update_owed). The hold lasts until none does. Only a
+placed surface on the screen that a command inside the update named is
+waited for, not one that is dirty for a reason of its own: an animation,
+a hover, an image that came, a caret.
+
+When the oldest update is in and a later one still waits, the renderer
+draws a frame before it is held again, so updates that end faster than
+their surfaces paint don't stop the screen. The hold ends 250 ms after
+the end of the oldest update that isn't shown (it was 100 ms), and a
+later update doesn't put that end off. At the limit the renderer shows
+all there is, and the trace has a stamp for it (term.hold.limit);
+term.hold.update spans every hold.
+
+The limit of it: there is one grid of cells. When updates end faster
+than their surfaces paint, a picture can show newer cells beside an
+older surface.
+
+It needs a hotty-blitz with those two calls, which 0.13.6 has not. All
+of it is in src/termio/hotty.zig: no line is added to an upstream file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 188 ++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 160 insertions(+), 28 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 567d25c8..d70df548 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -952,6 +952,13 @@ extern fn hotty_host_inlet(h: *const Host) ?*Inlet;
+ extern fn hotty_inlet_free(i: *Inlet) void;
+ extern fn hotty_inlet_osc(i: *const Inlet, body: [*]const u8, len: usize) bool;
+ extern fn hotty_inlet_replies(i: *const Inlet, fx: *const Effects) void;
++/// Whether a synchronized update is open, as the stream reads its begin and
++/// its end: at an end, the update's number.
++extern fn hotty_inlet_set_updating(i: *const Inlet, open: bool) u64;
++/// The oldest update above `after` that ended and whose surfaces haven't
++/// all given a frame of their state at its end, and how long ago it ended.
++/// 0: none.
++extern fn hotty_host_update_owed(h: *Host, after: u64, waited_us: *u64) u64;
+ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+@@ -1499,17 +1506,37 @@ pub const Hotty = struct {
+     /// Threads waiting in `hostReady`: they have the host before the paint
+     /// thread paints again.
+     host_waiters: u32 = 0,
+-    /// A synchronized update ended and its surfaces' repaint isn't in yet
+-    /// (`batchEnded`): the renderer stays held past the paint under way,
+-    /// until the one that covers the update. The host must not show a
++    /// A synchronized update ended and its surfaces' frames aren't in yet
++    /// (`batchEnded`): the renderer stays held until hotty-blitz has given
++    /// them (`release`), which for a surface drawn on its raster thread is
++    /// later than the paint that asked for them. The host must not show a
+     /// state from inside the batch (SPEC §6.3), nor the cells after it
+     /// beside the pixels of before it.
+     hold_wanted: bool = false,
+-    /// When the renderer's hold began. Batches that end faster than their
+-    /// surfaces paint would hold it for good: past `hold_max_ms` it shows
+-    /// what it has, as a host that gives up waiting for a batch's end may.
++    /// When the renderer's hold began. Paints that follow one another
++    /// faster than they are in would hold it for good: past `hold_max_ms`
++    /// it shows what it has.
+     hold_since: i96 = 0,
++    /// When an update's hold ends whatever is still to come (`ranOut`): at
++    /// `hold_max_ms` after the end of the oldest update waited for.
++    hold_until: i96 = 0,
++    /// When that hold began, for the trace.
++    hold_t0: u64 = 0,
++    /// After a hold gave way with something still to come, the renderer
++    /// draws a frame before it is held again: until `frames` moves on, or
++    /// this time at the latest (`passFrame`).
+     hold_off_until: i96 = 0,
++    hold_off_frame: u64 = 0,
++    /// The frames that the renderer took unheld (`viewMoved`).
++    frames: u64 = 0,
++    /// What hotty-blitz was told of a synchronized update (`noteUpdate`):
++    /// whether one is open, and the number of the last that ended.
++    update_open: bool = false,
++    update_ended: u64 = 0,
++    /// The last update that the renderer stopped waiting for
++    /// (`hold_max_ms`), and the oldest it waited for when last asked.
++    update_passed: u64 = 0,
++    update_oldest: u64 = 0,
+ 
+     const HeldKey = struct {
+         event: input.KeyEvent,
+@@ -2050,6 +2077,7 @@ pub const Hotty = struct {
+         // waits. What an answer released of paced surfaces' events goes
+         // to the program now, not after the paint.
+         var held = false;
++        self.noteUpdate(t.modes.get(.synchronized_output));
+         if (self.painting) if (self.inlet) |i| {
+             const taken = hotty_inlet_osc(i, body.ptr, body.len);
+             const fx = self.effects();
+@@ -2059,6 +2087,8 @@ pub const Hotty = struct {
+             held = true;
+         };
+         const h = self.ensureHost(t) orelse return;
++        // The first command made the inlet.
++        self.noteUpdate(t.modes.get(.synchronized_output));
+         // `a=edit` is the screen's the program is on now.
+         self.syncScreen(t);
+         const cursor = &t.screens.active.cursor;
+@@ -2296,8 +2326,8 @@ pub const Hotty = struct {
+         defer self.schedule(t);
+         if (t.modes.get(.synchronized_output)) return self.unhold();
+         // Nothing left to paint, and no paint under way: the update's
+-        // surfaces are in.
+-        if (!hotty_host_has_dirty(h)) return self.unhold();
++        // surfaces are in, unless the raster thread still has one.
++        if (!hotty_host_has_dirty(h)) return self.release();
+         self.wantPaint(t, burst);
+         self.sendReplies();
+     }
+@@ -2308,33 +2338,118 @@ pub const Hotty = struct {
+     /// read paints with the lock let go.
+     pub fn batchEnded(self: *Hotty) void {
+         const h = self.host orelse return;
++        self.noteUpdate(false);
+         if (self.paint_thread == null) return;
+-        if (self.painting or hotty_host_has_dirty(h)) self.holdRenderer(true);
++        // While a paint has the host, the update holds: the paint asks
++        // what it owes when it is done (`release`).
++        if (self.painting or self.updateOwed(h)) self.holdRenderer(true);
++    }
++
++    /// Tells hotty-blitz where a synchronized update begins and ends, as
++    /// the stream reads it: before each command, and at the end. It notes
++    /// the surfaces that the update's commands name, and says when their
++    /// frames are in (`updateOwed`). An update that Ghostty's timeout
++    /// ended is told with the next command.
++    fn noteUpdate(self: *Hotty, open: bool) void {
++        if (open == self.update_open) return;
++        const i = self.inlet orelse return;
++        self.update_open = open;
++        const n = hotty_inlet_set_updating(i, open);
++        if (n != 0) self.update_ended = n;
++    }
++
++    /// Whether an update that ended still waits for a frame: of a placed
++    /// surface on the screen that a command inside it named. A surface that
++    /// is dirty for another reason (an animation, a hover, an image that
++    /// came) isn't waited for. Past `hold_max_ms` after the oldest such
++    /// update ended, nothing is (`ranOut`). The caller has the host.
++    fn updateOwed(self: *Hotty, h: *Host) bool {
++        var waited_us: u64 = 0;
++        self.update_oldest = hotty_host_update_owed(h, self.update_passed, &waited_us);
++        if (self.update_oldest == 0) return false;
++        const left = @as(i96, hold_max_ms) * std.time.ns_per_ms - @as(i96, waited_us) * std.time.ns_per_us;
++        if (left <= 0) {
++            self.ranOut();
++            return false;
++        }
++        self.hold_until = std.Io.Timestamp.now(global.io(), .awake).nanoseconds + left;
++        return true;
++    }
++
++    /// An update's surfaces took longer than `hold_max_ms`: the renderer
++    /// shows all there is, the cells after the update beside what the
++    /// surfaces have by now, and no update that ended so far is waited
++    /// for. Stamped, so that a trace says how often it happens. It needs
++    /// no host: the paint thread calls it while a paint has it.
++    fn ranOut(self: *Hotty) void {
++        trace.emit("term.hold.limit", trace.now(), null, "\"update\":{d},\"ended\":{d}", .{ self.update_oldest, self.update_ended });
++        self.update_passed = self.update_ended;
++        self.update_oldest = 0;
++        self.passFrame();
++        self.unhold();
++    }
++
++    /// The renderer draws a frame before it is held again.
++    fn passFrame(self: *Hotty) void {
++        const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
++        self.hold_off_until = now + hold_off_ms * std.time.ns_per_ms;
++        self.hold_off_frame = self.frames;
++    }
++
++    /// The paint is in, or there is nothing to paint: the renderer shows
++    /// again, unless an update that ended still waits for a frame from the
++    /// raster thread. hotty-blitz wakes the loop when that frame is there,
++    /// and the paint that takes it comes back here. When the oldest update
++    /// came in and a later one still waits, a frame shows the first before
++    /// the hold goes on: updates that end faster than their surfaces paint
++    /// would else hold the screen until `hold_max_ms`, every time. The
++    /// caller holds the lock.
++    fn release(self: *Hotty) void {
++        if (self.hold_wanted) wait: {
++            // A paint has the host: it comes here when it is done.
++            if (self.painting) return;
++            const h = self.host orelse break :wait;
++            const was = self.update_oldest;
++            if (!self.updateOwed(h)) break :wait;
++            if (was == 0 or was == self.update_oldest) return;
++            self.passFrame();
++        }
++        self.unhold();
+     }
+ 
+     /// Holds what the renderer shows until the paint thread's next paint is
+     /// in, as the terminal's lock held it while the stream painted: one
+     /// frame shows the cells and the surfaces drawn for them, not the cells
+-    /// first and the surfaces a refresh later. `update`: past that paint
+-    /// too, until one covers the update that ended (`hold_wanted`). After
+-    /// `hold_max_ms` held, it shows what it has, and isn't held again for a
+-    /// frame, so that it does.
++    /// first and the surfaces a refresh later. `update`: until the frames
++    /// of the update that ended are in (`hold_wanted`, `release`), which
++    /// `hold_until` bounds. Paints alone, held `hold_max_ms` in a row,
++    /// show what there is. After either gave way the renderer isn't held
++    /// again before it drew a frame (`passFrame`).
+     fn holdRenderer(self: *Hotty, update: bool) void {
+         const state = self.streamHandler().renderer_state;
+         const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+-        if (now < self.hold_off_until) return;
++        if (now < self.hold_off_until and self.frames == self.hold_off_frame) return;
+         if (!state.hotty_hold) {
+             self.hold_since = now;
+-        } else if (now - self.hold_since >= hold_max_ms * std.time.ns_per_ms) {
++        } else if (!update and !self.hold_wanted and now - self.hold_since >= hold_max_ms * std.time.ns_per_ms) {
++            self.passFrame();
+             self.unhold();
+-            self.hold_off_until = now + hold_off_ms * std.time.ns_per_ms;
+             return;
+         }
+-        if (update) self.hold_wanted = true;
++        if (update and !self.hold_wanted) {
++            self.hold_wanted = true;
++            self.hold_t0 = trace.now();
++            // With the host in hand `updateOwed` has said it to the
++            // microsecond; a later update doesn't put it off.
++            if (self.painting) self.hold_until = now + hold_max_ms * std.time.ns_per_ms;
++            // The paint thread counts the time (`paintLoop`).
++            self.host_cond.broadcast(global.io());
++        }
+         state.hotty_hold = true;
+     }
+ 
+     fn unhold(self: *Hotty) void {
++        if (self.hold_wanted) trace.span("term.hold.update", self.hold_t0);
+         self.hold_wanted = false;
+         const sh = self.streamHandler();
+         if (!sh.renderer_state.hotty_hold) return;
+@@ -2345,9 +2460,12 @@ pub const Hotty = struct {
+         sh.queueRender() catch {};
+     }
+ 
+-    /// The longest the renderer is held (`holdRenderer`).
+-    const hold_max_ms = 100;
+-    /// After a hold gives up, how long until the next may start.
++    /// The longest the renderer is held: for an update, from its end
++    /// (`updateOwed`); for paints in a row, from the first
++    /// (`holdRenderer`).
++    const hold_max_ms = 250;
++    /// After a hold gave way, the longest until the next may start, if the
++    /// renderer draws no frame before (`passFrame`).
+     const hold_off_ms = 20;
+ 
+     /// Asks the paint thread to repaint what is dirty, the renderer held
+@@ -2380,8 +2498,21 @@ pub const Hotty = struct {
+         mutex.lockUncancelable(io);
+         defer mutex.unlock(io);
+         while (true) {
+-            while (!self.paint_quit and (!self.paint_wanted or self.painting or self.host_waiters > 0))
+-                self.host_cond.waitUncancelable(io, mutex);
++            while (!self.paint_quit and (!self.paint_wanted or self.painting or self.host_waiters > 0)) {
++                if (!self.hold_wanted) {
++                    self.host_cond.waitUncancelable(io, mutex);
++                    continue;
++                }
++                // An update's hold has an end, whoever has the host.
++                const left = self.hold_until - std.Io.Timestamp.now(io, .awake).nanoseconds;
++                if (left <= 0) {
++                    self.ranOut();
++                    continue;
++                }
++                self.host_cond.waitTimeout(io, mutex, .{
++                    .duration = .{ .raw = .fromNanoseconds(@intCast(left)), .clock = .awake },
++                }) catch {};
++            }
+             if (self.paint_quit) return;
+             if (self.cadence.due != 0) {
+                 const remaining = self.cadence.due -| trace.clock();
+@@ -2396,8 +2527,6 @@ pub const Hotty = struct {
+                 self.cadence.due = 0;
+             }
+             self.paint_wanted = false;
+-            // This paint covers every update ended so far.
+-            self.hold_wanted = false;
+             const t = sh.terminal;
+             self.takePending();
+             self.paint_wanted = false;
+@@ -2421,9 +2550,9 @@ pub const Hotty = struct {
+                 hotty_host_events(h, &fx);
+             }
+             // The surfaces are in: the renderer shows them, unless an
+-            // update ended meanwhile, whose paint is next, or output came
++            // update that ended still waits for a frame, or output came
+             // during an input's paint.
+-            if (!self.hold_wanted and (hold or !self.paint_holds)) self.unhold();
++            if (hold or !self.paint_holds) self.release();
+             if (drew) sh.queueRender() catch {};
+             // The IO thread sends the replies (`tick`): a full mailbox
+             // would block this thread, and the loop may have stopped.
+@@ -2544,6 +2673,8 @@ pub const Hotty = struct {
+     /// the view has moved since the last (a scroll, output that pushed
+     /// lines up), the loop looks again at what is seen (`see`).
+     pub fn viewMoved(self: *Hotty, t: *terminal.Terminal) void {
++        // A frame that nothing holds is drawn (`passFrame`).
++        if (!t.modes.get(.synchronized_output) and !self.streamHandler().renderer_state.hotty_hold) self.frames +%= 1;
+         const tl = t.screens.active.pages.getTopLeft(.viewport);
+         const view: View = .{ .node = @intFromPtr(tl.node), .y = tl.y, .screen = t.screens.active_key };
+         if (std.meta.eql(view, self.last_view)) return;
+@@ -2983,8 +3114,9 @@ pub const Hotty = struct {
+         self.markCells(h) catch {};
+         if (paint.sink.layered) self.layered = true;
+         self.afterPaint(t);
+-        // Output that came during an input's paint keeps its hold.
+-        if (!self.hold_wanted and (hold or !self.paint_holds)) self.unhold();
++        // Output that came during an input's paint keeps its hold, and so
++        // does an update whose frames aren't all in.
++        if (hold or !self.paint_holds) self.release();
+         return ctx.drew;
+     }
+ 
