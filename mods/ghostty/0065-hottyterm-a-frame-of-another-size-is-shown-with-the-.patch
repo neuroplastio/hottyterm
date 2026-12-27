@@ -1,0 +1,590 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Sun, 27 Dec 2026 09:47:48 +0100
+Subject: [PATCH 65/65] hottyterm: a frame of another size is shown with the
+ cells of its place
+
+A surface that gets a new size usually gets a new place too, and its
+place is the cells'. hotty-blitz gives the frame of the new size as soon
+as it is drawn, and the layer took it at once: the apprt showed the new
+pixels in the old rectangle, beside the old cells, until the terminal's
+next frame came with the new geometry. At a dock's edge that moves,
+that is a stage stretched or squeezed for a frame at every step.
+
+The layer now leaves a whole frame of another size than its own while
+the apprt has not shown the cells that the program had written when the
+frame's render began (`State.hotty_cells_mark`). Nothing is kept aside
+for it: a whole frame goes to the surface's image in any case, and the
+layer has it from there at the sync of the same paint, to be shown with
+the terminal's next frame.
+
+- With a place, the image is a new one and so is the layer, as for
+  every placement.
+- Without one, the image is replaced in place: the cell size changed
+  (font size, zoom, a screen of another scale) while the program's
+  output was on its way. The layer then takes the image's pixels at the
+  sync. It does so only for the size of the frame it left, once, and
+  not if the image did not get that frame.
+- Until then the layer takes no scene: one is of the size the surface
+  has now. hotty-blitz draws it flat, as it did for a scene of another
+  size before.
+- A hide or a delete lets the layer go; a show makes it from the image.
+- If the image can't take the frame (its storage is full), the layer
+  takes it after all, as it did before: nobody else has it, and a
+  surface that draws no more would keep its old picture.
+
+In the case without a place the layer changes at the sync and the apprt
+is not told by that paint. If it draws on its own before the terminal's
+next frame, it shows the new pixels in the old rectangle once, as it
+does today at every change of the cell size.
+
+With no newer cells than those on the screen, a frame of another size
+is taken at once, as before.
+
+The trace counts them: term.layer.size.left, a frame left to its
+image; term.layer.size.taken, a layer that took its image's pixels at a
+sync; term.layer.size.kept, one that took a frame its image could not.
+A scene that stands still or scrolls has none.
+
+The presenter can't tell a stage from another surface: any layer that
+changes its size while newer cells are not on the screen follows its
+image. Where input goes doesn't change: it follows the placement the
+program gave, before and after. GTK and Metal take frames from this one
+store, so both have it.
+
+hotty-blitz still renders a stage that is placed at a new size inside
+`place` (some 65 ms at a large window).
+
+All of it is in src/renderer/hotty_layers.zig and src/termio/hotty.zig:
+no line is added to an upstream file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/renderer/hotty_layers.zig | 375 ++++++++++++++++++++++++++++++++--
+ src/termio/hotty.zig          |  23 ++-
+ 2 files changed, 379 insertions(+), 19 deletions(-)
+
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 11061872..a6f100de 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -791,6 +791,10 @@ const Layer = struct {
+     playable: bool = false,
+     /// An offer was refused for want of that: asked for again once it can.
+     declined: bool = false,
++    /// The size of a whole frame that was not taken (`writeCells`): its
++    /// image has it, or is about to, and the layer follows at the sync
++    /// (`keepCells`).
++    left: ?[2]u32 = null,
+     /// The version the apprt last took (`take`).
+     taken: u64 = 0,
+     /// The generation and sequence of the scene of views that the apprt drew
+@@ -883,6 +887,23 @@ const Layer = struct {
+         return copied;
+     }
+ 
++    /// The layer is `w` by `h` from now on, with `frame` whole: new
++    /// buffers, in place of all it showed. The bytes copied.
++    fn resize(self: *Layer, w: u32, h: u32, frame: []const u8, stride: usize, version: u64) ?usize {
++        var replacement: Layer = .{ .image_id = self.image_id, .w = w, .h = h, .version = version };
++        const copied = replacement.write(frame, stride, &.{}, true, version) orelse return null;
++        std.mem.swap(std.ArrayListUnmanaged(*Buffer), &self.bufs, &replacement.bufs);
++        std.mem.swap(Damage, &self.pending, &replacement.pending);
++        self.newest = replacement.newest;
++        self.w = w;
++        self.h = h;
++        self.version = version;
++        self.left = null;
++        replacement.deinit();
++        if (self.take_off) self.dropLoops();
++        return copied;
++    }
++
+     fn dropFeedback(self: *Layer) void {
+         if (self.feedback) |*scene| scene.deinit();
+         self.feedback = null;
+@@ -1211,10 +1232,20 @@ pub const Layers = struct {
+     /// A frame of surface `name`: true if it is a layer and took it. One
+     /// of another size is taken only whole.
+     pub fn write(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool) bool {
+-        return self.writeCells(name, w, h, frame, stride, rects, full, null);
+-    }
+-
+-    pub fn writeCells(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool, cells: ?CellPose) bool {
++        return self.writeCells(name, w, h, frame, stride, rects, full, null, 0);
++    }
++
++    /// `mark`: the mark of the terminal's cells as the frame was drawn
++    /// (`State.hotty_cells_mark`). A frame of another size is the surface
++    /// at a new size, and often at a new place. While the apprt has not
++    /// shown the cells of that mark the layer leaves it: taken at once, it
++    /// would be seen in the old rectangle beside the old cells until the
++    /// terminal's frame came. The caller gives a whole frame to the
++    /// surface's image in any case, and the layer has it from there at the
++    /// sync of the same paint (`keepCells`), to be shown with the
++    /// terminal's next frame. With no newer mark than the one on the
++    /// screen the frame is taken as before.
++    pub fn writeCells(self: *Layers, name: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool, cells: ?CellPose, mark: u64) bool {
+         if (!self.on() or w == 0 or h == 0) return false;
+         const row = rowBytes(w) orelse return false;
+         if (stride < row) return false;
+@@ -1234,16 +1265,12 @@ pub const Layers = struct {
+             copied = l.write(frame, stride, rects, full, stamp) orelse return false;
+         } else {
+             if (!full) return false;
+-            var replacement: Layer = .{ .image_id = l.image_id, .w = w, .h = h, .version = stamp };
+-            copied = replacement.write(frame, stride, rects, true, stamp) orelse return false;
+-            std.mem.swap(std.ArrayListUnmanaged(*Buffer), &l.bufs, &replacement.bufs);
+-            std.mem.swap(Damage, &l.pending, &replacement.pending);
+-            l.newest = replacement.newest;
+-            l.w = w;
+-            l.h = h;
+-            l.version = stamp;
+-            replacement.deinit();
+-            if (l.take_off) l.dropLoops();
++            if (mark > self.cells_shown.load(.acquire)) {
++                l.left = .{ w, h };
++                trace.instant("term.layer.size.left");
++                return false;
++            }
++            copied = l.resize(w, h, frame, stride, stamp) orelse return false;
+         }
+         l.dropFeedback();
+         l.parts = !full;
+@@ -1272,6 +1299,10 @@ pub const Layers = struct {
+             self.feedback_generation = @max(self.feedback_generation, update.generation);
+         }
+         const l = self.layers.getPtr(name) orelse return false;
++        // The surface has a size that the layer does not have yet
++        // (`Layer.left`): a scene now is of that size, and is refused as
++        // one of another size was before. hotty-blitz draws it flat.
++        if (l.left != null) return false;
+         if (update.kind == FeedbackUpdate.promote) {
+             if (update.generation <= l.feedback_generation) return false;
+             l.feedback_generation = update.generation;
+@@ -1385,10 +1416,49 @@ pub const Layers = struct {
+     /// new, or its image is, its pixels are `straight`'s (straight alpha),
+     /// premultiplied: a surface placed again has a new image, whose first
+     /// frame went to the image and not to the layer.
++    ///
++    /// So are they when the layer left a whole frame of that size to its
++    /// image (`writeCells`) and the image is the same one, replaced in
++    /// place: the cell size changed while the program's output was on its
++    /// way. Only then, and once: the sizes compared are those of the
++    /// frames, the one that was left and the one that the image got.
+     pub fn keep(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8) void {
+         self.keepCells(name, image_id, w, h, straight, null);
+     }
+ 
++    /// The layer is `w` by `h` from now on, with `straight`'s pixels
++    /// (straight alpha, tightly packed), premultiplied.
++    fn fromStraight(self: *Layers, l: *Layer, w: u32, h: u32, straight: []const u8, cells: ?CellPose) bool {
++        const len = imageBytes(w, h) orelse return false;
++        if (w == 0 or h == 0 or straight.len != len) return false;
++        const stamp = self.stamp + 1;
++        _ = l.resize(w, h, straight, @as(usize, w) * 4, stamp) orelse return false;
++        premultiply(l.newest.?.data);
++        l.dropFeedback();
++        l.parts = false;
++        l.cells = cells;
++        self.stamp = stamp;
++        return true;
++    }
++
++    /// The image of surface `name` could not take a whole frame (its
++    /// storage is full). If the layer left that frame to it (`writeCells`),
++    /// the layer takes it after all, as it did before it left any: nobody
++    /// else has it, and a surface that draws no more would keep its old
++    /// picture. The image is behind then. True if the layer took it.
++    pub fn takeLeft(self: *Layers, name: []const u8, w: u32, h: u32, straight: []const u8, cells: ?CellPose) bool {
++        if (!self.on()) return false;
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse return false;
++        const left = l.left orelse return false;
++        if (left[0] != w or left[1] != h) return false;
++        if (!self.fromStraight(l, w, h, straight, cells)) return false;
++        l.parts = true;
++        trace.instant("term.layer.size.kept");
++        return true;
++    }
++
+     pub fn keepCells(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32, straight: []const u8, cells: ?CellPose) void {
+         // Placed again, the surface keeps its loops: hotty-blitz takes them
+         // off when it draws again.
+@@ -1397,6 +1467,16 @@ pub const Layers = struct {
+         if (self.layers.getPtr(name)) |l| {
+             if (l.image_id == image_id) {
+                 l.kept = true;
++                const left = l.left orelse return;
++                // Layer and image agree: nothing is left.
++                if (l.w == w and l.h == h) {
++                    l.left = null;
++                    return;
++                }
++                if (left[0] != w or left[1] != h) return;
++                if (!self.fromStraight(l, w, h, straight, cells)) return;
++                self.synced = true;
++                trace.instant("term.layer.size.taken");
+                 return;
+             }
+             loops = l.loops;
+@@ -1830,6 +1910,273 @@ test "a surface placed again shows its new image" {
+     try std.testing.expectEqual(@as(u8, 0), shown.buffer.data[0]);
+ }
+ 
++test "a frame of another size is left to its image until its cells are shown" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const new: [1 * 1 * 4]u8 = .{ 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("stage", 3, 2, 1, &old);
++    _ = ls.endSync();
++    ls.cells_shown.store(4, .release);
++
++    // Drawn with the cells of mark 5, which are not on the screen: the
++    // layer goes on with the picture and the size it had.
++    try std.testing.expect(!ls.writeCells("stage", 1, 1, &new, 4, &.{}, true, null, 5));
++    const before = ls.take(3, 0, &changed).?;
++    try std.testing.expectEqual(@as(u32, 2), before.w);
++    try std.testing.expectEqual(@as(u8, 255), before.buffer.data[0]);
++    before.buffer.release();
++
++    // The place of that frame: a new image, and the layer is that image's.
++    ls.beginSync();
++    ls.keep("stage", 4, 1, 1, &new);
++    try std.testing.expect(ls.endSync());
++    try std.testing.expect(ls.take(3, 0, &changed) == null);
++    const after = ls.take(4, 0, &changed).?;
++    defer after.buffer.release();
++    try std.testing.expectEqual(@as(u32, 1), after.w);
++    try std.testing.expectEqual(@as(u8, 0), after.buffer.data[0]);
++}
++
++test "with the cells of its mark on the screen a frame of another size is taken at once" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const new: [1 * 1 * 4]u8 = .{ 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    ls.cells_shown.store(4, .release);
++
++    // The cell size changed and the program wrote nothing: no newer cells
++    // than those on the screen.
++    try std.testing.expect(ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 4));
++    const taken = ls.take(3, 0, &changed).?;
++    try std.testing.expectEqual(@as(u32, 1), taken.w);
++    try std.testing.expectEqual(@as(u8, 0), taken.buffer.data[0]);
++    taken.buffer.release();
++    // Its image is replaced in place, and the sync has nothing to do.
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &new);
++    try std.testing.expect(!ls.endSync());
++    const same = ls.take(3, 0, &changed).?;
++    defer same.buffer.release();
++    try std.testing.expectEqual(taken.version, same.version);
++}
++
++test "a frame that was left and got no place is the layer's from its image, once" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const part: Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    ls.cells_shown.store(4, .release);
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++
++    // The cell size changes while the program's output is on its way:
++    // whole frames of new sizes, the last one 1 by 2, and no place.
++    const narrow: [1 * 1 * 4]u8 = .{ 9, 9, 9, 255 };
++    const tall: [1 * 2 * 4]u8 = .{ 100, 50, 25, 128, 0, 0, 0, 255 };
++    try std.testing.expect(!ls.writeCells("a", 1, 1, &narrow, 4, &.{}, true, null, 5));
++    try std.testing.expect(!ls.writeCells("a", 1, 2, &tall, 4, &.{}, true, null, 5));
++    // A part of a frame of another size is refused as it always was.
++    try std.testing.expect(!ls.writeCells("a", 1, 2, &tall, 4, &.{part}, false, null, 5));
++    // The image has the last one, replaced in place, straight alpha: at
++    // the sync of the same paint the layer is the image's.
++    const straight: [1 * 2 * 4]u8 = .{ 200, 100, 50, 128, 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("a", 3, 1, 2, &straight);
++    try std.testing.expect(ls.endSync());
++    const taken = ls.take(3, first.version, &changed).?;
++    try std.testing.expectEqual(@as(u32, 1), taken.w);
++    try std.testing.expectEqual(@as(u32, 2), taken.h);
++    try std.testing.expectEqual(@as(u8, 100), taken.buffer.data[0]);
++    try std.testing.expectEqual(@as(u8, 128), taken.buffer.data[3]);
++    try std.testing.expect(!ls.behind("a"));
++    taken.buffer.release();
++
++    // Once: the next syncs, and frames of that size, make nothing anew.
++    ls.beginSync();
++    ls.keep("a", 3, 1, 2, &straight);
++    try std.testing.expect(!ls.endSync());
++    const again = ls.take(3, 0, &changed).?;
++    try std.testing.expectEqual(taken.version, again.version);
++    again.buffer.release();
++    try std.testing.expect(ls.writeCells("a", 1, 2, &tall, 4, &.{part}, false, null, 6));
++    ls.beginSync();
++    ls.keep("a", 3, 1, 2, &straight);
++    try std.testing.expect(!ls.endSync());
++    const drawn = ls.take(3, 0, &changed).?;
++    defer drawn.buffer.release();
++    try std.testing.expectEqual(@as(u8, 100), drawn.buffer.data[0]);
++}
++
++test "a layer that left a frame takes no scene until it has that size" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    const flat: [4 * 2 * 4]u8 = @splat(18);
++    const small: [2 * 2 * 4]u8 = @splat(18);
++    ls.beginSync();
++    ls.keep("stage", 7, 4, 2, &flat);
++    _ = ls.endSync();
++    const scene = struct {
++        fn f(l: *Layers, w: u32, pixels: []const u8, generation: u64, sequence: u64) bool {
++            const clip: Rect = .{ .x = 0, .y = 0, .w = w, .h = 2 };
++            const items = [_]View{.{ .key = 123, .revision = 1, .pixels = .{ .width = w, .height = 2, .rgba = pixels.ptr }, .dest = .{ 0, 0, @floatFromInt(w), 2 }, .clip = clip, .alpha = 1, .cells = @splat(0) }};
++            var u: ViewUpdate = .{ .panes = .{ .patch = .{ .changed_runs = 0, .base = .{
++                .size = @sizeOf(ViewUpdate),
++                .kind = FeedbackUpdate.views,
++                .generation = generation,
++                .sequence = sequence,
++                .clip = clip,
++                .origin_x = 0,
++                .origin_y = 0,
++                .dx = 0,
++                .dy = 0,
++                .runs = @splat(.{}),
++            } }, .count = 0, .panes = undefined }, .views = &items, .count = 1, .ground = @splat(0), .needs = 0 };
++            return l.feedback("stage", &u.panes.patch.base);
++        }
++    }.f;
++    try std.testing.expect(scene(&ls, 4, &flat, 1, 1));
++
++    // The surface is 2 by 2 now, with cells that are not on the screen.
++    try std.testing.expect(!ls.writeCells("stage", 2, 2, &small, 8, &.{}, true, null, 5));
++    // A scene of the new size, and one of the size on the screen: hotty-blitz
++    // draws flat for both, and the layer keeps the scene it showed.
++    try std.testing.expect(!scene(&ls, 2, &small, 2, 1));
++    try std.testing.expect(!scene(&ls, 4, &flat, 1, 2));
++    try std.testing.expect(ls.hasFeedback("stage"));
++
++    // The image got the frame: the layer has its size, without the old
++    // size's scene, and takes one of the new size.
++    ls.beginSync();
++    ls.keep("stage", 7, 2, 2, &small);
++    try std.testing.expect(ls.endSync());
++    try std.testing.expect(!ls.hasFeedback("stage"));
++    try std.testing.expect(!scene(&ls, 4, &flat, 3, 1));
++    try std.testing.expect(scene(&ls, 2, &small, 4, 1));
++}
++
++test "a frame that was left goes with a hide or a delete, and the image shows it again" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const new: [1 * 1 * 4]u8 = .{ 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    try std.testing.expect(!ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 5));
++
++    // Hidden in the same paint: no layer, and nothing kept for it.
++    ls.beginSync();
++    try std.testing.expect(ls.endSync());
++    try std.testing.expect(!ls.has("a"));
++    try std.testing.expect(ls.take(3, 0, &changed) == null);
++    // Shown again, from the image, which got that frame.
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &new);
++    try std.testing.expect(ls.endSync());
++    const shown = ls.take(3, 0, &changed).?;
++    try std.testing.expectEqual(@as(u32, 1), shown.w);
++    try std.testing.expectEqual(@as(u8, 0), shown.buffer.data[0]);
++    shown.buffer.release();
++    // It is the layer's size: the same frame again is taken.
++    try std.testing.expect(ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 6));
++
++    // Deleted with a frame left: the layer goes, and no frame comes to
++    // a surface that has none.
++    try std.testing.expect(!ls.writeCells("a", 2, 1, &old, 8, &.{}, true, null, 7));
++    ls.beginSync();
++    try std.testing.expect(ls.endSync());
++    try std.testing.expect(!ls.has("a"));
++    try std.testing.expect(!ls.writeCells("a", 2, 1, &old, 8, &.{}, true, null, 7));
++}
++
++test "a frame that was left and that the image could not take is the layer's after all" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const new: [1 * 1 * 4]u8 = .{ 100, 50, 25, 128 };
++    const straight: [1 * 1 * 4]u8 = .{ 200, 100, 50, 128 };
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    // A frame that the layer took itself is not left: nothing to take.
++    try std.testing.expect(!ls.takeLeft("a", 2, 1, &old, null));
++    try std.testing.expect(!ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 5));
++    // Not one of another size than the frame that was left.
++    try std.testing.expect(!ls.takeLeft("a", 2, 2, &(old ++ old), null));
++    // The image's storage is full: the layer has the frame, and the image
++    // is behind, as when a layer takes a part.
++    try std.testing.expect(ls.takeLeft("a", 1, 1, &straight, null));
++    try std.testing.expect(ls.behind("a"));
++    const taken = ls.take(3, 0, &changed).?;
++    try std.testing.expectEqual(@as(u32, 1), taken.w);
++    try std.testing.expectEqual(@as(u8, 100), taken.buffer.data[0]);
++    taken.buffer.release();
++    try std.testing.expect(!ls.takeLeft("a", 1, 1, &straight, null));
++    // The image keeps its old size: the sync makes nothing anew, and the
++    // layer takes scenes and frames of its size again.
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    try std.testing.expect(!ls.endSync());
++    const same = ls.take(3, 0, &changed).?;
++    defer same.buffer.release();
++    try std.testing.expectEqual(taken.version, same.version);
++    try std.testing.expectEqual(@as(u32, 1), same.w);
++    try std.testing.expect(ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 6));
++}
++
++test "a frame that was left and never reached the image leaves the layer as it was" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = @splat(255);
++    const new: [1 * 1 * 4]u8 = .{ 0, 0, 0, 255 };
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++    try std.testing.expect(!ls.writeCells("a", 1, 1, &new, 4, &.{}, true, null, 5));
++    // The image could not take it (its storage is full): it has the old
++    // size still. Nothing is made anew, at this sync or a later one.
++    for (0..3) |_| {
++        ls.beginSync();
++        ls.keep("a", 3, 2, 1, &old);
++        try std.testing.expect(!ls.endSync());
++    }
++    const same = ls.take(3, 0, &changed).?;
++    defer same.buffer.release();
++    try std.testing.expectEqual(first.version, same.version);
++    try std.testing.expectEqual(@as(u32, 2), same.w);
++}
++
+ test "an image id used again is never taken as current" {
+     var ls: Layers = .{};
+     defer ls.deinit();
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index d70df548..a07444da 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -2938,8 +2938,17 @@ pub const Hotty = struct {
+         layers: *hotty_layers.Layers,
+         /// A layer took a frame, or loops.
+         layered: bool = false,
++        /// The mark of the cells as the program left them when this render
++        /// began (`State.hotty_cells_mark`): a frame of another size than
++        /// its layer's belongs to a placement that those cells have.
++        mark: u64 = 0,
+     };
+ 
++    /// A render's sink. The caller holds the terminal's lock.
++    fn sinkNow(self: *Hotty) Sink {
++        return .{ .layers = self.layers(), .mark = self.streamHandler().renderer_state.hotty_cells_mark };
++    }
++
+     /// Where the apprt plays loops (`hotty_layers.Loops`), the host hands
+     /// them over. Before a render, with the host this thread's.
+     fn playLoops(self: *Hotty, h: *Host) void {
+@@ -3039,7 +3048,7 @@ pub const Hotty = struct {
+         defer trace.span("term.render", t0);
+         hotty_host_set_updating(h, t.modes.get(.synchronized_output));
+         self.playLoops(h);
+-        var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
++        var ctx: RenderCtx = .{ .sink = self.sinkNow(), .self = self, .t = t };
+         hotty_host_render(h, &ctx.sink, onFrame);
+         // What drawing told the program (`fit`, SPEC §5.2): with the
+         // replies, which every caller sends on.
+@@ -3079,7 +3088,7 @@ pub const Hotty = struct {
+         const mutex = self.streamHandler().renderer_state.mutex;
+         hotty_host_set_updating(h, t.modes.get(.synchronized_output));
+         self.playLoops(h);
+-        var paint: Paint = .{ .alloc = self.alloc, .sink = .{ .layers = self.layers() } };
++        var paint: Paint = .{ .alloc = self.alloc, .sink = self.sinkNow() };
+         defer paint.deinit();
+         const menu = self.menu_place != null;
+         // The renderer waits for this paint, as it waited for the lock,
+@@ -3098,7 +3107,7 @@ pub const Hotty = struct {
+         // The lock held again, the host is this thread's until it lets go.
+         self.painting = false;
+         defer self.host_cond.broadcast(io);
+-        var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
++        var ctx: RenderCtx = .{ .sink = self.sinkNow(), .self = self, .t = t };
+         paint.replay(self);
+         self.dropMenu(t, &ctx);
+         // A frame with too little in it to carry out (a part of a surface
+@@ -3284,7 +3293,7 @@ pub const Hotty = struct {
+             const self: *Paint = @fieldParentPtr("sink", sink);
+             // A layer's frame needs no image, only its size when that changes.
+             defer sink.cells = null;
+-            if (sink.layers.writeCells(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full, sink.cells)) {
++            if (sink.layers.writeCells(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full, sink.cells, sink.mark)) {
+                 sink.layered = true;
+                 if (!full) return;
+             }
+@@ -3357,6 +3366,8 @@ pub const Hotty = struct {
+         }
+         replaceImage(self.alloc, storage, img, f.w, f.h, f.data) catch |err| {
+             log.warn("hotty: surface {s} not updated: {}", .{ name, err });
++            // Its layer left this frame to the image: it takes it now.
++            if (self.layers().takeLeft(name, f.w, f.h, f.data, f.cells)) self.layered = true;
+             return true;
+         };
+         // The image has the pixels now.
+@@ -3475,7 +3486,7 @@ pub const Hotty = struct {
+         }
+ 
+         // A layer's frame needs no image, only its size when that changes.
+-        if (self.layers().writeCells(name, w, h, frame, stride, layerRects(rects, nrects), full, sink.cells)) {
++        if (self.layers().writeCells(name, w, h, frame, stride, layerRects(rects, nrects), full, sink.cells, sink.mark)) {
+             self.layered = true;
+             if (!full) {
+                 ctx.drew = drew;
+@@ -3498,6 +3509,8 @@ pub const Hotty = struct {
+         // replace the pixels whole, keeping the placement.
+         const data = straight(self.alloc, frame, stride, .{ .x = 0, .y = 0, .w = w, .h = h }) catch return;
+         replaceImage(self.alloc, storage, img, w, h, data) catch |err| {
++            // Its layer left this frame to the image: it takes it now.
++            if (self.layers().takeLeft(name, w, h, data, sink.cells)) self.layered = true;
+             self.alloc.free(data);
+             log.warn("hotty: surface {s} not updated: {}", .{ name, err });
+         };
