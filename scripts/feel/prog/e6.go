@@ -1,7 +1,7 @@
 package main
 
 import (
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // e6 is a whole-document swap, as a storybook's switch is: each key sends

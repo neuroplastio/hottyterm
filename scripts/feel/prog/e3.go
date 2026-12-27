@@ -1,7 +1,7 @@
 package main
 
 import (
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // e3 is the pointer across a list whose rows have :hover: a surface filling

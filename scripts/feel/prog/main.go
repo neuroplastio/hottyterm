@@ -61,7 +61,7 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // scenario is one program: what it draws, how it answers, where things are.

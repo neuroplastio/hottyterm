@@ -3,7 +3,7 @@ package main
 import (
 	"time"
 
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // dash is --paint's surface: a dash of cards from row top to the bottom,

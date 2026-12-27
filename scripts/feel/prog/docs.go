@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // The scenarios' documents. Each is a pure function of its arguments, so

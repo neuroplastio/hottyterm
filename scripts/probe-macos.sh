@@ -330,6 +330,12 @@ while [ "$k" -le "$ROUNDS" ]; do
   done
   k=$((k + 1))
 done
+# An app that is gone may have crashed or have been left by its program:
+# macOS writes a crash report, some seconds late.
+sleep 5
+crashes=$(ls "$HOME/Library/Logs/DiagnosticReports" "$HOME/.local/state/ghostty/crash" 2>/dev/null | grep -i 'hottyterm\|ghostty' || true)
+echo "crash reports: ${crashes:-none}"
+for f in "$HOME"/Library/Logs/DiagnosticReports/*ottyterm*; do [ -f "$f" ] && cp "$f" "$OUT/latency/"; done
 "$OUT/venv/bin/python" -I "$REPO/scripts/feel/report.py" "$OUT"/latency/*/ --end term.contents --md "$OUT/latency/report.md" \
   && cat "$OUT/latency/report.md"
 exit 0

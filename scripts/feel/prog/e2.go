@@ -1,7 +1,7 @@
 package main
 
 import (
-	hotty "github.com/neuroplastio/hotty-go"
+	hotty "neuroplast.io/hotty-go"
 )
 
 // e2 is typing in a host text field: a surface holding one
