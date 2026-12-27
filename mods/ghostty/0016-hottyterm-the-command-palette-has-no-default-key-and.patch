@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 16/50] hottyterm: the command palette has no default key, and
+Subject: [PATCH 16/66] hottyterm: the command palette has no default key, and
  emoji are Noto's
 
 This is, in order:
@@ -65,10 +65,10 @@ index 9af6f68a..6dcd507d 100644
          if (b.lazyDependency("nerd_fonts_symbols_only", .{})) |nf_symbols| {
              step.root_module.addAnonymousImport(
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 79177d57..f4b5f3a5 100644
+index d7ad6457..a4136cf2 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -7553,7 +7553,9 @@ pub const Keybinds = struct {
+@@ -7559,7 +7559,9 @@ pub const Keybinds = struct {
  
      /// hottyterm: no tabs, since plx has them, and windows and full screen
      /// are the window manager's: no default keys for tabs, for quitting,
@@ -79,7 +79,7 @@ index 79177d57..f4b5f3a5 100644
      fn hottytermDefaults(set: *inputpkg.Binding.Set, alloc: Allocator) !void {
          var drop: std.ArrayList(inputpkg.Binding.Trigger) = .empty;
          defer drop.deinit(alloc);
-@@ -7578,6 +7580,7 @@ pub const Keybinds = struct {
+@@ -7584,6 +7586,7 @@ pub const Keybinds = struct {
                  .close_all_windows,
                  .quit,
                  .toggle_fullscreen,

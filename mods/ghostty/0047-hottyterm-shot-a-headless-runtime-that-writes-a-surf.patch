@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 9 Dec 2026 22:57:14 +0100
-Subject: [PATCH 47/50] hottyterm: +shot, a headless runtime that writes a
+Subject: [PATCH 47/66] hottyterm: +shot, a headless runtime that writes a
  surface as PNG
 
 `hottyterm +shot --size COLSxROWS (-e PROGRAM... | --replay FILE | -)`
@@ -72,7 +72,7 @@ index c55effce..a88c7f1e 100644
              exe.install();
              if (resources) |v| v.install();
 diff --git a/src/Surface.zig b/src/Surface.zig
-index e094f63e..cea65255 100644
+index 2b9b3702..c0c8d4ca 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1343,6 +1343,7 @@ fn selectionScrollTick(self: *Surface) !void {
@@ -2296,10 +2296,10 @@ index 00000000..d3ffee22
 +    }
 +}
 diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
-index 238c20cb..0cf612e8 100644
+index ea0bc17d..31464c6b 100644
 --- a/src/termio/Exec.zig
 +++ b/src/termio/Exec.zig
-@@ -1484,7 +1484,7 @@ pub const ReadThread = struct {
+@@ -1492,7 +1492,7 @@ pub const ReadThread = struct {
                  pipeline.mutex.lockUncancelable(global.io());
                  defer pipeline.mutex.unlock(global.io());
                  while (pipeline.count == 0) {
@@ -2308,7 +2308,7 @@ index 238c20cb..0cf612e8 100644
                      pipeline.batch_ready.waitUncancelable(global.io(), &pipeline.mutex);
                  }
                  const slot = pipeline.tail;
-@@ -1494,7 +1494,7 @@ pub const ReadThread = struct {
+@@ -1502,7 +1502,7 @@ pub const ReadThread = struct {
              // The batch buffer is owned by this stage until we advance
              // the tail below, so it is safe to read outside the lock.
              const t_parse = hotty.trace.now();
@@ -2317,7 +2317,7 @@ index 238c20cb..0cf612e8 100644
              hotty.trace.spanN("term.parse", t_parse, batch.len);
  
              {
-@@ -1853,7 +1853,7 @@ fn execCommand(
+@@ -1861,7 +1861,7 @@ fn execCommand(
      // If we're on macOS, we have to use `login(1)` to get all of
      // the proper environment variables set, a login shell, and proper
      // hushlogin behavior.

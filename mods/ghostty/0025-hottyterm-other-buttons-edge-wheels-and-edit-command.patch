@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 25/50] hottyterm: other buttons, edge wheels and edit-command
+Subject: [PATCH 25/66] hottyterm: other buttons, edge wheels and edit-command
  keys go through Blitz
 
 This is, in order:
@@ -127,7 +127,7 @@ index 9d700ff6..ed64cab3 100644
                  return nil
              }
 diff --git a/src/Surface.zig b/src/Surface.zig
-index f878a1f0..1cc652d3 100644
+index 125d5a40..6747b3f3 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -4051,6 +4051,16 @@ pub fn mouseButtonCallback(
@@ -378,7 +378,7 @@ index 147a7663..1e339803 100644
        pressed => $mouse_down();
        released => $mouse_up();
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 9e074ec9..f952434b 100644
+index 490b7b67..ecae2ffc 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -269,6 +269,8 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
@@ -1371,10 +1371,10 @@ index f4fb1d87..e20d1a4f 100644
  /// `csi:`, `esc:`, `cursor_key`) goes to the surface holding the keyboard
  /// first, as the keys the program would read in it (SPEC §10.4). Ghostty's
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 19c1c625..5fc42bb8 100644
+index 6c4e4bb2..76883836 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -786,38 +786,38 @@ pub const StreamHandler = struct {
+@@ -770,38 +770,38 @@ pub const StreamHandler = struct {
              .mouse_event_x10 => {
                  if (enabled) {
                      self.terminal.flags.mouse_event = .x10;

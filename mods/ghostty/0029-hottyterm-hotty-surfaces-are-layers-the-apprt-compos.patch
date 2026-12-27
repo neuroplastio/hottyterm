@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 29/50] hottyterm: hotty surfaces are layers the apprt
+Subject: [PATCH 29/66] hottyterm: hotty surfaces are layers the apprt
  composites
 
 This is, in order:
@@ -66,7 +66,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/renderer/hotty_layers.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 1cc652d3..5a145b83 100644
+index 6747b3f3..43f2ee91 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -860,6 +860,7 @@ pub fn deinit(self: *Surface) void {
@@ -977,7 +977,7 @@ index 00000000..5fbb5f39
 +    try std.testing.expect(!ls.play("t", Loops.create(0).?));
 +}
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index 362d67b2..9435cfd9 100644
+index cb273f6a..312a2b42 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -10,6 +10,7 @@ const GraphicsAPI = Renderer.API;
@@ -1051,7 +1051,7 @@ index 362d67b2..9435cfd9 100644
              }) catch |err| {
                  log.warn("error preparing kitty placement err={}", .{err});
              };
-@@ -689,6 +707,9 @@ pub const Placement = struct {
+@@ -668,6 +686,9 @@ pub const Placement = struct {
  
      /// hottyterm: a hotty backdrop's, which bleeds (State.Bleed).
      backdrop: bool = false,

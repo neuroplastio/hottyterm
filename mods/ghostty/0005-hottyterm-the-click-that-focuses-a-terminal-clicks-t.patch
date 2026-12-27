@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 05/50] hottyterm: the click that focuses a terminal clicks too
+Subject: [PATCH 05/66] hottyterm: the click that focuses a terminal clicks too
  (hotty-focus-click)
 
 Ghostty drops the click that gives a terminal focus: on macOS the view
@@ -106,7 +106,7 @@ index ac095a56..c15b98d3 100644
          }
  
 diff --git a/src/Surface.zig b/src/Surface.zig
-index ddde825a..91014b28 100644
+index 221b000a..9c6d7daa 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -347,6 +347,7 @@ const DerivedConfig = struct {
@@ -139,10 +139,10 @@ index c5336dbc..7c467d7a 100644
              return;
          }
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index c2534088..384a413b 100644
+index 63485c97..55c14214 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -3992,6 +3992,16 @@ term: []const u8 = "xterm-ghostty",
+@@ -3998,6 +3998,16 @@ term: []const u8 = "xterm-ghostty",
  ///   * `modifier` - only a click with Ctrl (Cmd on macOS) held opens it.
  @"hotty-link-click": HottyLinkClick = .plain,
  
@@ -159,7 +159,7 @@ index c2534088..384a413b 100644
  /// Configures the low-level API to use for async IO, eventing, etc.
  ///
  /// Most users should leave this set to `auto`. This will automatically detect
-@@ -5640,6 +5650,7 @@ pub const WindowSubtitle = enum {
+@@ -5646,6 +5656,7 @@ pub const WindowSubtitle = enum {
  
  // hottyterm: `hotty-link-click`.
  pub const HottyLinkClick = enum { plain, modifier };

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 08/50] hottyterm: touch drags, zoom, keys before shortcuts and
+Subject: [PATCH 08/66] hottyterm: touch drags, zoom, keys before shortcuts and
  click counts
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -97,7 +97,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 467 insertions(+), 43 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 91014b28..5a0e4756 100644
+index 9c6d7daa..3ea7ddfa 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -2829,7 +2829,7 @@ pub fn keyEventIsBinding(

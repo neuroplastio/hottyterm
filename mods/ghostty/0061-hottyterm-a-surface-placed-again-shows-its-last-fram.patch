@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 23 Dec 2026 22:03:55 +0100
-Subject: [PATCH] hottyterm: a surface placed again shows its last frame
+Subject: [PATCH 61/66] hottyterm: a surface placed again shows its last frame
 
 A hidden surface keeps its image, and placed again at its size it shows
 that image. The image takes only whole frames, though: the partial ones
@@ -17,7 +17,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  2 files changed, 78 insertions(+), 2 deletions(-)
 
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
-index 9a44e7a35..b2e363d52 100644
+index 9a44e7a3..b2e363d5 100644
 --- a/src/renderer/hotty_layers.zig
 +++ b/src/renderer/hotty_layers.zig
 @@ -770,6 +770,8 @@ const Layer = struct {
@@ -76,10 +76,10 @@ index 9a44e7a35..b2e363d52 100644
      var ls: Layers = .{};
      defer ls.deinit();
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 13d83f408..2a5c901d3 100644
+index 95f43c09..8e837b45 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
-@@ -1204,6 +1204,9 @@ const Placed = struct {
+@@ -1199,6 +1199,9 @@ const Placed = struct {
      created: u32,
      /// Hidden (SPEC §5.4): no placement, and the image kept to show again.
      hidden: bool = false,
@@ -89,7 +89,7 @@ index 13d83f408..2a5c901d3 100644
      /// A backdrop (hotty 0.6's V6-06): drawn under the cells.
      backdrop: bool = false,
      /// The screen whose image storage holds it.
-@@ -1616,7 +1619,7 @@ pub const Hotty = struct {
+@@ -1608,7 +1611,7 @@ pub const Hotty = struct {
              const layer = !p.hidden and !p.backdrop and p.z >= 0 and p.screen == t.screens.active_key;
              if (!layer) {
                  if (ls.has(name)) {
@@ -98,7 +98,7 @@ index 13d83f408..2a5c901d3 100644
                      if (self.host) |h| if (!self.painting) {
                          const z = self.alloc.dupeSentinel(u8, name, 0) catch continue;
                          defer self.alloc.free(z);
-@@ -1636,6 +1639,13 @@ pub const Hotty = struct {
+@@ -1628,6 +1631,13 @@ pub const Hotty = struct {
          }
      }
  
@@ -112,7 +112,7 @@ index 13d83f408..2a5c901d3 100644
      /// The layers changed: the renderer finds them again, as it does
      /// when an image changes (`kittyRequiresUpdate`). The generation is a
      /// fresh stamp from the global counter: one bumped by hand is the
-@@ -2145,10 +2155,12 @@ pub const Hotty = struct {
+@@ -2122,10 +2132,12 @@ pub const Hotty = struct {
      }
  
      /// Shows a placed or hidden surface again from its image, if the
@@ -126,7 +126,7 @@ index 13d83f408..2a5c901d3 100644
          const screen = t.screens.get(e.screen) orelse return false;
          if (!screen.kitty_images.images.contains(e.image_id)) return false;
          var cmd: kitty.graphics.Command = .{
-@@ -7325,6 +7337,43 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
+@@ -7000,6 +7012,43 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
      try t.expectEqual(Hotty.Fate.left_alt, Hotty.fate(&term, p));
  }
  

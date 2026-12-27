@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 14/50] hottyterm: a plain click opens an OSC 8 hyperlink,
+Subject: [PATCH 14/66] hottyterm: a plain click opens an OSC 8 hyperlink,
  though the program reports the mouse
 
 This is, in order:
@@ -56,7 +56,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 123 insertions(+), 18 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index c48eca02..cfd8f2eb 100644
+index 2d46fd58..08bbd11c 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1773,6 +1773,9 @@ fn mouseRefreshLinks(
@@ -136,10 +136,10 @@ index c48eca02..cfd8f2eb 100644
          // This only applies if there is a mouse button pressed so that
          // movement reports are not affected.
 diff --git a/src/config/Config.zig b/src/config/Config.zig
-index 8d65c314..79177d57 100644
+index faa1a424..d7ad6457 100644
 --- a/src/config/Config.zig
 +++ b/src/config/Config.zig
-@@ -3982,13 +3982,15 @@ term: []const u8 = "xterm-ghostty",
+@@ -3988,13 +3988,15 @@ term: []const u8 = "xterm-ghostty",
  @"hotty-net": []const u8 = "",
  
  // hottyterm: how a click opens a link.

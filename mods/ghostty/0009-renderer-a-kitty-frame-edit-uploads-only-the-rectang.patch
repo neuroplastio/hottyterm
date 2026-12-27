@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
-Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 09/50] renderer: a kitty frame edit uploads only the rectangle
+Date: Sun, 27 Dec 2026 22:13:45 +0100
+Subject: [PATCH 09/66] renderer: a kitty frame edit uploads only the rectangle
  it changed
 
 A frame edit of the displayed frame (a=f with r) composes a rectangle
@@ -19,25 +19,28 @@ change to a large image cost the image. Now:
   what changed since, only those rectangles are copied under the lock,
   into a new `update` state, and written into the existing texture with
   Texture.replaceRegion.
+  An unload that is cancelled because the image is visible again keeps
+  the rectangles that wait, as it keeps pending pixels.
 - OpenGL only (texture_region_updates): GL orders the write after the
   frames that still draw with the texture. Metal's replaceRegion doesn't
   wait for frames in flight, so Metal keeps uploading whole images.
 
-Lines added outside tests: renderer/image.zig 117, graphics_image.zig
+Lines added outside tests: renderer/image.zig 119, graphics_image.zig
 95, graphics_exec.zig 11, graphics_storage.zig 15, OpenGL.zig 4,
 Metal.zig 5. Tests: the chain and its trimming (graphics_image), an edit logging its
 clipped rectangle and a shown frame breaking the chain (graphics_exec),
 and the renderer preparing one region (renderer/image).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
  src/renderer/Metal.zig                  |   5 +
  src/renderer/OpenGL.zig                 |   4 +
- src/renderer/image.zig                  | 197 +++++++++++++++++++++++-
- src/terminal/kitty/graphics_exec.zig    |  86 ++++++++++-
+ src/renderer/image.zig                  | 200 +++++++++++++++++++++++-
+ src/terminal/kitty/graphics_exec.zig    |  86 +++++++++-
  src/terminal/kitty/graphics_image.zig   | 137 ++++++++++++++++
  src/terminal/kitty/graphics_storage.zig |  15 ++
- 6 files changed, 441 insertions(+), 3 deletions(-)
+ 6 files changed, 443 insertions(+), 4 deletions(-)
 
 diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
 index b4b319bd..e28e5ccb 100644
@@ -71,7 +74,7 @@ index 6691751c..b620ae42 100644
  
  /// We require at least OpenGL 4.3
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index a12c3717..bbe7a99a 100644
+index 0336a204..7212baff 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -139,6 +139,9 @@ pub const State = struct {
@@ -84,16 +87,16 @@ index a12c3717..bbe7a99a 100644
                  else => {
                      log.warn("image not ready for placement image_id={}", .{p.image_id});
                      continue;
-@@ -458,6 +461,8 @@ pub const State = struct {
+@@ -437,6 +440,8 @@ pub const State = struct {
          alloc: Allocator,
          image: *const terminal.kitty.graphics.Image,
-     ) PrepImageError!void {
+     ) Allocator.Error!void {
 +        if (try self.prepKittyChanges(alloc, image)) return;
 +
          // For animated images this is the current animation frame;
          // the image generation changes whenever the current frame
          // does, so the upload cache stays coherent.
-@@ -484,6 +489,58 @@ pub const State = struct {
+@@ -463,6 +468,58 @@ pub const State = struct {
              },
          );
      }
@@ -152,7 +155,7 @@ index a12c3717..bbe7a99a 100644
  };
  
  /// Represents a single image placement on the grid.
-@@ -582,6 +639,10 @@ pub const Image = union(enum) {
+@@ -560,6 +617,10 @@ pub const Image = union(enum) {
      /// The image is uploaded and ready to be used.
      ready: Texture,
  
@@ -163,7 +166,7 @@ index a12c3717..bbe7a99a 100644
      /// The image isn't uploaded yet but is scheduled to be unloaded.
      unload_pending: Pending,
      /// The image is uploaded and is scheduled to be unloaded.
-@@ -589,12 +650,36 @@ pub const Image = union(enum) {
+@@ -567,12 +628,36 @@ pub const Image = union(enum) {
      /// The image is uploaded and scheduled to be replaced
      /// with new data, but it's also scheduled to be unloaded.
      unload_replace: Replace,
@@ -200,7 +203,7 @@ index a12c3717..bbe7a99a 100644
      /// Pending image data that needs to be uploaded to the GPU.
      pub const Pending = struct {
          height: u32,
-@@ -709,6 +794,11 @@ pub const Image = union(enum) {
+@@ -655,6 +740,11 @@ pub const Image = union(enum) {
              .ready,
              .unload_ready,
              => |t| t.deinit(),
@@ -212,7 +215,7 @@ index a12c3717..bbe7a99a 100644
          }
      }
  
-@@ -718,11 +808,13 @@ pub const Image = union(enum) {
+@@ -664,11 +754,13 @@ pub const Image = union(enum) {
              .unload_pending,
              .unload_replace,
              .unload_ready,
@@ -226,7 +229,17 @@ index a12c3717..bbe7a99a 100644
          };
      }
  
-@@ -736,6 +828,10 @@ pub const Image = union(enum) {
+@@ -679,7 +771,8 @@ pub const Image = union(enum) {
+             .unload_ready => |t| .{ .ready = t },
+             .unload_pending => |p| .{ .pending = p },
+             .unload_replace => |r| .{ .replace = r },
+-            .ready, .pending, .replace => return,
++            .unload_update => |u| .{ .update = u },
++            .ready, .pending, .replace, .update => return,
+         };
+     }
+ 
+@@ -693,6 +786,10 @@ pub const Image = union(enum) {
          if (self.getPending()) |p| {
              alloc.free(p.dataSlice());
          }
@@ -237,7 +250,7 @@ index a12c3717..bbe7a99a 100644
          // If we have an existing texture, use it in the replace.
          if (self.getTexture()) |t| {
              self.* = .{ .replace = .{
-@@ -750,7 +846,7 @@ pub const Image = union(enum) {
+@@ -707,7 +804,7 @@ pub const Image = union(enum) {
  
      /// Returns true if this image is pending upload.
      pub fn isPending(self: Image) bool {
@@ -246,7 +259,7 @@ index a12c3717..bbe7a99a 100644
      }
  
      /// Returns true if this image has an associated texture.
-@@ -764,11 +860,13 @@ pub const Image = union(enum) {
+@@ -721,11 +818,13 @@ pub const Image = union(enum) {
              .unload_pending,
              .unload_replace,
              .unload_ready,
@@ -260,8 +273,8 @@ index a12c3717..bbe7a99a 100644
              => false,
          };
      }
-@@ -785,6 +883,26 @@ pub const Image = union(enum) {
-     })!void {
+@@ -742,6 +841,26 @@ pub const Image = union(enum) {
+     }!void {
          assert(self.isPending());
  
 +        // Changed rectangles go into the existing texture.
@@ -285,9 +298,9 @@ index a12c3717..bbe7a99a 100644
 +        }
 +
          // Get our pending info
-         const p = self.getPendingPointer().?;
- 
-@@ -840,6 +958,10 @@ pub const Image = union(enum) {
+         const p = self.getPending().?;
+         assert(p.pixel_format == .rgba);
+@@ -794,6 +913,10 @@ pub const Image = union(enum) {
              .unload_replace,
              => |r| r.texture,
  
@@ -298,9 +311,9 @@ index a12c3717..bbe7a99a 100644
              else => null,
          };
      }
-@@ -1424,3 +1546,76 @@ test "kitty renderer uploads the current animation frame" {
-         entry.image.pending.dataSlice(),
-     );
+@@ -1466,3 +1589,76 @@ test "kitty renderer cancels unload without copying or replacing a texture" {
+     try testing.expectEqual(42, entry.image.replace.texture.width);
+     try testing.expectEqual(pending.data, entry.image.replace.pending.data);
  }
 +
 +test "kitty renderer prepares only the rectangles a frame edit changed" {
@@ -376,10 +389,10 @@ index a12c3717..bbe7a99a 100644
 +    _ = state.images.remove(id);
 +}
 diff --git a/src/terminal/kitty/graphics_exec.zig b/src/terminal/kitty/graphics_exec.zig
-index f008d333..9e30bf05 100644
+index 05978ab8..e3a380c5 100644
 --- a/src/terminal/kitty/graphics_exec.zig
 +++ b/src/terminal/kitty/graphics_exec.zig
-@@ -763,9 +763,20 @@ fn completeAnimationFrame(
+@@ -764,9 +764,20 @@ fn completeAnimationFrame(
  
          if (number - 1 == anim.current_index) {
              // The displayed pixels changed; restart the frame's gap
@@ -402,7 +415,7 @@ index f008d333..9e30bf05 100644
          } else {
              storage.markMutated(io);
          }
-@@ -3339,6 +3350,77 @@ test "kittygfx animation: edit root frame bumps generation" {
+@@ -3440,6 +3451,77 @@ test "kittygfx animation: edit root frame bumps generation" {
      try testing.expect(img.generation > gen1);
  }
  
@@ -481,10 +494,10 @@ index f008d333..9e30bf05 100644
      const testing = std.testing;
      const alloc = testing.allocator;
 diff --git a/src/terminal/kitty/graphics_image.zig b/src/terminal/kitty/graphics_image.zig
-index d25afa6e..7842b5eb 100644
+index ec09379f..694fc858 100644
 --- a/src/terminal/kitty/graphics_image.zig
 +++ b/src/terminal/kitty/graphics_image.zig
-@@ -789,6 +789,38 @@ pub const Image = struct {
+@@ -794,6 +794,38 @@ pub const Image = struct {
      /// pointer and never own it).
      animation: ?*animation.Animation = null,
  
@@ -523,7 +536,7 @@ index d25afa6e..7842b5eb 100644
      pub const Error = error{
          InsufficientData,
          InvalidData,
-@@ -845,6 +877,70 @@ pub const Image = struct {
+@@ -850,6 +882,70 @@ pub const Image = struct {
              alloc.destroy(anim);
              self.animation = null;
          }
@@ -594,7 +607,7 @@ index d25afa6e..7842b5eb 100644
      }
  
      /// The pixel data that should be displayed for this image. For an
-@@ -2435,3 +2531,44 @@ test "limits: temporary file medium allowed by limits" {
+@@ -2508,3 +2604,44 @@ test "limits: temporary file medium allowed by limits" {
      );
      defer loading.deinit(alloc);
  }
@@ -640,10 +653,10 @@ index d25afa6e..7842b5eb 100644
 +    try testing.expect(img.changesSince(7) == null);
 +}
 diff --git a/src/terminal/kitty/graphics_storage.zig b/src/terminal/kitty/graphics_storage.zig
-index e6d2e0a1..d92b237a 100644
+index e45c0d01..9b8ec05d 100644
 --- a/src/terminal/kitty/graphics_storage.zig
 +++ b/src/terminal/kitty/graphics_storage.zig
-@@ -1154,6 +1154,21 @@ pub const ImageStorage = struct {
+@@ -1170,6 +1170,21 @@ pub const ImageStorage = struct {
          img.generation = self.generation;
      }
  

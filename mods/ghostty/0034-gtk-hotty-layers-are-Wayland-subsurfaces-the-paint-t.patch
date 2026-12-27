@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 11:46:13 +0100
-Subject: [PATCH 34/50] gtk: hotty layers are Wayland subsurfaces the paint
+Subject: [PATCH 34/66] gtk: hotty layers are Wayland subsurfaces the paint
  thread commits
 
 On Wayland each hotty layer is a wl_subsurface of the window's surface,
@@ -48,7 +48,7 @@ index 9e07186e..015ecb25 100644
 +    if (@import("build_options").wayland) _ = @import("gtk/hotty_subsurfaces.zig"); // hottyterm
  }
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 19165a85..d6c6bfa4 100644
+index 3186ebf6..01e50d83 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -1,4 +1,5 @@
@@ -147,7 +147,7 @@ index 19165a85..d6c6bfa4 100644
          self.private().core_surface = core;
          if (core) |c| c.renderer_state.hotty_layers.enabled.store(true, .release);
      }
-@@ -839,6 +859,7 @@ pub const RenderSurface = extern struct {
+@@ -849,6 +869,7 @@ pub const RenderSurface = extern struct {
              // Virtual methods
              gtk.Widget.virtual_methods.realize.implement(class, &realize);
              gtk.Widget.virtual_methods.unrealize.implement(class, &unrealize);

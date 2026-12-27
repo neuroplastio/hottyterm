@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 24/50] hottyterm: motion follows reduced motion and the
+Subject: [PATCH 24/66] hottyterm: motion follows reduced motion and the
  refresh rate, and plays only in view
 
 This is, in order:
@@ -137,7 +137,7 @@ index fa514bda..9d700ff6 100644
              // The Core Animation compositing engine uses the layer's contentsScale property
              // to determine whether to scale its contents during compositing. When the window
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 69997437..f878a1f0 100644
+index c2c408bf..125d5a40 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -3550,6 +3550,8 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {

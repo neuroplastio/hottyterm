@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Thu, 24 Dec 2026 01:26:27 +0100
-Subject: [PATCH] gtk: a compositor that does not read for a while does not end
- the window
+Subject: [PATCH 63/66] gtk: a compositor that does not read for a while does
+ not end the window
 
 GTK flushes the display before it polls, and exits the process when the
 socket is full: some 277 messages that the compositor has not read,
@@ -19,7 +19,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  5 files changed, 35 insertions(+)
 
 diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
-index 436492658..5d354d6e6 100644
+index d15c91aa..d4760c72 100644
 --- a/src/apprt/gtk/class/application.zig
 +++ b/src/apprt/gtk/class/application.zig
 @@ -577,6 +577,7 @@ pub const Application = extern struct {
@@ -31,7 +31,7 @@ index 436492658..5d354d6e6 100644
  
              // Tick the core Ghostty terminal app
 diff --git a/src/apprt/gtk/winproto.zig b/src/apprt/gtk/winproto.zig
-index 6d1dde50f..7add5ff6b 100644
+index 6d1dde50..7add5ff6 100644
 --- a/src/apprt/gtk/winproto.zig
 +++ b/src/apprt/gtk/winproto.zig
 @@ -53,6 +53,14 @@ pub const App = union(Protocol) {
@@ -50,7 +50,7 @@ index 6d1dde50f..7add5ff6b 100644
          self: *App,
          device: ?*gdk.Device,
 diff --git a/src/apprt/gtk/winproto/noop.zig b/src/apprt/gtk/winproto/noop.zig
-index e5f59dc40..b2c1eb23c 100644
+index e5f59dc4..b2c1eb23 100644
 --- a/src/apprt/gtk/winproto/noop.zig
 +++ b/src/apprt/gtk/winproto/noop.zig
 @@ -24,6 +24,8 @@ pub const App = struct {
@@ -63,7 +63,7 @@ index e5f59dc40..b2c1eb23c 100644
          _: *App,
          _: ?*gdk.Device,
 diff --git a/src/apprt/gtk/winproto/wayland.zig b/src/apprt/gtk/winproto/wayland.zig
-index f2c903616..416281d06 100644
+index f2c90361..416281d0 100644
 --- a/src/apprt/gtk/winproto/wayland.zig
 +++ b/src/apprt/gtk/winproto/wayland.zig
 @@ -67,6 +67,28 @@ pub const App = struct {
@@ -96,7 +96,7 @@ index f2c903616..416281d06 100644
          self: *App,
          shortcuts: *GlobalShortcuts,
 diff --git a/src/apprt/gtk/winproto/x11.zig b/src/apprt/gtk/winproto/x11.zig
-index 548cd0b36..f06a449cb 100644
+index 548cd0b3..f06a449c 100644
 --- a/src/apprt/gtk/winproto/x11.zig
 +++ b/src/apprt/gtk/winproto/x11.zig
 @@ -108,6 +108,8 @@ pub const App = struct {

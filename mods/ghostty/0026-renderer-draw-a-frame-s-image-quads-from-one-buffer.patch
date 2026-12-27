@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 26/50] renderer: draw a frame's image quads from one buffer
+Subject: [PATCH 26/66] renderer: draw a frame's image quads from one buffer
 
 Every image placement created a GPU buffer for its one quad on every
 frame and released it after the draw: with a few dozen placements at a
@@ -159,7 +159,7 @@ index a0fd93d4..685a0430 100644
                      &pass,
                      .overlay,
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index 621d92b1..362d67b2 100644
+index a9057267..cb273f6a 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -48,6 +48,15 @@ pub const State = struct {

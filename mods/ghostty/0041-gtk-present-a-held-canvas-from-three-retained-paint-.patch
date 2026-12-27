@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 6 Dec 2026 01:42:36 +0100
-Subject: [PATCH 41/50] gtk: present a held canvas from three retained paint
+Subject: [PATCH 41/66] gtk: present a held canvas from three retained paint
  runs
 
 Negotiate the optional feedback callback, retain versioned buffers and atomically present tile or pose updates. Keep the prior presentation during a busy GL upload and request a full frame after repeated failures. Covered wheel input and its ready-only acknowledgments bypass the terminal grid renderer. The existing upstream GTK render widget gains 35 lines while its texture code moves into a hotty module. The upstream Termio parser gains 10 lines to scope redundant redraws.
@@ -18,7 +18,7 @@ Negotiate the optional feedback callback, retain versioned buffers and atomicall
  create mode 100644 src/termio/hotty_ready.zig
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index d6c6bfa4..c0b0f985 100644
+index 01e50d83..f2abac29 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -5,7 +5,6 @@ const glib = @import("glib");
@@ -2251,10 +2251,10 @@ index 514dd164..c2ae45ee 100644
 +    try std.testing.expect(ls.feedback("s", &update));
 +}
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index f952434b..aa51a43a 100644
+index ecae2ffc..96b84cc3 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -725,15 +725,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
+@@ -724,15 +724,23 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
  
  /// Process output from readdata but the lock is already held.
  fn processOutputLocked(self: *Termio, buf: []const u8) void {

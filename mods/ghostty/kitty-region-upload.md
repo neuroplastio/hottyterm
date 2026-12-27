@@ -12,7 +12,8 @@ each edit's rectangle with the generation it stamped. Anything else that
 stamps a generation breaks the chain, and a full chain (64 edits) keeps its
 latest half. A renderer with an earlier generation copies only those
 rectangles and writes them into the texture it has
-(`Texture.replaceRegion`). This patch does OpenGL; Metal follows in its
+(`Texture.replaceRegion`). An unload that is cancelled because the image
+shows again keeps the rectangles that wait. This patch does OpenGL; Metal follows in its
 own. About 250 lines outside tests, with tests of the chain and the
 renderer's region.
 

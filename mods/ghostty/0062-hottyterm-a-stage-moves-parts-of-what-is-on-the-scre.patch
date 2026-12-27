@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Thu, 24 Dec 2026 01:16:10 +0100
-Subject: [PATCH] hottyterm: a stage moves parts of what is on the screen
+Subject: [PATCH 62/66] hottyterm: a stage moves parts of what is on the screen
 
 A view of a motion stage can show a part of the terminal's cells or of a
 placed surface, and several can. While a move runs, one view may show the
@@ -28,7 +28,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  9 files changed, 703 insertions(+), 134 deletions(-)
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 69025848d..7e9e2676e 100644
+index 832e8fe5..a04a4641 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -214,11 +214,16 @@ pub const RenderSurface = extern struct {
@@ -62,7 +62,7 @@ index 69025848d..7e9e2676e 100644
  
      /// Build a `GdkTexture` from the present and set it as our current
 diff --git a/src/apprt/gtk/hotty_gl_layers.zig b/src/apprt/gtk/hotty_gl_layers.zig
-index 6f98d6ccd..55f7ba7c8 100644
+index 6f98d6cc..55f7ba7c 100644
 --- a/src/apprt/gtk/hotty_gl_layers.zig
 +++ b/src/apprt/gtk/hotty_gl_layers.zig
 @@ -18,13 +18,14 @@ pub const Presenter = struct {
@@ -309,7 +309,7 @@ index 6f98d6ccd..55f7ba7c8 100644
                  const src = views.sources.get(v.key).?;
                  const tex = split.images.get(src.buffer).?.?;
 diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
-index 1864c4a18..4e2584d8f 100644
+index 1864c4a1..4e2584d8 100644
 --- a/src/renderer/Metal.zig
 +++ b/src/renderer/Metal.zig
 @@ -276,7 +276,7 @@ pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
@@ -322,7 +322,7 @@ index 1864c4a18..4e2584d8f 100644
          self.layer.setSurfaceSync(target.surface, self.hotty);
      } else {
 diff --git a/src/renderer/State.zig b/src/renderer/State.zig
-index 2fe1cc8e1..529bd598e 100644
+index 2fe1cc8e..529bd598 100644
 --- a/src/renderer/State.zig
 +++ b/src/renderer/State.zig
 @@ -43,6 +43,10 @@ hotty_hold: bool = false,
@@ -337,7 +337,7 @@ index 2fe1cc8e1..529bd598e 100644
  /// (hotty_layers.zig).
  hotty_layers: @import("hotty_layers.zig").Layers = .{},
 diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
-index 59e1f7a60..0f8c72627 100644
+index 59e1f7a6..0f8c7262 100644
 --- a/src/renderer/generic.zig
 +++ b/src/renderer/generic.zig
 @@ -136,6 +136,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
@@ -568,7 +568,7 @@ index 59e1f7a60..0f8c72627 100644
 +    try std.testing.expectEqual(1, l.free(io, 0, 3));
 +}
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
-index b2e363d52..110618726 100644
+index b2e363d5..11061872 100644
 --- a/src/renderer/hotty_layers.zig
 +++ b/src/renderer/hotty_layers.zig
 @@ -173,9 +173,14 @@ const ViewUpdate = extern struct {
@@ -1017,7 +1017,7 @@ index b2e363d52..110618726 100644
 +    try std.testing.expectEqual(Layers.max_gone, ls.gone.items.len);
 +}
 diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
-index 5f1a08189..5788aebad 100644
+index 5f1a0818..5788aeba 100644
 --- a/src/renderer/metal/HottyLayers.zig
 +++ b/src/renderer/metal/HottyLayers.zig
 @@ -40,7 +40,10 @@ refs: std.atomic.Value(u32) = .init(1),
@@ -1412,7 +1412,7 @@ index 5f1a08189..5788aebad 100644
              }
          } else {
 diff --git a/src/renderer/metal/Target.zig b/src/renderer/metal/Target.zig
-index eb2d25fa6..68922b33a 100644
+index eb2d25fa..68922b33 100644
 --- a/src/renderer/metal/Target.zig
 +++ b/src/renderer/metal/Target.zig
 @@ -39,6 +39,8 @@ texture: objc.Object,
@@ -1425,7 +1425,7 @@ index eb2d25fa6..68922b33a 100644
  /// Current width of this target.
  width: usize,
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index 2a5c901d3..27f5dbc04 100644
+index 8e837b45..567d25c8 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -940,6 +940,10 @@ const Loop = extern struct {
@@ -1460,7 +1460,7 @@ index 2a5c901d3..27f5dbc04 100644
  /// The terminal draws native cells in a stage: the callback has where,
  /// during hotty_host_render, just before the frame with their hole.
  extern fn hotty_host_set_native_cells(h: *Host, cb: ?*const fn (?*anyopaque, *const hotty_layers.CellPose) callconv(.c) void) void;
-@@ -1599,17 +1617,23 @@ pub const Hotty = struct {
+@@ -1591,17 +1609,23 @@ pub const Hotty = struct {
          const ls = self.layers();
          if (!ls.on()) return;
          if (ls.settle()) self.layered = true;
@@ -1488,7 +1488,7 @@ index 2a5c901d3..27f5dbc04 100644
          const ls = self.layers();
          ls.beginSync();
          var it = self.placed.iterator();
-@@ -1635,8 +1659,10 @@ pub const Hotty = struct {
+@@ -1627,8 +1651,10 @@ pub const Hotty = struct {
          }
          if (ls.endSync()) {
              layersChanged(global.io(), &t.screens.active.kitty_images);
@@ -1500,7 +1500,7 @@ index 2a5c901d3..27f5dbc04 100644
      }
  
      /// Lets go of a placed surface's layer (within a sync). A hidden one
-@@ -1859,7 +1885,7 @@ pub const Hotty = struct {
+@@ -1847,7 +1873,7 @@ pub const Hotty = struct {
              self.inlet = hotty_host_inlet(h);
              // GTK and Metal draw cells in a motion stage (SPEC §5.6);
              // HOTTY_NATIVE_CELLS=0 turns it off.
@@ -1509,7 +1509,7 @@ index 2a5c901d3..27f5dbc04 100644
                  const off = if (std.posix.system.getenv("HOTTY_NATIVE_CELLS")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
                  if (self.layers().on() and !off) hotty_host_set_native_cells(h, onCellPose);
              }
-@@ -2056,8 +2082,10 @@ pub const Hotty = struct {
+@@ -2037,8 +2063,10 @@ pub const Hotty = struct {
          self.syncScreen(t);
          const cursor = &t.screens.active.cursor;
          hotty_host_set_cursor(h, @intCast(cursor.x), @intCast(cursor.y));
@@ -1520,7 +1520,7 @@ index 2a5c901d3..27f5dbc04 100644
          self.apply(t);
          // Termio queues ordinary output before parsing. A retained batch
          // uses the frame's usual wakeup, with a final terminal state check.
-@@ -2810,7 +2838,11 @@ pub const Hotty = struct {
+@@ -2786,7 +2814,11 @@ pub const Hotty = struct {
      fn playLoops(self: *Hotty, h: *Host) void {
          self.redeliverAsked(h);
          const ls = self.layers();
@@ -1533,7 +1533,7 @@ index 2a5c901d3..27f5dbc04 100644
              if (!self.feedback_checked and ls.onFeedback()) {
                  self.feedback_checked = true;
                  const opt = std.posix.system.getenv("HOTTY_FEEDBACK_LAYERS");
-@@ -2826,7 +2858,9 @@ pub const Hotty = struct {
+@@ -2802,7 +2834,9 @@ pub const Hotty = struct {
                          ls.pane_layers.store(paired, .release);
                          const stages = std.posix.system.getenv("HOTTY_STAGE_LAYERS");
                          const retain = stages == null or !std.mem.eql(u8, std.mem.span(stages.?), "0");
@@ -1544,7 +1544,7 @@ index 2a5c901d3..27f5dbc04 100644
                      }
                  }
              }
-@@ -2840,6 +2874,10 @@ pub const Hotty = struct {
+@@ -2816,6 +2850,10 @@ pub const Hotty = struct {
          self.loops_on = true;
      }
  
@@ -1555,7 +1555,7 @@ index 2a5c901d3..27f5dbc04 100644
      fn onFeedback(ctx: ?*anyopaque, surface: [*:0]const u8, update: *const hotty_layers.FeedbackUpdate) callconv(.c) bool {
          const sink: *Sink = @ptrCast(@alignCast(ctx.?));
          if (!sink.layers.feedback(std.mem.span(surface), update)) return false;
-@@ -2892,6 +2930,7 @@ pub const Hotty = struct {
+@@ -2868,6 +2906,7 @@ pub const Hotty = struct {
          const h = self.hostReady() orelse return false;
          const t0 = trace.now();
          defer trace.span("term.render", t0);
@@ -1563,7 +1563,7 @@ index 2a5c901d3..27f5dbc04 100644
          self.playLoops(h);
          var ctx: RenderCtx = .{ .sink = .{ .layers = self.layers() }, .self = self, .t = t };
          hotty_host_render(h, &ctx.sink, onFrame);
-@@ -2901,10 +2940,22 @@ pub const Hotty = struct {
+@@ -2877,10 +2916,22 @@ pub const Hotty = struct {
          hotty_host_events(h, &fx);
          self.applyMenu(t, h, &ctx);
          if (ctx.sink.layered) self.layered = true;
@@ -1586,7 +1586,7 @@ index 2a5c901d3..27f5dbc04 100644
      /// `render`, with the terminal's lock let go while hotty-blitz paints
      /// (gov R-22, S1): the frames and the effects are collected (`Paint`)
      /// and carried out once the lock is taken again. The caller holds the
-@@ -2919,6 +2970,7 @@ pub const Hotty = struct {
+@@ -2895,6 +2946,7 @@ pub const Hotty = struct {
          defer trace.span("term.render", t0);
          const io = global.io();
          const mutex = self.streamHandler().renderer_state.mutex;
@@ -1594,7 +1594,7 @@ index 2a5c901d3..27f5dbc04 100644
          self.playLoops(h);
          var paint: Paint = .{ .alloc = self.alloc, .sink = .{ .layers = self.layers() } };
          defer paint.deinit();
-@@ -2952,6 +3004,7 @@ pub const Hotty = struct {
+@@ -2928,6 +2980,7 @@ pub const Hotty = struct {
              again = true;
          }
          if (again and self.render(t)) ctx.drew = true;

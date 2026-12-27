@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 18/50] hottyterm: stage stamps for the latency rig
+Subject: [PATCH 18/66] hottyterm: stage stamps for the latency rig
  (HOTTY_TRACE)
 
 With HOTTY_TRACE=<dir>, the terminal writes hottyterm-<pid>.jsonl in the
@@ -32,7 +32,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  7 files changed, 703 insertions(+), 49 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index b95bc64a..69997437 100644
+index ea5902ce..c2c408bf 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -1665,7 +1665,7 @@ fn modsChanged(self: *Surface, mods: input.Mods) void {
@@ -239,7 +239,7 @@ index b95bc64a..69997437 100644
  
      // Update our mouse state. We set this to null initially because we only
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index fcd12a25..879e5fe7 100644
+index 5d39e9d5..e90e9bc8 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -13,6 +13,7 @@ const CoreSurface = @import("../../../Surface.zig");
@@ -424,7 +424,7 @@ index cd97126a..8a11a359 100644
  
  pub const DisplayCallback = ?*align(8) const fn (?*anyopaque) void;
 diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
-index df57e0f4..238c20cb 100644
+index c1950b03..ea0bc17d 100644
 --- a/src/termio/Exec.zig
 +++ b/src/termio/Exec.zig
 @@ -22,6 +22,7 @@ const shell_integration = @import("shell_integration.zig");
@@ -444,7 +444,7 @@ index df57e0f4..238c20cb 100644
      //log.info("WROTE: {d}", .{d});
  
      return .disarm;
-@@ -1492,7 +1493,9 @@ pub const ReadThread = struct {
+@@ -1500,7 +1501,9 @@ pub const ReadThread = struct {
  
              // The batch buffer is owned by this stage until we advance
              // the tail below, so it is safe to read outside the lock.
@@ -454,7 +454,7 @@ index df57e0f4..238c20cb 100644
  
              {
                  pipeline.mutex.lockUncancelable(global.io());
-@@ -1686,6 +1689,7 @@ pub const ReadThread = struct {
+@@ -1694,6 +1697,7 @@ pub const ReadThread = struct {
                  // child process dies. Deliver what we have and let the
                  // outer poll detect HUP.
                  if (n == 0) break :gather;

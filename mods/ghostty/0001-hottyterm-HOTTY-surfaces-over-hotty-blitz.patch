@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 01/50] hottyterm: HOTTY surfaces over hotty-blitz
+Subject: [PATCH 01/66] hottyterm: HOTTY surfaces over hotty-blitz
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
@@ -75,7 +75,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 src/termio/hotty.zig
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index 2f43102d..0ba28ae8 100644
+index 59ea36da..9fc9d591 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -27,6 +27,7 @@ const crash = @import("crash/main.zig");
@@ -164,7 +164,7 @@ index 2205457c..a23226a2 100644
      try checkNixShell(exe, cfg);
  
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index 0ec0d386..c6bd259a 100644
+index 0cf92154..42660cd1 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
 @@ -12,6 +12,7 @@ const EnvMap = std.process.Environ.Map;
@@ -191,7 +191,7 @@ index 0ec0d386..c6bd259a 100644
  
              // This has to be last so that we copy AFTER the arena allocations
              // above happen (Zig assigns in order).
-@@ -325,6 +328,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+@@ -324,6 +327,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
          .clipboard_write_limit = opts.config.clipboard_write_limit,
          .enquiry_response = opts.config.enquiry_response,
          .xt_checksum_report = opts.config.xt_checksum_report,
@@ -199,7 +199,7 @@ index 0ec0d386..c6bd259a 100644
      };
  
      const thread_enter_state = try ThreadEnterState.create(
-@@ -346,6 +350,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
+@@ -345,6 +349,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
          .terminal_stream = .init(.{
              .allocator = alloc,
              .handler = handler,
@@ -207,7 +207,7 @@ index 0ec0d386..c6bd259a 100644
          }),
          .thread_enter_state = thread_enter_state,
      };
-@@ -394,6 +399,7 @@ pub fn threadEnter(
+@@ -393,6 +398,7 @@ pub fn threadEnter(
          .mailbox = &self.mailbox,
          .backend = undefined, // Backend must replace this on threadEnter
      };
@@ -215,7 +215,7 @@ index 0ec0d386..c6bd259a 100644
  
      // Setup our backend
      try self.backend.threadEnter(self.alloc, self, data);
-@@ -556,6 +562,9 @@ pub fn resize(
+@@ -555,6 +561,9 @@ pub fn resize(
          if (self.terminal.modes.get(.in_band_size_reports)) {
              try self.sizeReportLocked(td, .mode_2048);
          }
@@ -225,7 +225,7 @@ index 0ec0d386..c6bd259a 100644
      }
  
      // Mail the renderer so that it can update the GPU and re-render
-@@ -754,6 +763,9 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+@@ -753,6 +762,9 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
          self.terminal_stream.nextSlice(buf);
      }
  
@@ -1540,7 +1540,7 @@ index 00000000..6d766220
 +    return consumed;
 +}
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index c251ecc9..5c857847 100644
+index 0990690b..4ee856f0 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
 @@ -11,6 +11,7 @@ const internal_os = @import("../os/main.zig");
@@ -1551,7 +1551,7 @@ index c251ecc9..5c857847 100644
  const terminfo = @import("../terminfo/main.zig");
  const posix = std.posix;
  
-@@ -84,6 +85,9 @@ pub const StreamHandler = struct {
+@@ -83,6 +84,9 @@ pub const StreamHandler = struct {
      /// transaction, if any.
      kitty_clipboard_write: ?*terminal.kitty.clipboard.WriteState = null,
  
@@ -1561,7 +1561,7 @@ index c251ecc9..5c857847 100644
      /// This is set to true when a message was written to the termio
      /// mailbox. This can be used by callers to determine if they need
      /// to wake up the termio thread.
-@@ -99,6 +103,7 @@ pub const StreamHandler = struct {
+@@ -98,6 +102,7 @@ pub const StreamHandler = struct {
      pub const tmux_enabled = terminal.options.tmux_control_mode;
  
      pub fn deinit(self: *StreamHandler) void {
@@ -1569,7 +1569,7 @@ index c251ecc9..5c857847 100644
          self.apc.deinit();
          self.dcs.deinit();
          self.kittyClipboardWriteAbort();
-@@ -125,6 +130,7 @@ pub const StreamHandler = struct {
+@@ -124,6 +129,7 @@ pub const StreamHandler = struct {
          self.clipboard_write_limit = config.clipboard_write_limit;
          self.enquiry_response = config.enquiry_response;
          self.xt_checksum_report = config.xt_checksum_report;
@@ -1577,7 +1577,7 @@ index c251ecc9..5c857847 100644
          self.terminal.setDefaultCursorStyle(config.cursor_style);
          self.terminal.setDefaultCursorBlink(config.cursor_blink);
          self.terminal.setDefaultXtChecksum(config.xt_checksum_extension);
-@@ -388,9 +394,10 @@ pub const StreamHandler = struct {
+@@ -387,9 +393,10 @@ pub const StreamHandler = struct {
              .title_push,
              .title_pop,
              .kitty_dnd,
@@ -1589,11 +1589,11 @@ index c251ecc9..5c857847 100644
          }
      }
  
-@@ -968,6 +975,7 @@ pub const StreamHandler = struct {
-         self: *StreamHandler,
-     ) !void {
+@@ -954,6 +961,7 @@ pub const StreamHandler = struct {
+         const was_132 = self.terminal.modes.get(.enable_mode_3) and
+             self.terminal.modes.get(.@"132_column");
          self.terminal.fullReset();
 +        self.hotty.reset();
          try self.setMouseShape(.text);
  
-         // Full reset clears Kitty clipboard session grants.
+         // xterm goes back to 80 columns if DECCOLM had set 132.

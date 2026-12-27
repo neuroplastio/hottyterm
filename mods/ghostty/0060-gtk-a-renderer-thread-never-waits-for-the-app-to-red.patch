@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Wed, 23 Dec 2026 19:47:22 +0100
-Subject: [PATCH] gtk: a renderer thread never waits for the app to redraw
+Subject: [PATCH 60/66] gtk: a renderer thread never waits for the app to
+ redraw
 
 OpenGL's Frame.complete pushed .redraw to the app's mailbox and waited for
 room in it, with the renderer's draw mutex held. The app thread takes that
@@ -22,7 +23,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  4 files changed, 22 insertions(+), 2 deletions(-)
 
 diff --git a/src/App.zig b/src/App.zig
-index f58b96444..df6224d9f 100644
+index f58b9644..df6224d9 100644
 --- a/src/App.zig
 +++ b/src/App.zig
 @@ -288,6 +288,8 @@ fn drainMailbox(self: *App) !void {
@@ -35,7 +36,7 @@ index f58b96444..df6224d9f 100644
  
  pub fn focusSurface(self: *App, surface: *Surface) void {
 diff --git a/src/Surface.zig b/src/Surface.zig
-index d7998766f..08b27f7eb 100644
+index c5920bb5..3bb33075 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -69,6 +69,10 @@ const max_active_key_tables = 8;
@@ -62,7 +63,7 @@ index d7998766f..08b27f7eb 100644
      _ = self.rt_app.performAction(
          .{ .surface = self },
 diff --git a/src/apprt/surface.zig b/src/apprt/surface.zig
-index 878912dd7..acd4d85d2 100644
+index e583ac55..e683378f 100644
 --- a/src/apprt/surface.zig
 +++ b/src/apprt/surface.zig
 @@ -200,6 +200,13 @@ pub const Mailbox = struct {
@@ -80,7 +81,7 @@ index 878912dd7..acd4d85d2 100644
      pub fn push(
          self: Mailbox,
 diff --git a/src/renderer/opengl/Frame.zig b/src/renderer/opengl/Frame.zig
-index eae6c6bf6..3d34d96a1 100644
+index eae6c6bf..3d34d96a 100644
 --- a/src/renderer/opengl/Frame.zig
 +++ b/src/renderer/opengl/Frame.zig
 @@ -91,8 +91,10 @@ pub fn complete(self: *const Self, sync: bool) void {

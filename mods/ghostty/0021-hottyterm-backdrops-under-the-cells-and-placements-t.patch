@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 21/50] hottyterm: backdrops under the cells, and placements
+Subject: [PATCH 21/66] hottyterm: backdrops under the cells, and placements
  that last
 
 This is, in order:
@@ -154,7 +154,7 @@ index 7dda82a5..6738f466 100644
                      &self.api,
                      self.shaders.pipelines.image,
 diff --git a/src/renderer/image.zig b/src/renderer/image.zig
-index 8b21eb06..621d92b1 100644
+index 49a6fcc9..a9057267 100644
 --- a/src/renderer/image.zig
 +++ b/src/renderer/image.zig
 @@ -9,6 +9,7 @@ const Renderer = @import("../renderer.zig").Renderer;
@@ -359,7 +359,7 @@ index 8b21eb06..621d92b1 100644
              }) catch |err| {
                  log.warn("error preparing kitty placement err={}", .{err});
              };
-@@ -573,6 +667,9 @@ pub const Placement = struct {
+@@ -552,6 +646,9 @@ pub const Placement = struct {
      source_y: u32,
      source_width: u32,
      source_height: u32,
@@ -369,7 +369,7 @@ index 8b21eb06..621d92b1 100644
  };
  
  /// Image identifier used to store and lookup images.
-@@ -1611,3 +1708,86 @@ test "kitty renderer prepares only the rectangles a frame edit changed" {
+@@ -1654,3 +1751,86 @@ test "kitty renderer prepares only the rectangles a frame edit changed" {
      entry.image.update.free(alloc);
      _ = state.images.remove(id);
  }
@@ -1083,10 +1083,10 @@ index 493acc5b..865c9a1f 100644
 +    try t.expectEqual(pin, storage.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }).?.location.pin);
 +}
 diff --git a/src/termio/stream_handler.zig b/src/termio/stream_handler.zig
-index 88dadd93..19c1c625 100644
+index ae5436d7..6c4e4bb2 100644
 --- a/src/termio/stream_handler.zig
 +++ b/src/termio/stream_handler.zig
-@@ -529,7 +529,7 @@ pub const StreamHandler = struct {
+@@ -528,7 +528,7 @@ pub const StreamHandler = struct {
          switch (result) {
              .unknown => return,
              .kitty => |*kitty_cmd| {

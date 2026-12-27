@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 21:06:27 +0100
-Subject: [PATCH 52/52] hottyterm: coalesce burst paints on the GTK frame clock
+Subject: [PATCH 52/66] hottyterm: coalesce burst paints on the GTK frame clock
 
 Apply each delta and briefly wait for the next pose if two would land in the same refresh. Use the Zig 0.17 condition wait that accounts for signals racing with timeout. Two added lines in upstream files.
 ---
@@ -12,7 +12,7 @@ Apply each delta and briefly wait for the next pose if two would land in the sam
  4 files changed, 226 insertions(+), 6 deletions(-)
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 3f8b350d..69025848 100644
+index 55abecd7..832e8fe5 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -269,6 +269,7 @@ pub const RenderSurface = extern struct {
@@ -24,10 +24,10 @@ index 3f8b350d..69025848 100644
          defer priv.layer_presenter.endCells();
          const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
 diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
-index ccb00988..895d317f 100644
+index 1d874661..8c7c20ee 100644
 --- a/src/termio/Termio.zig
 +++ b/src/termio/Termio.zig
-@@ -757,7 +757,7 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
+@@ -756,7 +756,7 @@ fn processOutputLocked(self: *Termio, buf: []const u8) void {
      }
  
      // hottyterm: surfaces render once per batch of output.

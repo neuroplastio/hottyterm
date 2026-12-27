@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 21 Dec 2026 09:46:30 +0100
-Subject: [PATCH 58/59] hottyterm: composite views and native cells on Metal
+Subject: [PATCH 58/66] hottyterm: composite views and native cells on Metal
 
 Attach before the first PTY query. Keep source buffers until the replacement tree is ready, and blit one frozen grid per move. Change two existing hook lines in upstream Metal.zig and add one hook in Surface.zig. All other code lives in Hotty files.
 ---
@@ -13,7 +13,7 @@ Attach before the first PTY query. Keep source buffers until the replacement tre
  5 files changed, 340 insertions(+), 13 deletions(-)
 
 diff --git a/src/Surface.zig b/src/Surface.zig
-index cea65255..098bc70f 100644
+index c0c8d4ca..d98133b2 100644
 --- a/src/Surface.zig
 +++ b/src/Surface.zig
 @@ -653,6 +653,8 @@ pub fn init(

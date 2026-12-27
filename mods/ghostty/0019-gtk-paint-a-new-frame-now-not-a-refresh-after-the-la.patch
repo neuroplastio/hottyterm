@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 30 Nov 2026 01:09:47 +0100
-Subject: [PATCH 19/50] gtk: paint a new frame now, not a refresh after the
+Subject: [PATCH 19/66] gtk: paint a new frame now, not a refresh after the
  last input
 
 GTK handles every input event in a frame clock cycle of its own
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 21 insertions(+), 1 deletion(-)
 
 diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
-index 879e5fe7..1146bbf8 100644
+index e90e9bc8..bc98454a 100644
 --- a/src/apprt/gtk/class/render_surface.zig
 +++ b/src/apprt/gtk/class/render_surface.zig
 @@ -275,6 +275,26 @@ pub const RenderSurface = extern struct {
