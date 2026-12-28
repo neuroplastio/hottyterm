@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 07:09:52 +0100
+Subject: [PATCH 67/67] hottyterm: a surface that a scroll cut keeps its cut
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A surface's placement is a kitty placement (SPEC §5.4), and the terminal
+cuts one that a scroll takes partly out of what scrolls: at a margin of
+a scroll region, and at the top of a screen with no scrollback. The
+placement then has fewer rows and shows the image from further down, or
+not to its end.
+
+hottyterm kept the surface's rectangle as it was placed. So:
+
+- the pointer was mapped as if the whole surface were still there: on a
+  surface cut by one row at the top, every press and hover landed one
+  row above what was seen, and the rows under the cut surface still
+  counted as the surface's;
+- a frame of a new cell size wrote the placement's source rectangle
+  anew from the whole window, and the cut rows were back, over cells
+  that are not the surface's.
+
+A placed surface now knows how many rows the terminal has cut at its top
+and at its bottom, read from the placement itself after each batch of
+output: the rows that are left, and the image row it starts at. What is
+seen and where the pointer is come from the rows that are left, and a
+frame of a new cell size keeps the same cut. A surface shown again is
+whole again.
+
+Once its last row is cut the terminal takes the placement, and the
+surface is unplaced with its image kept, as before.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 195 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 190 insertions(+), 5 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 7bc781b6..3bf87c78 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1234,6 +1234,17 @@ const Placed = struct {
+     /// As the host last heard (`see`): in the terminal's view, in a window
+     /// that shows.
+     seen: bool = true,
++    /// Rows of the window that the terminal took from the placement, at
++    /// its top and at its end (`recut`). A scroll that moves a placement
++    /// past a margin of its region, or off the top of a screen with no
++    /// scrollback, cuts it there, as kitty does (SPEC §5.4): what is left
++    /// stays shown, and the surface keeps its size.
++    cut_top: u16 = 0,
++    cut_bottom: u16 = 0,
++    /// The height of a cell in the placement's source rectangle, as it was
++    /// last given one (`display`, `rewindow`): what tells the rows of a cut
++    /// from its pixels. 0 before that.
++    row_px: u32 = 0,
+ };
+ 
+ pub const Hotty = struct {
+@@ -2202,6 +2213,9 @@ pub const Hotty = struct {
+         };
+         if (!self.exec(t, &cmd)) return false;
+         e.win = p.win;
++        e.cut_top = 0;
++        e.cut_bottom = 0;
++        e.row_px = self.cell_h;
+         e.z = p.z;
+         e.created = p.created;
+         e.backdrop = p.backdrop;
+@@ -2227,7 +2241,13 @@ pub const Hotty = struct {
+                 .image_id = p.image_id,
+                 .placement_id = .{ .tag = .external, .id = 1 },
+             }) orelse continue;
+-            const r = self.source(p.win);
++            // What the terminal cut of it stays cut: the rows that are left
++            // show the same rows of the surface.
++            recut(t, p);
++            p.row_px = self.cell_h;
++            var r = self.source(p.win);
++            r.y += @as(u32, p.cut_top) * self.cell_h;
++            r.h -= (@as(u32, p.cut_top) + p.cut_bottom) * self.cell_h;
+             if (placement.source_x == r.x and placement.source_y == r.y and
+                 placement.source_width == r.w and placement.source_height == r.h) continue;
+             placement.source_x = r.x;
+@@ -2240,6 +2260,25 @@ pub const Hotty = struct {
+         }
+     }
+ 
++    /// Counts what the terminal cut from `p`'s placement since it was last
++    /// looked at (`Placed.cut_top`). The placement has the rows that are
++    /// left, and its source rectangle starts where they do.
++    fn recut(t: *terminal.Terminal, p: *Placed) void {
++        if (p.hidden or p.row_px == 0) return;
++        const screen = t.screens.get(p.screen) orelse return;
++        const placement = screen.kitty_images.placements.get(.{
++            .image_id = p.image_id,
++            .placement_id = .{ .tag = .external, .id = 1 },
++        }) orelse return;
++        if (placement.rows == 0 or placement.rows >= p.win.h) return;
++        const cut: u16 = p.win.h - @as(u16, @intCast(placement.rows));
++        if (cut == p.cut_top + p.cut_bottom) return;
++        const first = (placement.source_y + p.row_px / 2) / p.row_px;
++        const top = std.math.clamp(first -| p.win.y, @min(p.cut_top, cut), cut);
++        p.cut_top = @intCast(top);
++        p.cut_bottom = cut - p.cut_top;
++    }
++
+     /// The kitty display of `p`'s window of image `id`, at the cursor: the
+     /// window is the image's source rectangle, over the window's cells,
+     /// stacked by the placement's z and the surface's creation.
+@@ -2694,7 +2733,9 @@ pub const Hotty = struct {
+         const top = pages.pointFromPin(.screen, pages.getTopLeft(.viewport)) orelse return true;
+         const y: usize = here.screen.y;
+         const y0: usize = top.screen.y;
+-        return y < y0 + pages.rows and y + p.win.h > y0;
++        var q = p;
++        recut(t, &q);
++        return y < y0 + pages.rows and y + (q.win.h - q.cut_top - q.cut_bottom) > y0;
+     }
+ 
+     /// On the renderer's thread, with the lock held, for each frame: when
+@@ -2865,7 +2906,10 @@ pub const Hotty = struct {
+         var it = self.placed.iterator();
+         while (it.next()) |e| {
+             const f = fate(t, e.value_ptr.*);
+-            if (f == .stays) continue;
++            if (f == .stays) {
++                recut(t, e.value_ptr);
++                continue;
++            }
+             gone[n] = .{ .name = e.key_ptr.*, .fate = f };
+             n += 1;
+             if (n == gone.len) break;
+@@ -3798,6 +3842,7 @@ pub const Hotty = struct {
+             .backdrop = p.backdrop,
+             .screen = t.screens.active_key,
+             .seen = seen,
++            .row_px = self.cell_h,
+         };
+         try self.placed.put(self.alloc, owned, entry);
+         keepImage(t, entry);
+@@ -3824,13 +3869,17 @@ pub const Hotty = struct {
+             else => return null,
+         };
+         const vp = screen.pages.pointFromPin(.viewport, pin.*) orelse return null;
++        // What the terminal cut of the placement is not on the screen: the
++        // placement is at the first row that is left.
++        var q = p;
++        recut(t, &q);
+         return .{
+             .x0 = @floatFromInt(@as(u32, vp.viewport.x) * self.cell_w),
+             .y0 = @floatFromInt(@as(u32, vp.viewport.y) * self.cell_h),
+             .w = @floatFromInt(@as(u32, p.win.w) * self.cell_w),
+-            .h = @floatFromInt(@as(u32, p.win.h) * self.cell_h),
++            .h = @floatFromInt(@as(u32, p.win.h - q.cut_top - q.cut_bottom) * self.cell_h),
+             .dx = @floatFromInt(@as(u32, p.win.x) * self.cell_w),
+-            .dy = @floatFromInt(@as(u32, p.win.y) * self.cell_h),
++            .dy = @floatFromInt(@as(u32, p.win.y + q.cut_top) * self.cell_h),
+         };
+     }
+ 
+@@ -7300,6 +7349,142 @@ test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
+     }
+ }
+ 
++/// A surface of 2 by 4 cells at a cell of 4 by 4 pixels, shown at (1, 2)
++/// of a terminal of 6 by 8, for the tests of a placement a scroll cuts.
++const CutCase = struct {
++    fn start(term: *terminal.Terminal, hs: *Hotty, alloc: Allocator) !void {
++        const t = std.testing;
++        term.width_px = 6 * 4;
++        term.height_px = 8 * 4;
++        const s = term.screens.active;
++        const px = try alloc.alloc(u8, 8 * 16 * 4);
++        @memset(px, 255);
++        try s.kitty_images.addImage(t.io, alloc, s, .{ .id = id_base, .width = 8, .height = 16, .format = .rgba, .data = .{ .complete = px } });
++        const win: Window = .{ .x = 0, .y = 0, .w = 2, .h = 4 };
++        try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 2, .rows = 4, .win = win, .z = 1, .created = 0, .screen = term.screens.active_key, .hidden = true });
++        const place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 2, .rows = 4, .win = win, .z = 1, .created = 0, .move_cursor = false };
++        defer alloc.free(place.surface);
++        term.setCursorPos(3, 2);
++        try t.expect(hs.show(term, place));
++    }
++
++    /// The placement's rows on the screen: its first, and how many.
++    fn rows(term: *terminal.Terminal) ?[2]u32 {
++        const s = term.screens.active;
++        const p = s.kitty_images.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }) orelse return null;
++        const at = s.pages.pointFromPin(.active, p.location.pin.*) orelse return null;
++        return .{ at.coord().y, p.rows };
++    }
++
++    /// The surface's pixel row under the middle of screen row `y`, at a
++    /// cell `cell` pixels tall; null where the surface is not.
++    fn under(term: *terminal.Terminal, hs: *Hotty, y: u32, cell: u32) ?f32 {
++        const placed = hs.placed.get("s") orelse return null;
++        const b = hs.onScreen(term, placed) orelse return null;
++        const py: f64 = @floatFromInt(y * cell + cell / 2);
++        if (py < b.y0 or py >= b.y0 + b.h) return null;
++        return (hs.at(term, "s", 6, py) orelse return null).y;
++    }
++
++    /// The cell is `cell` pixels now, and the surface's frame came at it.
++    fn zoom(term: *terminal.Terminal, hs: *Hotty, alloc: Allocator, cell: u32) !void {
++        hs.cell_w = cell;
++        hs.cell_h = cell;
++        term.width_px = 6 * cell;
++        term.height_px = 8 * cell;
++        const s = term.screens.active;
++        const px = try alloc.alloc(u8, 2 * cell * 4 * cell * 4);
++        @memset(px, 255);
++        errdefer alloc.free(px);
++        try Hotty.replaceImage(alloc, &s.kitty_images, s.kitty_images.images.getPtr(id_base).?, 2 * cell, 4 * cell, px);
++        hs.rewindow(term);
++    }
++
++    /// The image's rows the placement shows, in pixels: the first, and how
++    /// many.
++    fn source(term: *terminal.Terminal) ?[2]u32 {
++        const p = term.screens.active.kitty_images.placements.get(.{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } }) orelse return null;
++        return .{ p.source_y, p.source_height };
++    }
++};
++
++test "Hotty: a surface that a scroll in a region cut has the pointer on what is seen, and keeps the cut at a new cell size" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    var term = try terminal.Terminal.init(t.io, alloc, .{ .cols = 6, .rows = 8 });
++    defer term.deinit(alloc);
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    try CutCase.start(&term, &hs, alloc);
++    try t.expectEqual([2]u32{ 2, 4 }, CutCase.rows(&term).?);
++    try t.expectEqual(@as(?f32, 2), CutCase.under(&term, &hs, 2, 4));
++    try t.expectEqual(@as(?f32, 14), CutCase.under(&term, &hs, 5, 4));
++
++    // The region is the screen from the surface's first row down. A line
++    // feed at its end scrolls it: the surface's first row is off, and the
++    // terminal cuts the placement to the three that are left (SPEC §5.4:
++    // as a kitty placement).
++    term.setTopAndBottomMargin(3, 8);
++    term.setCursorPos(8, 1);
++    try term.index();
++    try t.expectEqual([2]u32{ 2, 3 }, CutCase.rows(&term).?);
++    try t.expectEqual([2]u32{ 4, 12 }, CutCase.source(&term).?);
++    // The first row seen is the document's second, and the row under the
++    // three is not the surface's.
++    try t.expectEqual(@as(?f32, 6), CutCase.under(&term, &hs, 2, 4));
++    try t.expectEqual(@as(?f32, 14), CutCase.under(&term, &hs, 4, 4));
++    try t.expectEqual(@as(?f32, null), CutCase.under(&term, &hs, 5, 4));
++    try t.expect(Hotty.inView(&term, hs.placed.get("s").?));
++
++    // A cell twice the size: the same three rows of the new frame, over
++    // the same three rows of the screen.
++    try CutCase.zoom(&term, &hs, alloc, 8);
++    try t.expectEqual([2]u32{ 2, 3 }, CutCase.rows(&term).?);
++    try t.expectEqual([2]u32{ 8, 24 }, CutCase.source(&term).?);
++    try t.expectEqual(@as(?f32, 12), CutCase.under(&term, &hs, 2, 8));
++    try t.expectEqual(@as(?f32, null), CutCase.under(&term, &hs, 5, 8));
++
++    // Scrolled back down by four, its last row is past the region's end:
++    // cut there too, and what was cut at the top stays cut.
++    term.scrollDown(4);
++    try t.expectEqual([2]u32{ 6, 2 }, CutCase.rows(&term).?);
++    try t.expectEqual(@as(?f32, 12), CutCase.under(&term, &hs, 6, 8));
++    try t.expectEqual(@as(?f32, 20), CutCase.under(&term, &hs, 7, 8));
++    try CutCase.zoom(&term, &hs, alloc, 4);
++    try t.expectEqual([2]u32{ 6, 2 }, CutCase.rows(&term).?);
++    try t.expectEqual([2]u32{ 4, 8 }, CutCase.source(&term).?);
++    try t.expectEqual(@as(?f32, 6), CutCase.under(&term, &hs, 6, 4));
++    try t.expectEqual(@as(?f32, 10), CutCase.under(&term, &hs, 7, 4));
++
++    // With its last row off, the terminal takes the placement: the surface
++    // is unplaced, its image kept (`prune` hides it).
++    try term.scrollUp(6);
++    try t.expectEqual(@as(?[2]u32, null), CutCase.rows(&term));
++    try t.expectEqual(Hotty.Fate.unplaced, Hotty.fate(&term, hs.placed.get("s").?));
++}
++
++test "Hotty: a surface that the alternate screen scrolled partly off is cut the same way" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    var term = try terminal.Terminal.init(t.io, alloc, .{ .cols = 6, .rows = 8 });
++    defer term.deinit(alloc);
++    _ = try term.switchScreen(.alternate);
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    try CutCase.start(&term, &hs, alloc);
++    // No scrollback there: three lines up, and the surface's first row is
++    // gone for good.
++    try term.scrollUp(3);
++    try t.expectEqual([2]u32{ 0, 3 }, CutCase.rows(&term).?);
++    try t.expectEqual(@as(?f32, 6), CutCase.under(&term, &hs, 0, 4));
++    try t.expectEqual(@as(?f32, null), CutCase.under(&term, &hs, 3, 4));
++    try CutCase.zoom(&term, &hs, alloc, 8);
++    try t.expectEqual([2]u32{ 8, 24 }, CutCase.source(&term).?);
++    try t.expectEqual(@as(?f32, 12), CutCase.under(&term, &hs, 0, 8));
++    try term.scrollUp(3);
++    try t.expectEqual(Hotty.Fate.unplaced, Hotty.fate(&term, hs.placed.get("s").?));
++}
++
+ test "Hotty.layersChanged: an image edited after it is drawn again" {
+     const t = std.testing;
+     const alloc = t.allocator;
