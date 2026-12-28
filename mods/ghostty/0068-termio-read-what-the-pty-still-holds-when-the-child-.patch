@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 09:17:55 +0100
+Subject: [PATCH 68/68] termio: read what the pty still holds when the child
+ hangs up
+
+The gather stage reads the pty until it is dry and then waits in poll.
+When poll returned with a hangup, the stage returned at once, also when
+the same result said there was data to read. A child that writes and
+exits while the stage sits in poll gives both at once, and everything it
+wrote since the stage's last read was dropped: the pty held the bytes
+and nobody read them. A short-lived command's last output, or all of
+it, could be lost this way, more often on a loaded machine.
+
+Now a hangup that comes with data only marks the stream as hung up. The
+stage goes back to reading and stops when the pty is dry, whatever dry
+looks like: an error, a read of zero bytes, or EAGAIN. It never polls
+again once the hangup is seen, since a hung up fd reports HUP forever
+(and on macOS may keep reporting IN while reads return zero). What is
+left can be more than one buffer; a full buffer keeps the stage reading
+as before. A quit signal has its precedence as before, and a hangup
+with no data ends the stage as before.
+
+The tests run the gather stage on a pipe. To have the last write and
+the hangup land between the stage's dry read and its poll, they hold
+the pipeline's mutex, which the stage needs to publish the batch it
+read before that.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/Exec.zig | 251 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 245 insertions(+), 6 deletions(-)
+
+diff --git a/src/termio/Exec.zig b/src/termio/Exec.zig
+index 31464c6b..7f7cd459 100644
+--- a/src/termio/Exec.zig
++++ b/src/termio/Exec.zig
+@@ -1559,6 +1559,14 @@ pub const ReadThread = struct {
+             .{ .fd = pipeline.idle_read_fd, .events = posix.POLL.IN, .revents = undefined },
+         };
+ 
++        // Set once the outer poll reported a hangup together with
++        // data. The pty still holds what the child wrote before it
++        // exited, so we read until it runs dry and then stop. We must
++        // never poll again once this is set: a hung up fd reports HUP
++        // forever, and on macOS it may keep reporting IN as well while
++        // reads return zero.
++        var hung = false;
++
+         while (true) {
+             // Claim the next free buffer. This blocks only when the
+             // parse stage is a full ring behind, which is exactly when
+@@ -1589,6 +1597,13 @@ pub const ReadThread = struct {
+                     buf[total..],
+                 ) catch |err| switch (err) {
+                     error.WouldBlock => {
++                        // Dry after a hangup: nobody is left to write
++                        // more, so deliver what we have and stop.
++                        if (hung) {
++                            fatal = true;
++                            break :gather;
++                        }
++
+                         // Anything below the threshold is interactive.
+                         if (total < bridge_threshold) break :gather;
+ 
+@@ -1695,8 +1710,11 @@ pub const ReadThread = struct {
+ 
+                 // This happens on macOS instead of WouldBlock when the
+                 // child process dies. Deliver what we have and let the
+-                // outer poll detect HUP.
+-                if (n == 0) break :gather;
++                // outer poll detect HUP, or stop if it already did.
++                if (n == 0) {
++                    if (hung) fatal = true;
++                    break :gather;
++                }
+                 hotty.trace.instantN("term.pty.read", n);
+ 
+                 total += n;
+@@ -1719,8 +1737,11 @@ pub const ReadThread = struct {
+             if (fatal) return;
+ 
+             // A full buffer means the stream is still hot, so go
+-            // claim the next buffer without an intervening poll.
++            // claim the next buffer without an intervening poll. After
++            // a hangup this is also the only way around the loop: the
++            // gather above ends with a full buffer or with fatal set.
+             if (total == buffer_capacity) continue;
++            assert(!hung);
+ 
+             // Wait for data. The idle fd is sliced off: the parse
+             // stage only writes to it while we're bridging.
+@@ -1736,10 +1757,16 @@ pub const ReadThread = struct {
+             }
+ 
+             // If our pty fd is closed, then we're also done with our
+-            // read thread.
++            // read thread, but only once we've read what it still
++            // holds. A child that writes and exits while we sit in
++            // poll gives us HUP and IN at once, and returning here
++            // would drop everything it wrote since our last read.
+             if (pollfds[0].revents & posix.POLL.HUP != 0) {
+-                log.info("pty fd closed, read thread exiting", .{});
+-                return;
++                if (pollfds[0].revents & posix.POLL.IN == 0) {
++                    log.info("pty fd closed, read thread exiting", .{});
++                    return;
++                }
++                hung = true;
+             }
+         }
+     }
+@@ -2399,3 +2426,215 @@ test "init frees the env when it fails" {
+         try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+     }
+ }
++
++/// The parse stage's side of a pipeline, for the gather stage's tests:
++/// appends the next batch to `out`. Returns false once the gather stage
++/// said the stream is over and the ring is drained.
++fn testTakeBatch(
++    pipeline: *ReadThread.Pipeline,
++    alloc: Allocator,
++    out: *std.ArrayList(u8),
++) !bool {
++    const io = global.io();
++    {
++        pipeline.mutex.lockUncancelable(io);
++        defer pipeline.mutex.unlock(io);
++        while (pipeline.count == 0) {
++            if (pipeline.done) return false;
++            pipeline.batch_ready.waitUncancelable(io, &pipeline.mutex);
++        }
++        const slot = pipeline.tail;
++        try out.appendSlice(alloc, pipeline.bufs[slot][0..pipeline.lens[slot]]);
++        pipeline.tail = (pipeline.tail + 1) % ReadThread.buffer_count;
++        pipeline.count -= 1;
++    }
++    pipeline.slot_free.signal(io);
++    return true;
++}
++
++/// A pipe for the gather stage's tests: the read end is non-blocking as
++/// the gather stage requires, the write end blocks.
++fn testPipe() ![2]posix.fd_t {
++    const fds = try compat_fd.pipe2(.{ .CLOEXEC = true });
++    errdefer for (fds) |fd| compat_fd.close(fd);
++    try std.testing.expect(ReadThread.setNonblock(fds[0]));
++    return fds;
++}
++
++fn testWriteAll(fd: posix.fd_t, data: []const u8) !void {
++    var rest = data;
++    while (rest.len > 0) {
++        const rc = posix.system.write(fd, rest.ptr, rest.len);
++        switch (posix.errno(rc)) {
++            .SUCCESS => rest = rest[@intCast(rc)..],
++            .INTR => {},
++            else => return error.WriteFailed,
++        }
++    }
++}
++
++/// Runs the gather stage on a pipe and has `last` and the hangup arrive
++/// where a short-lived child's last output can: after the gather stage
++/// read the pty dry and before it polls. Returns everything the gather
++/// stage delivered, which the caller owns.
++///
++/// The gather stage has no blocking point of its own between that read
++/// and the poll, but it publishes the batch it has read in between, and
++/// that takes the pipeline's mutex. So we hold the mutex until the pty
++/// is empty and nothing is published, which is when the gather stage
++/// has read the first write and can't get any further than the mutex.
++fn testGatherHangup(
++    alloc: Allocator,
++    last: []const u8,
++    pipe_size: ?usize,
++) ![]u8 {
++    const io = global.io();
++    const first = "first";
++
++    // The gather stage can publish before we get the mutex. Then the
++    // attempt shows nothing and we make another.
++    for (0..1000) |_| {
++        const pty = try testPipe();
++        defer compat_fd.close(pty[0]);
++        var pty_writer: ?posix.fd_t = pty[1];
++        defer if (pty_writer) |fd| compat_fd.close(fd);
++        const quit = try compat_fd.pipe2(.{ .CLOEXEC = true });
++        defer for (quit) |fd| compat_fd.close(fd);
++
++        if (pipe_size) |size| {
++            if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
++            if (posix.errno(posix.system.fcntl(
++                pty[1],
++                posix.F.SETPIPE_SZ,
++                size,
++            )) != .SUCCESS) return error.SkipZigTest;
++        }
++
++        const pipeline = try alloc.create(ReadThread.Pipeline);
++        defer alloc.destroy(pipeline);
++        pipeline.* = .{};
++
++        var got: std.ArrayList(u8) = .empty;
++        errdefer got.deinit(alloc);
++
++        try testWriteAll(pty[1], first);
++        const thread = try std.Thread.spawn(
++            .{},
++            ReadThread.gatherMainPosix,
++            .{ pty[0], quit[0], pipeline },
++        );
++        var joined = false;
++        defer if (!joined) {
++            // Only on an error: let the gather stage end.
++            if (pty_writer) |fd| compat_fd.close(fd);
++            pty_writer = null;
++            thread.join();
++        };
++
++        const held = held: while (true) {
++            pipeline.mutex.lockUncancelable(io);
++            if (pipeline.count > 0) {
++                pipeline.mutex.unlock(io);
++                break :held false;
++            }
++            var pollfds: [1]posix.pollfd = .{
++                .{ .fd = pty[0], .events = posix.POLL.IN, .revents = undefined },
++            };
++            const ready = posix.poll(&pollfds, 0) catch 1;
++            if (ready == 0) break :held true;
++            pipeline.mutex.unlock(io);
++        };
++
++        if (held) {
++            // The gather stage has one more read to make, the one
++            // that finds the pty dry, before it waits for the mutex.
++            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
++
++            // What a short-lived child does: write and exit.
++            testWriteAll(pty[1], last) catch |err| {
++                pipeline.mutex.unlock(io);
++                return err;
++            };
++            compat_fd.close(pty[1]);
++            pty_writer = null;
++            pipeline.mutex.unlock(io);
++        } else {
++            compat_fd.close(pty[1]);
++            pty_writer = null;
++        }
++
++        while (try testTakeBatch(pipeline, alloc, &got)) {}
++        thread.join();
++        joined = true;
++
++        if (held) return try got.toOwnedSlice(alloc);
++        got.deinit(alloc);
++    }
++
++    return error.SkipZigTest;
++}
++
++test "read thread: output that arrives with the hangup is read" {
++    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
++    const testing = std.testing;
++    const alloc = testing.allocator;
++
++    const got = try testGatherHangup(alloc, ", then the last words", null);
++    defer alloc.free(got);
++    try testing.expectEqualStrings("first, then the last words", got);
++}
++
++test "read thread: more than a buffer is read after a hangup" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++
++    // A pipe only holds more than one of our buffers where its size
++    // can be raised, and the helper skips the test elsewhere.
++    const len = ReadThread.buffer_capacity * 3 + 4321;
++    const data = try alloc.alloc(u8, len);
++    defer alloc.free(data);
++    for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 9));
++
++    const got = try testGatherHangup(alloc, data, ReadThread.buffer_capacity * 4);
++    defer alloc.free(got);
++    try testing.expectEqual(len + 5, got.len);
++    try testing.expectEqualStrings("first", got[0..5]);
++    try testing.expect(std.mem.eql(u8, data, got[5..]));
++}
++
++test "read thread: a hangup with nothing to read ends it" {
++    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
++    const testing = std.testing;
++    const alloc = testing.allocator;
++
++    const pty = try testPipe();
++    defer compat_fd.close(pty[0]);
++    var pty_writer: ?posix.fd_t = pty[1];
++    defer if (pty_writer) |fd| compat_fd.close(fd);
++    const quit = try compat_fd.pipe2(.{ .CLOEXEC = true });
++    defer for (quit) |fd| compat_fd.close(fd);
++
++    const pipeline = try alloc.create(ReadThread.Pipeline);
++    defer alloc.destroy(pipeline);
++    pipeline.* = .{};
++
++    var got: std.ArrayList(u8) = .empty;
++    defer got.deinit(alloc);
++
++    try testWriteAll(pty[1], "first");
++    const thread = try std.Thread.spawn(
++        .{},
++        ReadThread.gatherMainPosix,
++        .{ pty[0], quit[0], pipeline },
++    );
++    errdefer thread.join();
++    try testing.expect(try testTakeBatch(pipeline, alloc, &got));
++
++    compat_fd.close(pty[1]);
++    pty_writer = null;
++
++    // If the gather stage didn't stop, this would wait forever.
++    try testing.expect(!try testTakeBatch(pipeline, alloc, &got));
++    thread.join();
++    try testing.expectEqualStrings("first", got.items);
++}

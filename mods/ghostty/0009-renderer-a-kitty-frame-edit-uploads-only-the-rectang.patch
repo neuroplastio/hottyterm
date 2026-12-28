@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 27 Dec 2026 22:13:45 +0100
-Subject: [PATCH 09/67] renderer: a kitty frame edit uploads only the rectangle
+Subject: [PATCH 09/68] renderer: a kitty frame edit uploads only the rectangle
  it changed
 
 A frame edit of the displayed frame (a=f with r) composes a rectangle

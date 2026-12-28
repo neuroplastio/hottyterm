@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 21:35:24 +0100
-Subject: [PATCH 54/67] hottyterm: consume merged scroll stops on GTK
+Subject: [PATCH 54/68] hottyterm: consume merged scroll stops on GTK
 
 Deliver final movement taken by a Hotty surface once. No added lines in upstream files.
 ---

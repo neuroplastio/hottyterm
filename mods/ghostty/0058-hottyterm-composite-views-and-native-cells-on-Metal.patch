@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 21 Dec 2026 09:46:30 +0100
-Subject: [PATCH 58/67] hottyterm: composite views and native cells on Metal
+Subject: [PATCH 58/68] hottyterm: composite views and native cells on Metal
 
 Attach before the first PTY query. Keep source buffers until the replacement tree is ready, and blit one frozen grid per move. Change two existing hook lines in upstream Metal.zig and add one hook in Surface.zig. All other code lives in Hotty files.
 ---
