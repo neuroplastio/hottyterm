@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 04:51:59 +0100
+Subject: [PATCH 69/69] hottyterm: the end of a scroll's momentum is told to
+ the host
+
+After a fling on a trackpad AppKit sends momentum, and then says that
+it ended or was cancelled, in an event without deltas. That event went
+to the host as one more step of the momentum. A stage's camera coasts
+while the momentum runs (SPEC 9.12), and the program is told when it
+comes to rest, so the host has to hear the end: hotty-blitz takes it
+as a scroll phase of its own, HOTTY_SCROLL_MOMENTUM_END.
+
+appKitPhase gives `momentum_end` for the momentum phase's ended and
+cancelled bits, and scrollOf does for the same two where only
+Ghostty's scroll mods say so. It is no part of a stream of scrolls
+that waits out a paint: it goes to the host after what waits.
+
+GTK sends no momentum, so nothing changes there: a scroll's stop is
+its end. What a lost focus does to a camera that is held needs nothing
+here either, since Surface.focusCallback already tells the host
+(hotty_host_cancel_cells_input), which now ends that input cut.
+
+All of it is in src/termio/hotty.zig; no line is added to a file of
+upstream's.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 3bf87c78..f57486a5 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -828,7 +828,7 @@ pub threadlocal var trail_len: usize = 0;
+ 
+ /// hotty_scroll.unit and .phase.
+ pub const ScrollUnit = enum(u32) { pixels = 0, lines = 1, pages = 2 };
+-pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4 };
++pub const ScrollPhase = enum(u32) { none = 0, begin = 1, update = 2, end = 3, momentum = 4, momentum_end = 5 };
+ 
+ /// The pointers of the device the terminal draws on (SPEC §8, HOST.md
+ /// §4.2), for the media features `pointer`, `any-pointer`, `hover` and
+@@ -4220,6 +4220,8 @@ pub const Hotty = struct {
+             .none => a.phase == .none,
+             .update, .end => a.phase == .begin or a.phase == .update,
+             .momentum => a.phase == .momentum,
++            // The momentum's end is told on its own, after what waits.
++            .momentum_end => false,
+         };
+     }
+ 
+@@ -5985,6 +5987,7 @@ fn scrollOf(hs: *Hotty, m: anytype, xoff: f64, yoff: f64, scroll_mods: input.Scr
+         .precise = true,
+         .phase = switch (scroll_mods.momentum) {
+             .began, .changed, .stationary => .momentum,
++            .ended, .cancelled => .momentum_end,
+             else => .none,
+         },
+         .mods = mods,
+@@ -6049,7 +6052,8 @@ pub fn appKitPen(s: *Surface, near: bool) void {
+ /// AppKit's phases of the scroll it hands Surface.scrollCallback next, as
+ /// NSEventPhase bits (began 1, stationary 2, changed 4, ended 8, cancelled
+ /// 16, may begin 32): a trackpad's fingers' `phase`, then the momentum's
+-/// `momentumPhase` after a fling. None for a wheel.
++/// `momentumPhase` after a fling, whose end the host hears as one of its
++/// own (`momentum_end`). None for a wheel.
+ pub fn appKitScrollPhase(s: *Surface, phase: u32, momentum: u32) void {
+     lockState(s, @src());
+     defer s.renderer_state.mutex.unlock(global.io());
+@@ -6129,7 +6133,10 @@ fn appKitPhase(phase: u32, momentum: u32) ?ScrollPhase {
+     if (phase & 1 != 0) return .begin;
+     if (phase & (2 | 4) != 0) return .update;
+     if (phase & (8 | 16) != 0) return .end;
+-    if (momentum & (1 | 2 | 4 | 8 | 16) != 0) return .momentum;
++    // The momentum's end, or its cancel, is no scroll: a stage's camera is
++    // at rest then (SPEC §9.12).
++    if (momentum & (8 | 16) != 0) return .momentum_end;
++    if (momentum & (1 | 2 | 4) != 0) return .momentum;
+     return null;
+ }
+ 
+@@ -6139,6 +6146,8 @@ test appKitPhase {
+     try t.expectEqual(ScrollPhase.update, appKitPhase(4, 0).?);
+     try t.expectEqual(ScrollPhase.end, appKitPhase(8, 0).?);
+     try t.expectEqual(ScrollPhase.momentum, appKitPhase(0, 4).?);
++    try t.expectEqual(ScrollPhase.momentum_end, appKitPhase(0, 8).?);
++    try t.expectEqual(ScrollPhase.momentum_end, appKitPhase(0, 16).?);
+     // A wheel's notch, and fingers resting before they move.
+     try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(0, 0));
+     try t.expectEqual(@as(?ScrollPhase, null), appKitPhase(32, 0));
+@@ -6406,6 +6415,9 @@ test "a wheel held while painting is only its own stream's" {
+     momentum.phase = .momentum;
+     try t.expect(!Hotty.sameStream(pad, momentum));
+     try t.expect(Hotty.sameStream(momentum, momentum));
++    var over = momentum;
++    over.phase = .momentum_end;
++    try t.expect(!Hotty.sameStream(momentum, over));
+     var keyed = pad;
+     keyed.mods = 8;
+     try t.expect(!Hotty.sameStream(pad, keyed));
