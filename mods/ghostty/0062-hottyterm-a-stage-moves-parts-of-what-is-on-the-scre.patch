@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Thu, 24 Dec 2026 01:16:10 +0100
-Subject: [PATCH 62/69] hottyterm: a stage moves parts of what is on the screen
+Subject: [PATCH 62/71] hottyterm: a stage moves parts of what is on the screen
 
 A view of a motion stage can show a part of the terminal's cells or of a
 placed surface, and several can. While a move runs, one view may show the

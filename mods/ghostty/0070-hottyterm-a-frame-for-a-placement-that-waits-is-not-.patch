@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 05:42:05 +0100
+Subject: [PATCH 70/71] hottyterm: a frame for a placement that waits is not
+ the old layer's
+
+A surface placed again at another size has no image of that size, so
+the terminal asks for its frame and paints at once. That paint runs off
+the terminal's lock and hands each frame to the apprt's layers as it
+comes, before the frames are carried out under the lock. Only there is
+it found that the frame belongs to the placement that waits for it,
+which gets a new image. So the surface's layer, which shows it where it
+was placed before, had taken the frame already when the terminal had no
+newer cells to show than those on the screen, and the apprt showed the
+new pixels in the old rectangle, cut to the old size, beside the old
+cells, until the terminal's next frame: a document beside a moving
+edge lost its last column for a frame at the first step of a drag.
+
+The paint now knows the placements it was asked for, and a frame for
+one that waits goes to that placement only. The old layer is let go at
+the sync after the paint and stays for the frames of the terminal that
+have it, as before. The paint under the lock (`render`) looked for the
+placement first already.
+
+The test was written first and seen failing without the change (the
+layer took the frame).
+
+All of it is in src/termio/hotty.zig; no line is added to a file of
+upstream's.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 84 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index f57486a5..ef68e218 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -3160,7 +3160,13 @@ pub const Hotty = struct {
+         const mutex = self.streamHandler().renderer_state.mutex;
+         hotty_host_set_updating(h, t.modes.get(.synchronized_output));
+         self.playLoops(h);
+-        var paint: Paint = .{ .alloc = self.alloc, .sink = self.sinkNow() };
++        // The list stays as it is while the lock is let go. Placements
++        // come into it only in a call into the host (`onPlace`), and every
++        // such call but this paint's waits for the paint (`hostReady`);
++        // what this paint asks for, it collects (`Paint.effects`). They
++        // go out of it only in `apply`, after the call that brought them,
++        // and in `deinit`, after the paint thread has ended.
++        var paint: Paint = .{ .alloc = self.alloc, .sink = self.sinkNow(), .placing = self.places.items };
+         defer paint.deinit();
+         const menu = self.menu_place != null;
+         // The renderer waits for this paint, as it waited for the lock,
+@@ -3223,6 +3229,9 @@ pub const Hotty = struct {
+         /// The apprt's layers, which take frames and loops as they come
+         /// (`onFrame`, `onLoops`).
+         sink: Sink,
++        /// The placements this paint was asked for (`Hotty.places`): one
++        /// that is not shown waits for its surface's frame.
++        placing: []const Place = &.{},
+ 
+         const Frame = struct {
+             cells: ?hotty_layers.CellPose = null,
+@@ -3365,7 +3374,15 @@ pub const Hotty = struct {
+             const self: *Paint = @fieldParentPtr("sink", sink);
+             // A layer's frame needs no image, only its size when that changes.
+             defer sink.cells = null;
+-            if (sink.layers.writeCells(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full, sink.cells, sink.mark)) {
++            // A placement that waits for this frame gets it, whole
++            // (`applyFrame`), and its surface's layer none of it. The layer
++            // shows the surface where it was placed before, and the apprt
++            // would show the frame there, beside the old cells, until the
++            // terminal's frame came. The sync after this paint lets that
++            // layer go, and it stays for the frames that have it.
++            if (!self.waits(std.mem.span(surface)) and
++                sink.layers.writeCells(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, layerRects(rects, nrects), full, sink.cells, sink.mark))
++            {
+                 sink.layered = true;
+                 if (!full) return;
+             }
+@@ -3373,6 +3390,14 @@ pub const Hotty = struct {
+                 log.warn("hotty: surface {s} not updated, out of memory", .{surface});
+         }
+ 
++        /// Whether a placement of `surface` waits for its frame.
++        fn waits(self: *const Paint, surface: []const u8) bool {
++            for (self.placing) |p| {
++                if (!p.shown and std.mem.eql(u8, p.surface, surface)) return true;
++            }
++            return false;
++        }
++
+         fn collect(self: *Paint, surface: []const u8, w: u32, h: u32, frame: []const u8, stride: usize, rects: []const Rect, full: bool) !void {
+             const name = try self.alloc.dupeSentinel(u8, surface, 0);
+             errdefer self.alloc.free(name);
+@@ -7497,6 +7522,61 @@ test "Hotty: a surface that the alternate screen scrolled partly off is cut the
+     try t.expectEqual(Hotty.Fate.unplaced, Hotty.fate(&term, hs.placed.get("s").?));
+ }
+ 
++test "Hotty.Paint: a frame for a placement that waits is not the old layer's" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    var ls: hotty_layers.Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(hotty_layers.Rect) = .empty;
++    defer hotty_layers.Layers.freeRects(&changed);
++    // The surface is a layer of one pixel, where it is placed now.
++    const old: [4]u8 = .{ 10, 20, 30, 255 };
++    ls.beginSync();
++    ls.keep("s", id_base, 1, 1, &old);
++    _ = ls.endSync();
++    const before = ls.take(id_base, 0, &changed).?;
++    const version = before.version;
++    before.buffer.release();
++
++    // It is placed anew, two cells wide, and that placement waits for its
++    // frame.
++    var place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 2, .rows = 1, .win = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .z = 1, .created = 0, .move_cursor = false };
++    defer alloc.free(place.surface);
++    const wide: [8]u8 = @splat(200);
++    const none: [*]const Rect = &[_]Rect{};
++    {
++        var paint: Hotty.Paint = .{ .alloc = alloc, .sink = .{ .layers = &ls }, .placing = &.{place} };
++        defer paint.deinit();
++        // The frame is the placement's, whole, and the layer has none of
++        // it: it shows the surface where it was until the terminal's frame
++        // has the new place. So with a frame of the layer's own size.
++        Hotty.Paint.onFrame(&paint.sink, "s", 2, 1, &wide, 8, none, 0, true);
++        Hotty.Paint.onFrame(&paint.sink, "s", 1, 1, &wide, 4, none, 0, true);
++        try t.expectEqual(2, paint.frames.items.len);
++        try t.expect(paint.frames.items[0].full and paint.frames.items[0].w == 2);
++        try t.expect(!paint.sink.layered);
++        try t.expect(ls.take(id_base, version, &changed) == null);
++        // Nor is it left for the layer to take from its image.
++        ls.beginSync();
++        ls.keep("s", id_base, 2, 1, &wide);
++        try t.expect(!ls.endSync());
++        try t.expect(ls.take(id_base, version, &changed) == null);
++    }
++    // A placement that was shown from the image the terminal has waits for
++    // no frame: the layer takes what comes, as without one.
++    place.shown = true;
++    for ([_][]const Hotty.Place{ &.{place}, &.{} }) |placing| {
++        var paint: Hotty.Paint = .{ .alloc = alloc, .sink = .{ .layers = &ls }, .placing = placing };
++        defer paint.deinit();
++        Hotty.Paint.onFrame(&paint.sink, "s", 1, 1, &wide, 4, none, 0, true);
++        try t.expect(paint.sink.layered);
++        const taken = ls.take(id_base, 0, &changed).?;
++        defer taken.buffer.release();
++        try t.expect(taken.version != version);
++    }
++}
++
+ test "Hotty.layersChanged: an image edited after it is drawn again" {
+     const t = std.testing;
+     const alloc = t.allocator;

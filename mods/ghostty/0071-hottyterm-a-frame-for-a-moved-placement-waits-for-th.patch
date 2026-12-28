@@ -1,0 +1,1412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 05:45:26 +0100
+Subject: [PATCH 71/71] hottyterm: a frame for a moved placement waits for the
+ terminal's frame with it
+
+A program places a surface again at its size and at another cell, and
+changes it in the same update. The image stays, and so does the layer:
+the apprt moves it with the terminal's next frame. But the frame that
+the program's change makes was the layer's at once, and where the layer
+is a subsurface the paint thread commits it there and then, so the new
+picture stood at the old place, beside the old cells, for a frame. In
+a rig that moves and changes a document 30 times, 29 showed so.
+
+The fork now counts the placements that a program moves
+(`placesElsewhere`): a placed, shown surface put at another cell, or
+another window of it, at its size. Not a first placement or one that
+shows a hidden surface again, not one that says where the surface is
+already, not one of another size, which makes a new image and a new
+layer, and not what the terminal's scrolling carries along. The count
+goes with the terminal's cells as the host's mark does: what 0065
+carried as a number is now a value of the store's (`Marks`), with both.
+
+A layer remembers the count its own move got, and while the apprt shows
+a frame of the terminal from before it, its frames wait in the store
+(`Layer.waits`): the apprt is given the pixels it had. One layer's move
+holds no other layer's frames. A newer frame for the same move replaces
+the one that waits, in its pixels; frames for later moves wait behind
+it, two at most, and where a third comes the older goes, so a layer has
+three buffers then, as it may have today. The writer never waits and no
+frame is refused.
+
+When the apprt shows the terminal's frame with the move it tells the
+store (`frameShown`), and what waited for that place goes out there
+and then, for every layer, and is marked as that frame's (`framed`).
+The GTK presenter's subsurface asks for the mark as it is placed and
+commits the pixels in step with GTK's commit, as it does the place.
+The letting out is not left to whoever asks for one layer: GTK's
+presenter of textures asks before the subsurfaces do, and the first
+to ask would have the answer, the pixels then coming one frame of the
+terminal late. A frame written when its place is shown waits behind
+nothing: what waited before it goes with it. A stream of frames is
+committed by the paint thread as it was.
+
+A frame waits a quarter of a second at most (`wait_max`). The paint
+thread sleeps no longer than that while one waits (`waits_until`),
+lets it out and tells the apprt; every paint checks as well. So a
+window that is not shown ends the wait, and the layer waits no more
+for those moves (`waived`), though it does for the next. An update
+that a program keeps open makes nothing wait: no surface is painted
+inside one. Without a paint thread
+nothing waits. A layer that goes meanwhile keeps the picture it
+showed. A layer with a scene is left alone: its poses and cells have
+the host's mark.
+
+An apprt that does not say which frame it shows (`tells_frames`) is
+waited for by nobody. Metal takes from the same store and says what it
+shows through the same call; that side is read, not run.
+
+The store's first seven tests were written beside the code, and six
+fail with `Layers.moved` doing nothing; the seventh says what must not
+change (a scene's pose). A rig showed what they had missed, and four
+more were written before the mending and seen to fail: another asking
+first, nobody asking, a frame behind one that waits, a move after a
+wait that ran out. A fifth is for the time limit. The paint thread's
+sleep has no test of its own; a rig step that moves a surface in a
+window on a workspace that is not shown shows it.
+
+Three stamps for the rig's trace: term.layer.wait, term.layer.framed,
+term.layer.wait.limit.
+
+In files of upstream's no line is added: 12 lines that 0065 added there
+change their type (src/renderer/State.zig 2, generic.zig 7,
+metal/Target.zig 1, apprt/gtk/class/render_surface.zig 2).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/render_surface.zig |   4 +-
+ src/apprt/gtk/hotty_subsurfaces.zig    |  12 +
+ src/renderer/State.zig                 |   4 +-
+ src/renderer/generic.zig               |  14 +-
+ src/renderer/hotty_layers.zig          | 799 ++++++++++++++++++++++++-
+ src/renderer/metal/HottyLayers.zig     |   8 +-
+ src/renderer/metal/Target.zig          |   2 +-
+ src/termio/hotty.zig                   | 143 ++++-
+ 8 files changed, 950 insertions(+), 36 deletions(-)
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index a04a4641..1d6ed77c 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -216,13 +216,13 @@ pub const RenderSurface = extern struct {
+         // currently displaying.
+         defer if (priv.core_surface) |core| core.renderer.frameDrawn();
+         if (priv.core_surface) |core| {
+-            var cells_mark: u64 = 0;
++            var cells_mark: hotty_layers.Marks = .{};
+             if (core.renderer.takeFrameLayers(&priv.geometry_next, &cells_mark)) |frame| {
+                 hotty.trace.instant(if (frame == .dmabuf) "term.snapshot" else "term.snapshot.cpu");
+                 if (self.rebuildTexture(frame)) {
+                     std.mem.swap(std.ArrayListUnmanaged(hotty_layers.Geometry), &priv.geometry, &priv.geometry_next);
+                     const ls = &core.renderer_state.hotty_layers;
+-                    ls.cells_shown.store(cells_mark, .release);
++                    ls.frameShown(cells_mark);
+                     ls.showing(priv.geometry.items);
+                 } else |err| switch (err) {
+                     // GTK can't import our DMABUFs, e.g. due to an
+diff --git a/src/apprt/gtk/hotty_subsurfaces.zig b/src/apprt/gtk/hotty_subsurfaces.zig
+index 44ac931a..d6bd1a28 100644
+--- a/src/apprt/gtk/hotty_subsurfaces.zig
++++ b/src/apprt/gtk/hotty_subsurfaces.zig
+@@ -561,6 +561,9 @@ fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) vo
+     };
+     const x = @divExact(ax0, d) * mi;
+     const y = @divExact(ay0, d) * mi;
++    // Pixels that waited for this frame of the terminal, which has their
++    // surface's new place (`Layers.moved`), went out with it.
++    const framed = self.store.framed(s.image_id, s.version);
+     if (s.state != .shown or !std.meta.eql(layout, s.layout)) {
+         if (!s.synced) {
+             s.subsurface.setSync();
+@@ -576,6 +579,15 @@ fn show(self: *Subsurfaces, s: *Sub, g: Geometry, visible: Box, frame: Frame) vo
+         s.version = 0;
+         s.state = .shown;
+         self.refresh(s);
++    } else if (framed) {
++        // They go out with GTK's commit of the frame, as the place does
++        // (`afterPaint` lets the subsurface go on its own again). Other
++        // new pixels stay the paint thread's to commit, as they come.
++        if (!s.synced) {
++            s.subsurface.setSync();
++            s.synced = true;
++        }
++        self.refresh(s);
+     }
+     if (x != s.x or y != s.y) {
+         s.subsurface.setPosition(x, y);
+diff --git a/src/renderer/State.zig b/src/renderer/State.zig
+index 529bd598..92e5c7c0 100644
+--- a/src/renderer/State.zig
++++ b/src/renderer/State.zig
+@@ -44,8 +44,8 @@ hotty_hold: bool = false,
+ hotty_held: bool = false,
+ 
+ /// hottyterm: `hotty_host_cells_mark` after the last hotty command, so what
+-/// the program wrote before it is in the terminal.
+-hotty_cells_mark: u64 = 0,
++/// the program wrote before it is in the terminal, with the placements moved.
++hotty_cells_mark: @import("hotty_layers.zig").Marks = .{},
+ 
+ /// hottyterm: the hotty surfaces the apprt composites over the frame
+ /// (hotty_layers.zig).
+diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
+index 0f8c7262..f0511464 100644
+--- a/src/renderer/generic.zig
++++ b/src/renderer/generic.zig
+@@ -137,7 +137,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         layer_geometry: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+ 
+         /// hottyterm: `State.hotty_cells_mark` of the cells that are drawn.
+-        cells_mark: u64 = 0,
++        cells_mark: hotty_layers.Marks = .{},
+ 
+         /// Current font metrics defining our grid.
+         grid_metrics: font.Metrics,
+@@ -1060,14 +1060,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+             /// hottyterm: where the layers show in `latest`.
+             geometry: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+             /// hottyterm: the mark of the cells in `latest`.
+-            cells_mark: u64 = 0,
++            cells_mark: hotty_layers.Marks = .{},
+             /// hottyterm: which of the swap chain's frames `latest`, the
+             /// one the apprt shows and the one it showed before are.
+             slot: ?usize = null,
+             shown: ?usize = null,
+             before: ?usize = null,
+ 
+-            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame, geometry: []const hotty_layers.Geometry, cells_mark: u64, slot: ?usize) void {
++            pub fn push(self: *LatestFrame, io: std.Io, value: ExportedFrame, geometry: []const hotty_layers.Geometry, cells_mark: hotty_layers.Marks, slot: ?usize) void {
+                 if (comptime ExportedFrame == void) return;
+ 
+                 self.mutex.lockUncancelable(io);
+@@ -1080,7 +1080,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 self.geometry.appendSlice(std.heap.c_allocator, geometry) catch {};
+             }
+ 
+-            pub fn take(self: *LatestFrame, io: std.Io, geometry: ?*std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: ?*u64) ?ExportedFrame {
++            pub fn take(self: *LatestFrame, io: std.Io, geometry: ?*std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: ?*hotty_layers.Marks) ?ExportedFrame {
+                 if (comptime ExportedFrame == void) return null;
+ 
+                 self.mutex.lockUncancelable(io);
+@@ -1159,7 +1159,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+         /// hottyterm: `takeFrame`, with where the layers show in it
+         /// (hotty_layers.zig), swapped into `geometry`, whose items must
+         /// come from the C allocator, and the mark of its cells.
+-        pub fn takeFrameLayers(self: *Self, geometry: *std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: *u64) ?ExportedFrame {
++        pub fn takeFrameLayers(self: *Self, geometry: *std.ArrayListUnmanaged(hotty_layers.Geometry), cells_mark: *hotty_layers.Marks) ?ExportedFrame {
+             return self.latest_frame.take(global.io(), geometry, cells_mark);
+         }
+ 
+@@ -1504,7 +1504,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+                 preedit: ?renderer.State.Preedit,
+                 scrollbar: terminal.Scrollbar,
+                 overlay_features: []const Overlay.Feature,
+-                cells_mark: u64,
++                cells_mark: hotty_layers.Marks,
+             };
+ 
+             // Update all our data as tightly as possible within the mutex.
+@@ -1777,7 +1777,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
+ 
+                 // hottyterm: a stage waits to hear that these cells are on
+                 // the screen, also where they are what they were.
+-                if (self.cells_mark != critical.cells_mark) {
++                if (!self.cells_mark.eql(critical.cells_mark)) {
+                     self.cells_mark = critical.cells_mark;
+                     self.cells_rebuilt = true;
+                 }
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index a6f100de..00490a92 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -754,6 +754,25 @@ pub fn clock() f64 {
+     return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s;
+ }
+ 
++/// What a frame of the terminal has of hotty's, read with its cells
++/// (`State.hotty_cells_mark`) and told to the store when the apprt shows
++/// it (`Layers.frameShown`).
++pub const Marks = struct {
++    /// The host's mark of the cells (`hotty_host_cells_mark`).
++    cells: u64 = 0,
++    /// How many times a program has moved a placed surface (`Layers.moved`).
++    places: u64 = 0,
++
++    pub fn eql(a: Marks, b: Marks) bool {
++        return a.cells == b.cells and a.places == b.places;
++    }
++};
++
++/// How long a frame waits at most for the terminal's frame that has its
++/// surface's new place (`Layer.waits`), in seconds: the longest an update
++/// is held.
++pub const wait_max = 0.25;
++
+ /// The cells of the screen in a motion stage (hotty_cell_pose): the layer's
+ /// version with them has a hole at `dest`, where a presenter shows `source`
+ /// of the terminal as it was when last `live`. x, y, w and h in the stage's
+@@ -795,6 +814,27 @@ const Layer = struct {
+     /// image has it, or is about to, and the layer follows at the sync
+     /// (`keepCells`).
+     left: ?[2]u32 = null,
++    /// The count of the last move of its placement by a program
++    /// (`Layers.moved`). The terminal's frame that has that place is the
++    /// first with this count (`Marks.places`).
++    place: u64 = 0,
++    /// The frames written since such a move, while the apprt shows a frame
++    /// of the terminal from before it: `nwaits` of them, the oldest first.
++    /// The last is `newest`. The apprt has none of them, and is shown
++    /// `front` meanwhile.
++    waits: [2]Wait = undefined,
++    nwaits: usize = 0,
++    /// What the apprt is shown while frames wait: the pixels that were the
++    /// newest when the first began to.
++    front: Shown = undefined,
++    /// The version of the pixels that waited and went out with a frame of
++    /// the terminal (`arrivePlace`), until a frame is written over them:
++    /// a presenter that commits with the terminal's frames takes them
++    /// with that one (`Layers.framed`). 0: none.
++    framed: u64 = 0,
++    /// The move whose frames waited `wait_max` and were let out: the
++    /// layer waits no more for it, nor for one before it.
++    waived: u64 = 0,
+     /// The version the apprt last took (`take`).
+     taken: u64 = 0,
+     /// The generation and sequence of the scene of views that the apprt drew
+@@ -807,13 +847,152 @@ const Layer = struct {
+     /// The last promotion offered, retained even after a decline or answer.
+     feedback_generation: u64 = 0,
+ 
++    /// Pixels of the layer's, held: no write goes to their buffer.
++    const Shown = struct {
++        buffer: *Buffer,
++        version: u64,
++        cells: ?CellPose,
++    };
++
++    const Wait = struct {
++        shown: Shown,
++        /// The move it came after (`Layer.place`).
++        place: u64,
++        /// When it began to wait (`clock`).
++        since: f64,
++        /// What it changed in the pixels before it: `front`'s, or those of
++        /// the frame that waits ahead of it.
++        damage: Damage = .{},
++    };
++
+     fn deinit(self: *Layer) void {
++        self.dropWaits();
+         self.dropFeedback();
+         if (self.loops) |l| l.release();
+         for (self.bufs.items) |b| b.release();
+         self.bufs.deinit(alloc);
+     }
+ 
++    /// What the apprt may take now.
++    fn shownNow(self: *const Layer) ?Shown {
++        if (self.nwaits > 0) return self.front;
++        return .{ .buffer = self.newest orelse return null, .version = self.version, .cells = self.cells };
++    }
++
++    /// Lets go of every frame that waits. The newest pixels are shown
++    /// again.
++    fn dropWaits(self: *Layer) void {
++        if (self.nwaits == 0) return;
++        self.front.buffer.release();
++        for (self.waits[0..self.nwaits]) |w| w.shown.buffer.release();
++        self.nwaits = 0;
++    }
++
++    /// Goes back to what the apprt is shown: the frames that wait are let
++    /// go, for a layer that is written no more.
++    fn keepFront(self: *Layer) void {
++        if (self.nwaits == 0) return;
++        self.newest = self.front.buffer;
++        self.version = self.front.version;
++        self.cells = self.front.cells;
++        self.dropWaits();
++    }
++
++    /// Lets out the frames that waited for a move whose place the apprt
++    /// shows (`places`, `Layers.places_shown`); the last of them is shown
++    /// from now on. True if any. They belong to that frame of the terminal
++    /// (`framed`). Once the oldest has waited `wait_max`, all of them go,
++    /// whatever is shown: the terminal shows no frame, as when its window
++    /// is hidden, and the layer waits no more for their moves (`waived`).
++    /// `places` is null where only the time is asked: by whoever shows
++    /// pixels as they come.
++    fn arrivePlace(self: *Layer, places: ?u64, now: f64) bool {
++        if (self.nwaits == 0) return false;
++        const out = now - self.waits[0].since >= wait_max;
++        var n: usize = 0;
++        while (n < self.nwaits and (out or (places != null and self.waits[n].place <= places.?))) n += 1;
++        if (n == 0) return false;
++        if (out) self.waived = self.waits[n - 1].place;
++        self.framed = if (places != null) self.waits[n - 1].shown.version else 0;
++        for (self.waits[0..n]) |w| for (w.damage.items()) |r| self.pending.add(r);
++        // The last of them is shown; its hold is the front's from now on.
++        self.front.buffer.release();
++        for (self.waits[0 .. n - 1]) |w| w.shown.buffer.release();
++        self.front = self.waits[n - 1].shown;
++        std.mem.copyForwards(Wait, self.waits[0 .. self.nwaits - n], self.waits[n..self.nwaits]);
++        self.nwaits -= n;
++        if (self.nwaits == 0) self.front.buffer.release();
++        return true;
++    }
++
++    /// Writes a frame that is to wait for the terminal's frame with the
++    /// layer's new place (`place`). One for the move that the last one
++    /// waits for replaces it, written into its pixels, which nobody has
++    /// been given. One for a later move waits behind it; and where two
++    /// wait already, the older of them is let go, so that the layer has
++    /// three buffers at most then: what it shows, one that waits, and the
++    /// newest.
++    fn writeWaiting(self: *Layer, frame: []const u8, stride: usize, rects: []const Rect, full: bool, version: u64, now: f64) ?usize {
++        const newest = self.newest orelse return null;
++        if (self.nwaits > 0 and self.waits[self.nwaits - 1].place == self.place) {
++            const w = &self.waits[self.nwaits - 1];
++            const whole = [_]Rect{.{ .x = 0, .y = 0, .w = self.w, .h = self.h }};
++            const replaces = full or overwritten(whole[0], rects);
++            const rs: []const Rect = if (replaces) &whole else rects;
++            var copied: usize = 0;
++            for (rs) |r| {
++                copy(newest.data, self.w, frame, stride, r);
++                copied +|= @as(usize, r.w) * r.h * 4;
++            }
++            for (self.bufs.items) |o| {
++                if (o != newest) for (rs) |r| o.stale.add(r);
++            }
++            if (replaces) w.damage.len = 0;
++            for (rs) |r| w.damage.add(r);
++            w.shown.version = version;
++            self.version = version;
++            if (self.take_off) self.dropLoops();
++            return copied;
++        }
++        const first = self.nwaits == 0;
++        const before: Shown = .{ .buffer = newest, .version = self.version, .cells = self.cells };
++        var merged: Damage = .{};
++        if (self.nwaits == self.waits.len) {
++            // The one in between goes: what it changed, the next one has,
++            // and the wait is as old as it was.
++            self.waits[0].shown.buffer.release();
++            merged = self.waits[0].damage;
++            for (self.waits[1].damage.items()) |r| merged.add(r);
++            const since = self.waits[0].since;
++            self.waits[0] = self.waits[1];
++            self.waits[0].damage = merged;
++            self.waits[0].since = since;
++            self.nwaits = 1;
++        }
++        // The damage is the waiting frame's, not what the apprt has yet to
++        // take of the pixels it is shown.
++        const pending = self.pending;
++        self.pending = .{};
++        const copied = self.write(frame, stride, rects, full, version);
++        const damage = self.pending;
++        self.pending = pending;
++        if (copied == null) return null;
++        if (first) {
++            _ = before.buffer.refs.fetchAdd(1, .acq_rel);
++            self.front = before;
++        }
++        const b = self.newest.?;
++        _ = b.refs.fetchAdd(1, .acq_rel);
++        self.waits[self.nwaits] = .{
++            .shown = .{ .buffer = b, .version = version, .cells = null },
++            .place = self.place,
++            .since = now,
++            .damage = damage,
++        };
++        self.nwaits += 1;
++        return copied;
++    }
++
+     /// A buffer to write: one the apprt does not hold, else a new one.
+     /// When some go free again, more than three are let go.
+     fn writable(self: *Layer) ?*Buffer {
+@@ -892,6 +1071,7 @@ const Layer = struct {
+     fn resize(self: *Layer, w: u32, h: u32, frame: []const u8, stride: usize, version: u64) ?usize {
+         var replacement: Layer = .{ .image_id = self.image_id, .w = w, .h = h, .version = version };
+         const copied = replacement.write(frame, stride, &.{}, true, version) orelse return null;
++        self.dropWaits();
+         std.mem.swap(std.ArrayListUnmanaged(*Buffer), &self.bufs, &replacement.bufs);
+         std.mem.swap(Damage, &self.pending, &replacement.pending);
+         self.newest = replacement.newest;
+@@ -967,6 +1147,10 @@ pub const Layers = struct {
+     /// The mark (`State.hotty_cells_mark`) of the terminal's frame that the
+     /// apprt shows.
+     cells_shown: std.atomic.Value(u64) = .init(0),
++    /// And its count of moved placements (`Marks.places`).
++    places_shown: std.atomic.Value(u64) = .init(0),
++    /// In place of the clock, for a test (`now`).
++    clock_at: ?f64 = null,
+     /// A presenter may further bound a run's dimensions (e.g. GL textures).
+     pane_layers: std.atomic.Value(bool) = .init(true),
+     feedback_texture_limit: std.atomic.Value(u32) = .init(0),
+@@ -1038,7 +1222,11 @@ pub const Layers = struct {
+             if (l.next) |next| if (next.needs <= self.cells_shown.load(.acquire)) return true;
+             if (l.feedback) |scene| {
+                 if (scene.sequence != scene.taken) return true;
+-            } else if (l.version != l.taken) return true;
++            } else {
++                _ = l.arrivePlace(null, self.now());
++                const shown = l.shownNow() orelse continue;
++                if (shown.version != l.taken) return true;
++            }
+         }
+         return false;
+     }
+@@ -1192,6 +1380,94 @@ pub const Layers = struct {
+         self.mutex.lockUncancelable(global.io());
+     }
+ 
++    fn now(self: *const Layers) f64 {
++        return self.clock_at orelse clock();
++    }
++
++    /// The apprt shows a frame of the terminal with these marks. What
++    /// waited for a place that this frame has goes out with it, here and
++    /// not when somebody asks for one layer: GTK's presenter of textures
++    /// asks before its subsurfaces do, and the first to ask would have had
++    /// the answer. Any thread.
++    pub fn frameShown(self: *Layers, marks: Marks) void {
++        self.cells_shown.store(marks.cells, .release);
++        self.places_shown.store(marks.places, .release);
++        self.lock();
++        defer self.unlock();
++        const at = self.now();
++        var n: usize = 0;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (l.arrivePlace(marks.places, at)) n += 1;
++        }
++        if (n != 0) trace.instantN("term.layer.framed", n);
++    }
++
++    /// A program placed surface `name` again, at its size and at another
++    /// place: the move with count `place`, which the terminal's frames
++    /// have from now on (`Marks.places`). Its layer stays, and the apprt
++    /// moves it with the first of those frames that it shows. Until then
++    /// the layer keeps what it shows: a frame that comes meanwhile belongs
++    /// to the new place and to the cells written with it, and waits for
++    /// them (`Layer.waits`). A layer that shows a scene waits for nothing
++    /// here: its poses and the cells in it have their own mark
++    /// (`FeedbackScene.needs`). Nor does any layer where the apprt does not
++    /// say which frame of the terminal it shows (`tells_frames`).
++    pub fn moved(self: *Layers, name: []const u8, place: u64) void {
++        if (!self.tells_frames.load(.acquire)) return;
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse return;
++        if (l.feedback != null or l.next != null) return;
++        l.place = place;
++    }
++
++    /// For a presenter that commits with the terminal's frames: whether
++    /// the pixels that image `image_id`'s layer shows went out with the
++    /// frame told last (`frameShown`) and are not those of `version`. They
++    /// are to be taken with that frame (`take`), though nobody says that
++    /// there are new ones (`notify`).
++    pub fn framed(self: *Layers, image_id: u32, version: u64) bool {
++        self.lock();
++        defer self.unlock();
++        const l = self.forImage(image_id) orelse return false;
++        if (l.feedback != null or l.framed == 0) return false;
++        const shown = l.shownNow() orelse return false;
++        return shown.version == l.framed and shown.version != version;
++    }
++
++    /// How long until the oldest frame that waits has waited `wait_max`,
++    /// in seconds, and no more than zero once it has. Null if none waits.
++    pub fn waitLeft(self: *Layers) ?f64 {
++        self.lock();
++        defer self.unlock();
++        const at = self.now();
++        var left: ?f64 = null;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (l.nwaits == 0) continue;
++            const s = l.waits[0].since + wait_max - at;
++            if (left == null or s < left.?) left = s;
++        }
++        return left;
++    }
++
++    /// Lets out the frames that have waited `wait_max` for a frame of the
++    /// terminal. True if any: nothing else brings them to the apprt, so
++    /// the caller tells it (`notify`).
++    pub fn waitedOut(self: *Layers) bool {
++        self.lock();
++        defer self.unlock();
++        const at = self.now();
++        var n: usize = 0;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (l.arrivePlace(null, at)) n += 1;
++        }
++        if (n != 0) trace.instantN("term.layer.wait.limit", n);
++        return n != 0;
++    }
++
+     fn unlock(self: *Layers) void {
+         self.mutex.unlock(global.io());
+     }
+@@ -1261,8 +1537,27 @@ pub const Layers = struct {
+         const l = self.layers.getPtr(name) orelse return false;
+         if (l.feedback != null and !full) return false;
+         const stamp = self.stamp + 1;
++        var waits = false;
+         if (l.w == w and l.h == h) {
+-            copied = l.write(frame, stride, rects, full, stamp) orelse return false;
++            const at = self.now();
++            const shown = self.places_shown.load(.acquire);
++            // What waited for a place that is shown, or for too long, is
++            // out: the apprt may be between telling its frame and letting
++            // them out (`frameShown`), and this frame comes after them.
++            _ = l.arrivePlace(shown, at);
++            // Its placement was moved, and the apprt shows the terminal
++            // from before that: the frame is the new place's, and waits
++            // for it. Never behind one that waits for less: none is left
++            // when its own place is shown.
++            waits = l.place > shown and l.place > l.waived;
++            if (!waits) {
++                l.dropWaits();
++                l.framed = 0;
++            }
++            copied = (if (waits)
++                l.writeWaiting(frame, stride, rects, full, stamp, at)
++            else
++                l.write(frame, stride, rects, full, stamp)) orelse return false;
+         } else {
+             if (!full) return false;
+             if (mark > self.cells_shown.load(.acquire)) {
+@@ -1275,6 +1570,10 @@ pub const Layers = struct {
+         l.dropFeedback();
+         l.parts = !full;
+         l.cells = cells;
++        if (waits) {
++            l.waits[l.nwaits - 1].shown.cells = cells;
++            trace.emit("term.layer.wait", trace.now(), null, "\"place\":{d},\"shown\":{d},\"n\":{d}", .{ l.place, self.places_shown.load(.acquire), l.nwaits });
++        }
+         self.stamp = stamp;
+         return true;
+     }
+@@ -1602,6 +1901,7 @@ pub const Layers = struct {
+     fn retire(self: *Layers, layer: Layer) void {
+         var l = layer;
+         if (!self.tells_frames.load(.acquire)) return l.deinit();
++        l.keepFront();
+         l.dropNext();
+         // Nothing is written to it again.
+         var i: usize = 0;
+@@ -1692,12 +1992,15 @@ pub const Layers = struct {
+ 
+     /// Image `image_id`'s newest pixels, if their version is not
+     /// `version` (versions start at 1). `changed` is valid until the next
+-    /// call. One caller at a time per layer.
++    /// call. One caller at a time per layer. Pixels that wait for a frame
++    /// of the terminal are not among them before the apprt shows it
++    /// (`frameShown`) or their time is up.
+     pub fn take(self: *Layers, image_id: u32, version: u64, changed: *std.ArrayListUnmanaged(Rect)) ?Taken {
+         self.lock();
+         defer self.unlock();
+         const l = self.forImage(image_id) orelse return null;
+         if (l.feedback != null) return null;
++        _ = l.arrivePlace(null, self.now());
+         return takeFlat(l, version, changed);
+     }
+ 
+@@ -1720,6 +2023,7 @@ pub const Layers = struct {
+             snap.height = l.h;
+             return .{ .feedback = snap };
+         }
++        _ = l.arrivePlace(self.places_shown.load(.acquire), self.now());
+         return .{ .flat = if (flat_version) |version| takeFlat(l, version, changed) else null };
+     }
+ 
+@@ -1730,14 +2034,15 @@ pub const Layers = struct {
+         self.lock();
+         defer self.unlock();
+         const l = self.forImage(image_id) orelse return null;
+-        const b = l.newest orelse return null;
+-        _ = b.refs.fetchAdd(1, .acq_rel);
++        _ = l.arrivePlace(self.places_shown.load(.acquire), self.now());
++        const shown = l.shownNow() orelse return null;
++        _ = shown.buffer.refs.fetchAdd(1, .acq_rel);
+         return .{
+-            .buffer = b,
++            .buffer = shown.buffer,
+             .w = l.w,
+             .h = l.h,
+-            .version = l.version,
+-            .cells = l.cells,
++            .version = shown.version,
++            .cells = shown.cells,
+             .changed = &.{},
+             .loops = null,
+         };
+@@ -1750,9 +2055,12 @@ pub const Layers = struct {
+         return null;
+     }
+ 
++    /// The caller has let the frames arrive whose place is shown
++    /// (`Layer.arrivePlace`).
+     fn takeFlat(l: *Layer, version: u64, changed: *std.ArrayListUnmanaged(Rect)) ?Taken {
+-        if (l.version == version) return null;
+-        const b = l.newest orelse return null;
++        const shown = l.shownNow() orelse return null;
++        if (shown.version == version) return null;
++        const b = shown.buffer;
+         const whole = [_]Rect{.{ .x = 0, .y = 0, .w = l.w, .h = l.h }};
+         // A consumer may have taken a frame it could not show because its
+         // texture was busy. A retry from that older version needs all pixels.
+@@ -1762,8 +2070,8 @@ pub const Layers = struct {
+         _ = b.refs.fetchAdd(1, .acq_rel);
+         l.pending.len = 0;
+         if (l.loops) |lp| lp.retain();
+-        l.taken = l.version;
+-        return .{ .buffer = b, .w = l.w, .h = l.h, .version = l.version, .cells = l.cells, .changed = changed.items, .loops = l.loops };
++        l.taken = shown.version;
++        return .{ .buffer = b, .w = l.w, .h = l.h, .version = shown.version, .cells = shown.cells, .changed = changed.items, .loops = l.loops };
+     }
+ 
+     pub fn freeRects(list: *std.ArrayListUnmanaged(Rect)) void {
+@@ -2940,3 +3248,470 @@ test "a layer that went stays for the terminal's frame that has it" {
+     }
+     try std.testing.expectEqual(Layers.max_gone, ls.gone.items.len);
+ }
++
++/// What an apprt shows of one image: it takes what there is to take, and
++/// has the first pixel's red.
++const TestApprt = struct {
++    version: u64 = 0,
++    pixel: u8 = 0,
++
++    fn look(self: *TestApprt, store: *Layers, id: u32, rects: *std.ArrayListUnmanaged(Rect)) u8 {
++        if (store.take(id, self.version, rects)) |t| {
++            self.version = t.version;
++            self.pixel = t.buffer.data[0];
++            t.buffer.release();
++        }
++        return self.pixel;
++    }
++};
++
++fn testPixel(n: u8) [4]u8 {
++    return .{ n, n, n, 255 };
++}
++
++test "a frame for a placement that a program moved waits for the terminal's frame with the move" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    ls.keep("b", 4, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    var b: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(4, b.look(&ls, 4, &changed));
++    ls.frameShown(.{ .places = 4 });
++
++    // A program places it elsewhere, the fifth such move, and changes it.
++    // The frame is the new place's: the apprt, which shows the terminal
++    // from before the move, has none of it.
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    try std.testing.expect(!ls.untaken());
++    try std.testing.expect(!ls.framed(3, a.version));
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    // A newer frame for the same move takes its place, in its pixels.
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(6), 4, &.{}, true));
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(2, ls.layers.getPtr("a").?.bufs.items.len);
++    // Its neighbour was not moved and waits for nothing.
++    try std.testing.expect(ls.write("b", 1, 1, &testPixel(7), 4, &.{}, true));
++    try std.testing.expect(ls.untaken());
++    try std.testing.expectEqual(7, b.look(&ls, 4, &changed));
++    // Nor does a frame of the cells alone bring it.
++    ls.frameShown(.{ .cells = 9, .places = 4 });
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++
++    // The terminal's frame with the move is shown, and the frame is out
++    // with it. A presenter that commits with the terminal's frames is
++    // told so until it has it.
++    ls.frameShown(.{ .cells = 9, .places = 5 });
++    try std.testing.expect(ls.untaken());
++    try std.testing.expect(ls.framed(3, a.version));
++    try std.testing.expectEqual(6, a.look(&ls, 3, &changed));
++    try std.testing.expect(!ls.framed(3, a.version));
++    try std.testing.expect(!ls.untaken());
++    // From then on its frames are taken as they come, and belong to no
++    // frame of the terminal.
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(8), 4, &.{}, true));
++    try std.testing.expect(!ls.framed(3, a.version));
++    try std.testing.expectEqual(8, a.look(&ls, 3, &changed));
++}
++
++test "a part of a frame that waits is taken with what the frames before it changed" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const old: [2 * 1 * 4]u8 = testPixel(4) ++ testPixel(4);
++    ls.beginSync();
++    ls.keep("a", 3, 2, 1, &old);
++    _ = ls.endSync();
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++    ls.moved("a", 1);
++    // The left pixel, then the right one, for the same move.
++    const left: Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    const right: Rect = .{ .x = 1, .y = 0, .w = 1, .h = 1 };
++    const new: [2 * 1 * 4]u8 = testPixel(5) ++ testPixel(6);
++    try std.testing.expect(ls.write("a", 2, 1, &new, 8, &.{left}, false));
++    try std.testing.expect(ls.write("a", 2, 1, &new, 8, &.{right}, false));
++    try std.testing.expect(ls.take(3, first.version, &changed) == null);
++    ls.frameShown(.{ .places = 1 });
++    try std.testing.expect(ls.framed(3, first.version));
++    const t = ls.take(3, first.version, &changed).?;
++    defer t.buffer.release();
++    try std.testing.expectEqual(5, t.buffer.data[0]);
++    try std.testing.expectEqual(6, t.buffer.data[4]);
++    try std.testing.expectEqualSlices(Rect, &.{ left, right }, t.changed);
++}
++
++test "the frames of a stream of moves are shown each with its move, and none ahead of it" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = 4 });
++    const bufs = &ls.layers.getPtr("a").?.bufs;
++
++    // A move and a frame at every step, with the screen one move behind
++    // when the next one comes, then two: no picture ahead of its move, and
++    // a new one with every frame of the terminal.
++    var n: u8 = 5;
++    var screen: u8 = 4;
++    inline for (.{ 1, 2 }) |behind| {
++        const start = n;
++        while (n < start + 4) : (n += 1) {
++            ls.moved("a", n);
++            try std.testing.expect(ls.write("a", 1, 1, &testPixel(n), 4, &.{}, true));
++            try std.testing.expectEqual(screen, a.look(&ls, 3, &changed));
++            screen = @max(screen, n + 1 - behind);
++            ls.frameShown(.{ .places = screen });
++            try std.testing.expectEqual(screen, a.look(&ls, 3, &changed));
++            try std.testing.expect(bufs.items.len <= 3);
++        }
++        screen = n - 1;
++        ls.frameShown(.{ .places = screen });
++        try std.testing.expectEqual(screen, a.look(&ls, 3, &changed));
++    }
++
++    // Three behind: the frame in between goes, and the layer has its
++    // three buffers. The newest never goes, and nothing is shown ahead.
++    for (0..3) |_| {
++        ls.moved("a", n);
++        try std.testing.expect(ls.write("a", 1, 1, &testPixel(n), 4, &.{}, true));
++        n += 1;
++    }
++    try std.testing.expectEqual(3, bufs.items.len);
++    try std.testing.expectEqual(n - 4, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = n - 3 });
++    try std.testing.expectEqual(n - 4, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = n - 2 });
++    try std.testing.expectEqual(n - 2, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = n - 1 });
++    try std.testing.expectEqual(n - 1, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(3, bufs.items.len);
++}
++
++test "a frame waits a quarter of a second at most for a terminal that shows nothing" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    const l = ls.layers.getPtr("a").?;
++
++    // A window that is not shown gets no frame of the terminal. The
++    // program's frames are taken all the same, every one.
++    ls.moved("a", 1);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    ls.clock_at = 10.125;
++    ls.moved("a", 2);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(6), 4, &.{}, true));
++    ls.moved("a", 3);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(7), 4, &.{}, true));
++    try std.testing.expect(!ls.untaken());
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(3, l.bufs.items.len);
++
++    // A quarter of a second after the first began to wait, the newest is
++    // there to take, and the layer holds no buffer for the wait.
++    ls.clock_at = 10.25;
++    try std.testing.expect(ls.untaken());
++    try std.testing.expectEqual(0, l.nwaits);
++    for (l.bufs.items) |b| try std.testing.expect(b.free());
++    try std.testing.expectEqual(7, a.look(&ls, 3, &changed));
++    // It waits no more for that move: the next frame is taken as it comes.
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(8), 4, &.{}, true));
++    try std.testing.expectEqual(8, a.look(&ls, 3, &changed));
++    // The next move is waited for again.
++    ls.moved("a", 4);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(9), 4, &.{}, true));
++    try std.testing.expectEqual(8, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = 4 });
++    try std.testing.expectEqual(9, a.look(&ls, 3, &changed));
++
++    // An apprt that does not say which frame it shows is waited for by
++    // nobody.
++    ls.tells_frames.store(false, .release);
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(10), 4, &.{}, true));
++    try std.testing.expectEqual(10, a.look(&ls, 3, &changed));
++}
++
++test "two surfaces moved in one update are shown anew with the same frame of the terminal" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    ls.keep("b", 4, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    var b: TestApprt = .{};
++    _ = a.look(&ls, 3, &changed);
++    _ = b.look(&ls, 4, &changed);
++    // They change places, and each is drawn for its new one. The terminal
++    // draws no frame inside the update: its next one has both moves.
++    ls.moved("a", 1);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(50), 4, &.{}, true));
++    ls.moved("b", 2);
++    try std.testing.expect(ls.write("b", 1, 1, &testPixel(60), 4, &.{}, true));
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(4, b.look(&ls, 4, &changed));
++    ls.frameShown(.{ .places = 2 });
++    try std.testing.expectEqual(50, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(60, b.look(&ls, 4, &changed));
++}
++
++test "a layer that went while a frame waited shows what it showed" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    _ = a.look(&ls, 3, &changed);
++    ls.moved("a", 1);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    // Placed again with a new image: the old layer stays for the frames
++    // of the terminal that have it, with the picture they were drawn for.
++    ls.beginSync();
++    ls.keep("a", 9, 1, 1, &testPixel(6));
++    _ = ls.endSync();
++    ls.frameShown(.{ .places = 1 });
++    var old: TestApprt = .{};
++    try std.testing.expectEqual(4, old.look(&ls, 3, &changed));
++    try std.testing.expectEqual(1, ls.gone.items[0].bufs.items.len);
++    // A frame of another size ends the wait too: the layer is all new.
++    ls.moved("a", 2);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(7), 4, &.{}, true));
++    const wide: [2 * 1 * 4]u8 = testPixel(8) ++ testPixel(8);
++    try std.testing.expect(ls.write("a", 2, 1, &wide, 8, &.{}, true));
++    try std.testing.expectEqual(0, ls.layers.getPtr("a").?.nwaits);
++}
++
++test "a scene's pose does not wait for a moved placement" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.plays_feedback.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    const flat: [32]u8 = @splat(18);
++    ls.beginSync();
++    ls.keep("stage", 7, 4, 2, &flat);
++    _ = ls.endSync();
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    const clip: Rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 };
++    const items = [_]View{.{ .key = 123, .revision = 1, .pixels = .{ .width = 4, .height = 2, .rgba = &flat }, .dest = .{ 0, 0, 4, 2 }, .clip = clip, .alpha = 1, .cells = @splat(0) }};
++    var u: ViewUpdate = .{ .panes = .{ .patch = .{ .changed_runs = 0, .base = .{
++        .size = @sizeOf(ViewUpdate),
++        .kind = FeedbackUpdate.views,
++        .generation = 1,
++        .sequence = 1,
++        .clip = clip,
++        .origin_x = 0,
++        .origin_y = 0,
++        .dx = 0,
++        .dy = 0,
++        .runs = @splat(.{}),
++    } }, .count = 0, .panes = undefined }, .views = &items, .count = 1, .ground = @splat(0), .needs = 0 };
++    const base = &u.panes.patch.base;
++    try std.testing.expect(ls.feedback("stage", base));
++    // The stage is placed elsewhere: its scenes go on as they come, each
++    // with the cells it names (`needs`), and no move is waited for.
++    ls.moved("stage", 1);
++    try std.testing.expectEqual(0, ls.layers.getPtr("stage").?.place);
++    base.sequence = 2;
++    try std.testing.expect(ls.feedback("stage", base));
++    const s = ls.takePresentation(7, null, &changed).feedback;
++    defer s.release();
++    try std.testing.expectEqual(2, s.sequence);
++}
++
++test "a frame that waited is the presenter's though another asked the store first" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = 4 });
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    ls.frameShown(.{ .places = 5 });
++    // GTK's presenter of textures asks for every layer's scene before the
++    // subsurfaces are placed, and takes nothing of a layer without one.
++    switch (ls.takePresentation(3, null, &changed)) {
++        .flat => |flat| try std.testing.expect(flat == null),
++        .feedback => return error.TestUnexpectedResult,
++    }
++    try std.testing.expect(ls.framed(3, a.version));
++    try std.testing.expectEqual(5, a.look(&ls, 3, &changed));
++}
++
++test "a frame that waited is there with the terminal's frame, whoever asks" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++    ls.frameShown(.{ .places = 4 });
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    try std.testing.expect(!ls.untaken());
++    // The apprt shows the terminal's frame with the move, and nobody asks
++    // for the layer by itself: the frame is there to take.
++    ls.frameShown(.{ .places = 5 });
++    try std.testing.expect(ls.untaken());
++    const t = ls.take(3, first.version, &changed).?;
++    defer t.buffer.release();
++    try std.testing.expectEqual(5, t.buffer.data[0]);
++}
++
++test "a frame whose place is shown does not wait behind one that waits" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    const first = ls.take(3, 0, &changed).?;
++    first.buffer.release();
++    ls.frameShown(.{ .places = 4 });
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    // The apprt shows the move, and the one that waited was not let out
++    // (as between the count's telling and the letting out): the next frame
++    // has its place on the screen, and both go.
++    ls.places_shown.store(5, .release);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(6), 4, &.{}, true));
++    try std.testing.expect(ls.untaken());
++    const t = ls.take(3, first.version, &changed).?;
++    defer t.buffer.release();
++    try std.testing.expectEqual(6, t.buffer.data[0]);
++    try std.testing.expectEqual(0, ls.layers.getPtr("a").?.nwaits);
++}
++
++test "a move after a wait that ran out waits for its own frame of the terminal" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = 4 });
++    ls.moved("a", 5);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    // The terminal shows nothing for longer than a frame may wait. Then
++    // the program moves the surface again and changes it: what waited is
++    // shown, and the new frame is the new move's.
++    ls.clock_at = 10.3;
++    ls.moved("a", 6);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(6), 4, &.{}, true));
++    try std.testing.expectEqual(5, a.look(&ls, 3, &changed));
++    ls.frameShown(.{ .places = 6 });
++    try std.testing.expectEqual(6, a.look(&ls, 3, &changed));
++}
++
++test "a frame that waited too long is let out for whoever shows pixels as they come" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    ls.tells_frames.store(true, .release);
++    ls.clock_at = 10;
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    ls.beginSync();
++    ls.keep("a", 3, 1, 1, &testPixel(4));
++    ls.keep("b", 4, 1, 1, &testPixel(4));
++    _ = ls.endSync();
++    var a: TestApprt = .{};
++    var b: TestApprt = .{};
++    try std.testing.expectEqual(4, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(4, b.look(&ls, 4, &changed));
++    try std.testing.expect(ls.waitLeft() == null);
++
++    // Two frames wait, one an eighth of a second after the other, and the
++    // terminal shows no frame. The paint thread asks when to look again.
++    ls.moved("a", 1);
++    try std.testing.expect(ls.write("a", 1, 1, &testPixel(5), 4, &.{}, true));
++    ls.clock_at = 10.125;
++    ls.moved("b", 2);
++    try std.testing.expect(ls.write("b", 1, 1, &testPixel(6), 4, &.{}, true));
++    try std.testing.expectApproxEqAbs(0.125, ls.waitLeft().?, 1e-9);
++    try std.testing.expect(!ls.waitedOut());
++    try std.testing.expect(!ls.untaken());
++
++    // The first has waited a quarter of a second: it is out, and not as a
++    // frame of the terminal's. The other has its own time.
++    ls.clock_at = 10.25;
++    try std.testing.expect(ls.waitLeft().? <= 0);
++    try std.testing.expect(ls.waitedOut());
++    try std.testing.expect(!ls.framed(3, a.version));
++    try std.testing.expectEqual(5, a.look(&ls, 3, &changed));
++    try std.testing.expectEqual(4, b.look(&ls, 4, &changed));
++    try std.testing.expectApproxEqAbs(0.125, ls.waitLeft().?, 1e-9);
++    try std.testing.expect(!ls.waitedOut());
++    ls.clock_at = 10.375;
++    try std.testing.expect(ls.waitedOut());
++    try std.testing.expectEqual(6, b.look(&ls, 4, &changed));
++    try std.testing.expect(ls.waitLeft() == null);
++    for (ls.layers.getPtr("a").?.bufs.items) |buf| try std.testing.expect(buf.free());
++}
+diff --git a/src/renderer/metal/HottyLayers.zig b/src/renderer/metal/HottyLayers.zig
+index 5788aeba..1f246016 100644
+--- a/src/renderer/metal/HottyLayers.zig
++++ b/src/renderer/metal/HottyLayers.zig
+@@ -63,8 +63,8 @@ const Staged = struct {
+     texture: ?objc.Object = null,
+     surface: ?*IOSurface = null,
+     geometry: std.ArrayListUnmanaged(Geometry) = .empty,
+-    /// The mark of its cells (`Layers.cells_shown`).
+-    cells_mark: u64 = 0,
++    /// The marks of its cells (`Layers.frameShown`).
++    cells_mark: hotty_layers.Marks = .{},
+ };
+ 
+ const Slot = struct {
+@@ -205,7 +205,7 @@ fn queuedUpdate(ctx: ?*anyopaque) callconv(.c) void {
+ 
+ /// Where the layers show in the terminal frame drawn into `surface`, and
+ /// the mark of its cells. The frame's completion, before it is shown.
+-pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geometry: []const Geometry, cells_mark: u64) void {
++pub fn stage(self: *HottyLayers, surface: *IOSurface, texture: objc.Object, geometry: []const Geometry, cells_mark: hotty_layers.Marks) void {
+     if (self.store.load(.acquire) == null) return;
+     self.staged_mutex.lockUncancelable(global.io());
+     defer self.staged_mutex.unlock(global.io());
+@@ -239,7 +239,7 @@ pub fn presented(self: *HottyLayers, surface: *IOSurface) void {
+         found.texture = null;
+         found.surface = null;
+         if (self.store.load(.acquire)) |store| {
+-            store.cells_shown.store(found.cells_mark, .release);
++            store.frameShown(found.cells_mark);
+             store.showing(self.geometry.items);
+         }
+     }
+diff --git a/src/renderer/metal/Target.zig b/src/renderer/metal/Target.zig
+index 68922b33..0bcb031f 100644
+--- a/src/renderer/metal/Target.zig
++++ b/src/renderer/metal/Target.zig
+@@ -40,7 +40,7 @@ texture: objc.Object,
+ /// (metal/HottyLayers.zig).
+ hotty_geometry: std.ArrayListUnmanaged(@import("../hotty_layers.zig").Geometry) = .empty,
+ /// hottyterm: `State.hotty_cells_mark` of the cells drawn into it.
+-hotty_cells_mark: u64 = 0,
++hotty_cells_mark: @import("../hotty_layers.zig").Marks = .{},
+ 
+ /// Current width of this target.
+ width: usize,
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index ef68e218..1a7a9199 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1531,6 +1531,11 @@ pub const Hotty = struct {
+     /// When an update's hold ends whatever is still to come (`ranOut`): at
+     /// `hold_max_ms` after the end of the oldest update waited for.
+     hold_until: i96 = 0,
++    /// When the oldest frame that waits in the layers for the terminal's
++    /// frame with its surface's new place has waited its longest
++    /// (`hotty_layers.wait_max`), and the paint thread lets it out
++    /// (`waitsOut`). 0: none waits.
++    waits_until: i96 = 0,
+     /// When that hold began, for the trace.
+     hold_t0: u64 = 0,
+     /// The frame that the renderer draws before it is held again
+@@ -1645,6 +1650,10 @@ pub const Hotty = struct {
+         const ls = self.layers();
+         if (!ls.on()) return;
+         if (ls.settle()) self.layered = true;
++        // What has waited its longest goes out with this paint's frames:
++        // a thread that paints without a pause never sleeps to its limit.
++        if (ls.waitedOut()) self.layered = true;
++        self.noteWaits(ls, true);
+         const changed = self.syncLayers(t);
+         if (!self.layered) return;
+         self.layered = false;
+@@ -1657,6 +1666,33 @@ pub const Hotty = struct {
+         if (!shown) _ = self.streamHandler().surface_mailbox.push(.redraw, .{ .instant = {} });
+     }
+ 
++    /// Whether a frame of this paint or an earlier one waits in the layers
++    /// for the terminal's frame with its surface's new place
++    /// (`Layers.moved`), and until when at most. The paint thread, told if
++    /// it sleeps (`rouse`), lets it out then (`paintLoop`). The caller holds
++    /// the terminal's lock.
++    fn noteWaits(self: *Hotty, ls: *hotty_layers.Layers, rouse: bool) void {
++        const left = ls.waitLeft() orelse {
++            self.waits_until = 0;
++            return;
++        };
++        const io = global.io();
++        const ns: i96 = @intFromFloat(@max(left, 0) * std.time.ns_per_s);
++        self.waits_until = std.Io.Timestamp.now(io, .awake).nanoseconds + ns;
++        if (rouse) self.host_cond.broadcast(io);
++    }
++
++    /// Frames have waited their longest for a frame of the terminal that
++    /// did not come: a window that is not shown, an update the program
++    /// keeps open, a hold that ran out. The apprt is given them as they
++    /// are, ahead of their place if it is shown at all. The paint thread,
++    /// with the terminal's lock.
++    fn waitsOut(self: *Hotty) void {
++        const ls = self.layers();
++        if (ls.waitedOut()) _ = ls.notify();
++        self.noteWaits(ls, false);
++    }
++
+     /// The layers are the surfaces placed on the active screen above the
+     /// text. One that stops being a layer while placed is drawn again whole
+     /// into its image, which missed what the layer took. When they change,
+@@ -2179,8 +2215,12 @@ pub const Hotty = struct {
+         // other waits for its frame, which the host is asked for.
+         var pending = false;
+         for (self.places.items) |*p| {
++            const elsewhere = self.placesElsewhere(t, p.*);
+             p.shown = self.show(t, p.*);
+-            if (p.shown) continue;
++            if (p.shown) {
++                if (elsewhere) self.moved(p.surface);
++                continue;
++            }
+             pending = true;
+             if (self.hostReady()) |h| self.redeliver(h, p.surface.ptr);
+         }
+@@ -2198,6 +2238,47 @@ pub const Hotty = struct {
+         screen.kitty_images.delete(global.io(), self.alloc, t, .{ .id = .{ .image_id = p.image_id, .delete = false } });
+     }
+ 
++    /// Whether `p` puts a surface that is shown at another place than
++    /// the terminal has it, at its size: its image and its layer stay
++    /// (`show`), and the apprt moves the layer with the terminal's next
++    /// frame. Not a surface's first placement or one that shows a hidden
++    /// surface again, which have no picture on the screen; not one that
++    /// says where the surface is already, as a program that places all it
++    /// shows with every frame sends; and not one of another size, which
++    /// makes a new image and a new layer. What the terminal's own
++    /// scrolling carries along is no placement.
++    fn placesElsewhere(self: *Hotty, t: *terminal.Terminal, p: Place) bool {
++        const e = self.placed.getPtr(p.surface) orelse return false;
++        if (e.hidden or e.cols != p.cols or e.rows != p.rows or e.screen != t.screens.active_key) return false;
++        const screen = t.screens.get(e.screen) orelse return false;
++        const placement = screen.kitty_images.placements.getPtr(.{
++            .image_id = e.image_id,
++            .placement_id = .{ .tag = .external, .id = 1 },
++        }) orelse return false;
++        const pin = switch (placement.location) {
++            .pin => |tracked| tracked,
++            .virtual, .relative => return false,
++        };
++        const cursor = screen.cursor.page_pin;
++        return pin.node != cursor.node or pin.x != cursor.x or pin.y != cursor.y or !std.meta.eql(e.win, p.win);
++    }
++
++    /// A program moved a placed surface (`placesElsewhere`). The terminal's frames
++    /// have its new place from now on, and count the move
++    /// (`hotty_layers.Marks.places`); its layer keeps what it shows until
++    /// the apprt shows the first of them (`Layers.moved`). The caller
++    /// holds the terminal's lock.
++    fn moved(self: *Hotty, name: []const u8) void {
++        // The paint thread ends a wait that the terminal's frame does not
++        // (`waitsOut`): without it nothing waits.
++        if (self.paint_thread == null) return;
++        const sh = self.streamHandler();
++        const marks = &sh.renderer_state.hotty_cells_mark;
++        marks.places += 1;
++        self.layers().moved(name, marks.places);
++        sh.queueRender() catch {};
++    }
++
+     /// Shows a placed or hidden surface again from its image, if the
+     /// terminal still has it at the surface's size, with its last frame.
+     /// False if it needs pixels.
+@@ -2566,18 +2647,26 @@ pub const Hotty = struct {
+         defer mutex.unlock(io);
+         while (true) {
+             while (!self.paint_quit and (!self.paint_wanted or self.painting or self.host_waiters > 0)) {
+-                if (!self.hold_wanted) {
++                if (!self.hold_wanted and self.waits_until == 0) {
+                     self.host_cond.waitUncancelable(io, mutex);
+                     continue;
+                 }
++                const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
++                // A frame in the layers waits no longer than its limit for
++                // the terminal's.
++                if (self.waits_until != 0 and self.waits_until <= now) {
++                    self.waitsOut();
++                    continue;
++                }
+                 // An update's hold has an end, whoever has the host.
+-                const left = self.hold_until - std.Io.Timestamp.now(io, .awake).nanoseconds;
+-                if (left <= 0) {
++                if (self.hold_wanted and self.hold_until <= now) {
+                     self.ranOut();
+                     continue;
+                 }
++                var until = if (self.hold_wanted) self.hold_until else self.waits_until;
++                if (self.waits_until != 0 and self.waits_until < until) until = self.waits_until;
+                 self.host_cond.waitTimeout(io, mutex, .{
+-                    .duration = .{ .raw = .fromNanoseconds(@intCast(left)), .clock = .awake },
++                    .duration = .{ .raw = .fromNanoseconds(@intCast(until - now)), .clock = .awake },
+                 }) catch {};
+             }
+             if (self.paint_quit) return;
+@@ -3018,7 +3107,7 @@ pub const Hotty = struct {
+ 
+     /// A render's sink. The caller holds the terminal's lock.
+     fn sinkNow(self: *Hotty) Sink {
+-        return .{ .layers = self.layers(), .mark = self.streamHandler().renderer_state.hotty_cells_mark };
++        return .{ .layers = self.layers(), .mark = self.streamHandler().renderer_state.hotty_cells_mark.cells };
+     }
+ 
+     /// Where the apprt plays loops (`hotty_layers.Loops`), the host hands
+@@ -3139,8 +3228,8 @@ pub const Hotty = struct {
+     fn markCells(self: *Hotty, h: *Host) !void {
+         const sh = self.streamHandler();
+         const mark = hotty_host_cells_mark(h);
+-        if (mark == sh.renderer_state.hotty_cells_mark) return;
+-        sh.renderer_state.hotty_cells_mark = mark;
++        if (mark == sh.renderer_state.hotty_cells_mark.cells) return;
++        sh.renderer_state.hotty_cells_mark.cells = mark;
+         try sh.queueRender();
+     }
+ 
+@@ -7577,6 +7666,44 @@ test "Hotty.Paint: a frame for a placement that waits is not the old layer's" {
+     }
+ }
+ 
++test "Hotty.placesElsewhere: a placed surface that a program puts at another place, at its size" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 8, .rows = 4 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const px: [8 * 4 * 4]u8 = @splat(255);
++    try s.kitty_images.addImage(io, alloc, s, .{ .id = id_base, .width = 8, .height = 4, .format = .rgba, .data = .{ .complete = try alloc.dupe(u8, &px) } });
++
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    const win: Window = .{ .x = 0, .y = 0, .w = 2, .h = 1 };
++    var place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 2, .rows = 1, .win = win, .z = 1, .created = 0, .move_cursor = false };
++    defer alloc.free(place.surface);
++    // Its first placement: nothing of it is on the screen.
++    try t.expect(!hs.placesElsewhere(&term, place));
++    try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 2, .rows = 1, .win = win, .z = 1, .created = 0, .screen = .primary, .hidden = true });
++    // Hidden, and shown again: the same.
++    try t.expect(!hs.placesElsewhere(&term, place));
++    try t.expect(hs.show(&term, place));
++    // Placed where it is, as a program that places all it shows sends.
++    try t.expect(!hs.placesElsewhere(&term, place));
++    try t.expect(hs.show(&term, place));
++    try t.expect(!hs.placesElsewhere(&term, place));
++    // At another cell, and another window of it at the same cell.
++    term.setCursorPos(2, 3);
++    try t.expect(hs.placesElsewhere(&term, place));
++    try t.expect(hs.show(&term, place));
++    try t.expect(!hs.placesElsewhere(&term, place));
++    place.win = .{ .x = 1, .y = 0, .w = 1, .h = 1 };
++    try t.expect(hs.placesElsewhere(&term, place));
++    // Another size is a new image, with a layer of its own.
++    place.win = win;
++    place.cols = 3;
++    try t.expect(!hs.placesElsewhere(&term, place));
++}
++
+ test "Hotty.layersChanged: an image edited after it is drawn again" {
+     const t = std.testing;
+     const alloc = t.allocator;
