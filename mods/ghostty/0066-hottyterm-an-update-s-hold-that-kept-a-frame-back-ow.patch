@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Mon, 28 Dec 2026 13:02:18 +0100
+Subject: [PATCH 66/66] hottyterm: an update's hold that kept a frame back owes
+ that frame
+
+An update's hold ends when its surfaces' frames are in, and the next
+update's may begin as it ends. Where updates end faster than their
+surfaces are painted, each hold began before the renderer had drawn the
+frame that the one before had kept back: the surfaces went on and the text
+stood still for as long as the updates came. The limit of 250 ms bounds
+one hold, not a row of them.
+
+Now a hold that an update began and that kept a frame back ends by owing
+that frame: no hold, an update's or a paint's, starts until the renderer
+has taken a frame unheld, or 20 ms later at the latest (a window that
+isn't shown draws none). It is the rule that the limit and "the oldest
+update came in, a later one waits" already had (passFrame), in one more
+place. An update that ends in between shows its cells a frame before its
+surface, as it would without the hold.
+
+The bookkeeping of that frame becomes a value of its own, HoldOff, with a
+test of the rule.
+
+Measured on a simulated display (3840 by 2380 at 2x, 120 Hz) with 120
+updates 16 ms apart, each cells and a delta to a surface over the whole
+screen. With every paint at the host (HOTTY_BLITZ_AWAY_MS=off) the
+terminal drew no frame in the 1.9 s of a step, four steps of four; now it
+draws 82 to 93, the longest time without one 28 to 60 ms. Without the
+hold (1.4.1) it is 30 to 39 frames and 131 ms. With two surfaces changed
+in turn at the default budget: 60 and 68 frames before, 108 and 110 now.
+A surface moved with its cells and the edge drags of the hold's own tests
+show what they showed.
+
+No line is added to an upstream file.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 75 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index a07444da..7bc781b6 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1522,11 +1522,9 @@ pub const Hotty = struct {
+     hold_until: i96 = 0,
+     /// When that hold began, for the trace.
+     hold_t0: u64 = 0,
+-    /// After a hold gave way with something still to come, the renderer
+-    /// draws a frame before it is held again: until `frames` moves on, or
+-    /// this time at the latest (`passFrame`).
+-    hold_off_until: i96 = 0,
+-    hold_off_frame: u64 = 0,
++    /// The frame that the renderer draws before it is held again
++    /// (`passFrame`).
++    hold_off: HoldOff = .{},
+     /// The frames that the renderer took unheld (`viewMoved`).
+     frames: u64 = 0,
+     /// What hotty-blitz was told of a synchronized update (`noteUpdate`):
+@@ -2391,9 +2389,7 @@ pub const Hotty = struct {
+ 
+     /// The renderer draws a frame before it is held again.
+     fn passFrame(self: *Hotty) void {
+-        const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+-        self.hold_off_until = now + hold_off_ms * std.time.ns_per_ms;
+-        self.hold_off_frame = self.frames;
++        self.hold_off.pass(std.Io.Timestamp.now(global.io(), .awake).nanoseconds, self.frames);
+     }
+ 
+     /// The paint is in, or there is nothing to paint: the renderer shows
+@@ -2428,7 +2424,7 @@ pub const Hotty = struct {
+     fn holdRenderer(self: *Hotty, update: bool) void {
+         const state = self.streamHandler().renderer_state;
+         const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+-        if (now < self.hold_off_until and self.frames == self.hold_off_frame) return;
++        if (self.hold_off.refuses(now, self.frames)) return;
+         if (!state.hotty_hold) {
+             self.hold_since = now;
+         } else if (!update and !self.hold_wanted and now - self.hold_since >= hold_max_ms * std.time.ns_per_ms) {
+@@ -2449,13 +2445,16 @@ pub const Hotty = struct {
+     }
+ 
+     fn unhold(self: *Hotty) void {
+-        if (self.hold_wanted) trace.span("term.hold.update", self.hold_t0);
++        const update = self.hold_wanted;
++        if (update) trace.span("term.hold.update", self.hold_t0);
+         self.hold_wanted = false;
+         const sh = self.streamHandler();
+         if (!sh.renderer_state.hotty_hold) return;
+         sh.renderer_state.hotty_hold = false;
+         // Only a frame the hold kept back needs drawing now.
+-        if (!sh.renderer_state.hotty_held) return;
++        const kept = sh.renderer_state.hotty_held;
++        self.hold_off.ended(update, kept, std.Io.Timestamp.now(global.io(), .awake).nanoseconds, self.frames);
++        if (!kept) return;
+         sh.renderer_state.hotty_held = false;
+         sh.queueRender() catch {};
+     }
+@@ -2468,6 +2467,35 @@ pub const Hotty = struct {
+     /// renderer draws no frame before (`passFrame`).
+     const hold_off_ms = 20;
+ 
++    /// The frame between two holds. After a hold gave way with something
++    /// still to come, and after an update's hold that kept a frame back,
++    /// the renderer draws a frame before it is held again: no hold starts
++    /// until `frames` has moved on, or `hold_off_ms` later at the latest (a
++    /// window that isn't shown draws none).
++    const HoldOff = struct {
++        until: i96 = 0,
++        frame: u64 = 0,
++
++        fn pass(self: *HoldOff, now: i96, frames: u64) void {
++            self.until = now + hold_off_ms * std.time.ns_per_ms;
++            self.frame = frames;
++        }
++
++        fn refuses(self: HoldOff, now: i96, frames: u64) bool {
++            return now < self.until and frames == self.frame;
++        }
++
++        /// A hold ended. One that an update began and that kept a frame
++        /// back owes that frame: updates that end faster than their
++        /// surfaces are painted begin a hold each, the next as the one
++        /// before ends, and the text would stand still for as long as they
++        /// come. `hold_max_ms` bounds one hold, not a row of them. A paint's
++        /// hold owes none: it is over when its paint is.
++        fn ended(self: *HoldOff, update: bool, kept: bool, now: i96, frames: u64) void {
++            if (update and kept) self.pass(now, frames);
++        }
++    };
++
+     /// Asks the paint thread to repaint what is dirty, the renderer held
+     /// until it is in. Without a paint thread, paints here. The caller
+     /// holds the lock and has the host.
+@@ -7210,6 +7238,31 @@ test "Hotty.fate: a backdrop's placement the terminal removed" {
+     try t.expectEqual(Hotty.Fate.left_alt, Hotty.fate(&term, p));
+ }
+ 
++test "Hotty.HoldOff: an update's hold that kept a frame back owes that frame" {
++    const ms = std.time.ns_per_ms;
++    var off: Hotty.HoldOff = .{};
++    // The hold kept a frame back and ended at 1 s, seven frames drawn so
++    // far. The next update ends a millisecond later: it doesn't hold.
++    off.ended(true, true, 1000 * ms, 7);
++    try std.testing.expect(off.refuses(1001 * ms, 7));
++    // The renderer took its frame: the update after that holds again.
++    try std.testing.expect(!off.refuses(1002 * ms, 8));
++    // A window that isn't shown draws no frame: holds go on after a while.
++    try std.testing.expect(off.refuses(1000 * ms + Hotty.hold_off_ms * ms - 1, 7));
++    try std.testing.expect(!off.refuses(1000 * ms + Hotty.hold_off_ms * ms, 7));
++
++    // A hold that kept no frame back owes none, and neither does a paint's.
++    off = .{};
++    off.ended(true, false, 1000 * ms, 7);
++    try std.testing.expect(!off.refuses(1001 * ms, 7));
++    off.ended(false, true, 1000 * ms, 7);
++    try std.testing.expect(!off.refuses(1001 * ms, 7));
++
++    // A hold that gave way with something still to come owes one as before.
++    off.pass(1000 * ms, 7);
++    try std.testing.expect(off.refuses(1001 * ms, 7));
++}
++
+ test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
+     const t = std.testing;
+     const alloc = t.allocator;
