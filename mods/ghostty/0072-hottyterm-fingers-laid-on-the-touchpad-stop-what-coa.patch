@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Tue, 29 Dec 2026 22:56:23 +0100
+Subject: [PATCH 72/72] hottyterm: fingers laid on the touchpad stop what
+ coasts
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A scroll that ends with a speed coasts on in the host (SPEC §5.3), and
+the user's next scroll stops it where it is. Fingers laid on the
+touchpad should too, before they move, as they do everywhere else.
+
+GDK tells of them since 4.6, where the compositor does: a touchpad hold
+event. Its begin goes to the host as a touchpad's scroll that moves
+nothing, in no phase and with no keys, at the pointer, which is what
+the host hears from AppKit while fingers may begin a scroll. So it
+begins no gesture, and no swipe or wheel of a zone's (§9.13): a program
+hears nothing of it. The hold's end is not told: fingers that move are
+a scroll's own begin, and ones that lift left nothing behind. A hold in
+the middle of a scroll is that scroll's fingers resting.
+
+All of it is in src/termio/hotty.zig, where the legacy controller's
+events already arrive: no line is added to upstream's files.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/termio/hotty.zig | 60 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 1a7a9199..250b6679 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -4500,6 +4500,18 @@ pub const Hotty = struct {
+         return sc;
+     }
+ 
++    /// What a touchpad's hold is to the host as its fingers touch
++    /// (`begins`) at the platform's `time`: a touchpad's scroll that moves
++    /// nothing, in no phase and with no keys, so that it begins no
++    /// gesture, and no swipe or wheel of a zone's (SPEC §9.13). None for
++    /// the hold's end, and while a scroll's fingers are down: they rest in
++    /// the middle of it.
++    fn holdScroll(self: *const Hotty, begins: bool, time: u32) ?Scroll {
++        if (!begins) return null;
++        if (self.swipe) |w| if (self.pad_stops or time -% w.at <= swipe_pause_ms) return null;
++        return .{ .kind = .touchpad, .precise = true };
++    }
++
+     /// A pause longer than this between a touchpad's scroll events begins
+     /// another scroll, for a device that sends no stop.
+     const swipe_pause_ms = 150;
+@@ -5568,6 +5580,7 @@ pub fn gtkMouseButton(
+         .button_press, .button_release, .motion_notify => if (core) |s| gtkPointerKind(s, event),
+         .scroll => return if (core) |s| @intFromBool(gtkScroll(s, @ptrCast(event), render_widget)) else 0,
+         .touchpad_pinch => return if (core) |s| @intFromBool(gtkPinch(s, @ptrCast(event), render_widget)) else 0,
++        .touchpad_hold => if (core) |s| gtkHold(s, @ptrCast(event)),
+         else => {},
+     }
+     if (kind != .button_press and kind != .button_release) return 0;
+@@ -6218,6 +6231,28 @@ test padFlags {
+     try t.expectEqual(cells_direct, padFlags(&hs, sc, false));
+ }
+ 
++test "Hotty.holdScroll" {
++    const t = std.testing;
++    var hs: Hotty = .{ .alloc = t.allocator };
++    const sc = hs.holdScroll(true, 10).?;
++    try t.expectEqual(Device.touchpad, sc.kind);
++    try t.expectEqual(ScrollPhase.none, sc.phase);
++    try t.expect(sc.precise and sc.dx == 0 and sc.dy == 0 and sc.vx == 0 and sc.vy == 0);
++    try t.expectEqual(0, sc.mods);
++    // Its end tells nothing.
++    try t.expect(hs.holdScroll(false, 20) == null);
++    // Fingers that rest in the middle of a scroll are that scroll's.
++    _ = hs.swipeScroll(30, 0, 5, false, 0);
++    try t.expect(hs.holdScroll(true, 40) == null);
++    // No stop came, and the pause is over: the scroll is.
++    try t.expect(hs.holdScroll(true, 400) != null);
++    // Where the platform tells the lift, only that ends it.
++    hs.pad_stops = true;
++    try t.expect(hs.holdScroll(true, 400) == null);
++    _ = hs.swipeScroll(410, 0, 0, true, 0);
++    try t.expect(hs.holdScroll(true, 420) != null);
++}
++
+ /// Whether the platform tells a touchpad scroll's touch and lift
+ /// (SPEC §9.13 padswipe): AppKit's phases, and GDK on Wayland, whose
+ /// stop marks each lift. X11 tells none.
+@@ -6414,6 +6449,31 @@ fn gtkPinch(s: *Surface, event: *@import("gdk").TouchpadEvent, render_widget: *@
+     return took;
+ }
+ 
++/// A touchpad's hold from GDK (4.6, where the compositor tells it): its
++/// fingers laid on it, resting, however many. As they touch, the host
++/// hears a touchpad's scroll that moves nothing, at the pointer, as it
++/// does from AppKit while fingers may begin one: what coasts stops where
++/// it is (SPEC §5.3). The hold's end tells nothing: fingers that move are
++/// a scroll's own begin, and ones that lift left nothing behind.
++fn gtkHold(s: *Surface, event: *@import("gdk").TouchpadEvent) void {
++    const ev: *@import("gdk").Event = @ptrCast(event);
++    const begins = event.getGesturePhase() == .begin;
++    const pos = s.rt_surface.getCursorPos() catch return;
++    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
++    const tp = coord.convert(.terminal, s.size).terminal;
++    var drew = false;
++    {
++        lockState(s, @src());
++        defer s.renderer_state.mutex.unlock(global.io());
++        const hs = &s.io.terminal_stream.handler.hotty;
++        const sc = hs.holdScroll(begins, ev.getTime()) orelse return;
++        _ = hs.wheel(&s.io.terminal, tp.x, tp.y, sc, 0);
++        drew = hs.drew;
++        hs.drew = false;
++    }
++    deliver(s, drew);
++}
++
+ /// Where a GDK event happened, in the terminal's device pixels: GDK's
+ /// position is the window's GdkSurface's, the terminal's pixels the render
+ /// widget's.
