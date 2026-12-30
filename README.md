@@ -185,9 +185,15 @@ The hooks:
   stops it. hotty-blitz decides, through `hotty_host_scroll`. A touchpad's
   scroll goes whole, in pixels with its phases (a begin, updates and an
   end), and a wheel's notches as lines, so the surface knows which is
-  precise. hottyterm neither bounces at an edge nor coasts after a fling
-  (SPEC §5.3 leaves both to the host); on macOS, AppKit's momentum after a
-  trackpad's fling scrolls on as it comes.
+  precise. A touchpad's scroll or a finger's pan that ends with a speed
+  coasts on, past an edge the content goes on, resisted, and springs back,
+  and where the document says so (`scroll-behavior`,
+  `--hotty-wheel-behavior`) the program's scroll, a key's and a wheel's
+  notches move there smoothly: all of it is hotty-blitz's (SPEC §5.3
+  leaves it to the host). On GTK, fingers laid on the touchpad stop what
+  coasts, where the compositor tells of them (a touchpad hold); on macOS,
+  AppKit's momentum after a trackpad's fling scrolls on as it comes, and
+  nothing coasts on top of it.
 - **The kind of pointer** (SPEC §8, §9): presses and moves carry the device
   they came from, a mouse, a pen or a touch, and hotty-blitz tells the
   program when the kind changes. A touchpad is a mouse, as in a browser.
@@ -220,8 +226,8 @@ The hooks:
 - **The wheel for an element** (SPEC §9.9): over an element with `wheel`
   in its `data-on`, the wheel, a touchpad's scroll, and Ctrl with either
   are the program's, in CSS pixels, with `precise`; nothing scrolls.
-- **Untested on a Mac:** the trackpad's scroll phases and momentum, its
-  magnify and rotate, and a tablet's pen. They build, but no one has used
+- **Untested on a Mac:** the trackpad's scroll phases and momentum, the
+  band past an edge under them, its magnify and rotate, and a tablet's pen. They build, but no one has used
   them on a Mac yet.
 - **Touch in the cells** (SPEC §9.6, Linux): a program that reports the
   mouse names areas of its cells with `a=touch`, kept per screen. A touch
