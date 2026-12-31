@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 27 Dec 2026 09:47:48 +0100
-Subject: [PATCH 65/72] hottyterm: a frame of another size is shown with the
+Subject: [PATCH 65/73] hottyterm: a frame of another size is shown with the
  cells of its place
 
 A surface that gets a new size usually gets a new place too, and its

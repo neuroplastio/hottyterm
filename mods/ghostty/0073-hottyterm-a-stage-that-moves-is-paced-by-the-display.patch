@@ -1,0 +1,561 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 30 Dec 2026 21:49:23 +0100
+Subject: [PATCH 73/73] hottyterm: a stage that moves is paced by the display
+
+A stage's move (a plan, a release settling, the camera's coast) is a row
+of scenes that the host makes, each with the pose of its time. The fork
+asked for them by the host's timer, which it arms in whole milliseconds:
+on a display of 8.1 ms a scene came every 9.1 ms, each with the pose of
+the time it was made. So the picture ran 12 % fast for eight frames and
+stood still for the ninth, in every move.
+
+While a stage moves, GTK's frame clock now says when the next frame is
+shown, and the host is told (`hotty_host_frame_shown_in`) before it
+makes the scene: one scene for each frame of the display, with the pose
+of the time that frame is shown.
+
+The time comes from the compositor's own presentation times (GDK's frame
+timings), not from a guess: they give the display's grid, its period as
+it really is, and how long after a frame clock cycle its frame is shown,
+one refresh on some compositors and two on others. A cycle that painted
+names the frame after its own, since GDK holds the next cycle back until
+the frame callback; a cycle that painted nothing names the next frame.
+A move's first poses are made before any cycle can ask for them, when
+its plan arrives. For those the host is told, once a move is over, how
+long such a pose waits for its frame (the same call, which only sets
+that lead while no stage moves), so that they are of about the time
+they are shown and the first name comes after them. The first cycle of
+a move names nothing: it comes at any time in a refresh, and whether
+its frame makes the refresh a millisecond on can't be told, so a name
+from it was a frame off in most moves.
+The clock is kept running only while a stage moves
+(`gdk_frame_clock_begin_updating`), and nothing of it is left when none
+does.
+
+The host's timer stays armed throughout. Where the compositor gives no
+presentation times, or the window is hidden and its frame clock stands,
+no time is named and the host paces the stage by its own grid. On macOS
+nothing changes: the display link's time does not reach the renderer.
+
+The two calls need the hotty-blitz that has them, which the fork pins.
+hotty_host_set_feedback_layers is called directly now as well. It was a
+weak reference, for a library that predates it, but this program is not
+position-independent: there a weak reference to a function is its PLT
+entry, never null, so the test for it always passed and the call would
+have jumped to 0 on such a library.
+
+New: src/apprt/gtk/hotty_stage_clock.zig. The host's side is in
+src/termio/hotty.zig. Four lines are added to upstream's files, all in
+src/apprt/gtk/class/render_surface.zig: the field, its start in the
+snapshot, and its stop in unrealize and where the core surface changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/render_surface.zig |   4 +
+ src/apprt/gtk/hotty_stage_clock.zig    | 299 +++++++++++++++++++++++++
+ src/termio/hotty.zig                   |  91 +++++++-
+ 3 files changed, 386 insertions(+), 8 deletions(-)
+ create mode 100644 src/apprt/gtk/hotty_stage_clock.zig
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index 1d6ed77c..c1d96d20 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -98,6 +98,7 @@ pub const RenderSurface = extern struct {
+         geometry_next: std.ArrayListUnmanaged(hotty_layers.Geometry) = .empty,
+         layer_presenter: LayerPresenter = .{},
+         layer_subsurfaces: LayerSubsurfaces = .{}, // hottyterm
++        stage_clock: @import("../hotty_stage_clock.zig") = .{}, // hottyterm
+ 
+         pub var offset: c_int = 0;
+     };
+@@ -154,6 +155,7 @@ pub const RenderSurface = extern struct {
+         self.disconnectScaleNotify();
+         if (priv.core_surface) |core| core.renderer_state.hotty_layers.plays_feedback.store(false, .release);
+         if (comptime build_options.wayland) priv.layer_subsurfaces.unrealize(); // hottyterm
++        priv.stage_clock.stop(); // hottyterm
+ 
+         if (priv.texture) |tex| {
+             tex.as(gobject.Object).unref();
+@@ -275,6 +277,7 @@ pub const RenderSurface = extern struct {
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
+         hotty.noteSnapshot(core, self.as(gtk.Widget));
++        if (self.as(gtk.Widget).getFrameClock()) |clock| priv.stage_clock.snapshot(core, clock);
+         priv.layer_presenter.beginCells(priv.texture.?);
+         defer priv.layer_presenter.endCells();
+         const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
+@@ -495,6 +498,7 @@ pub const RenderSurface = extern struct {
+         if (priv.core_surface != core) {
+             if (priv.core_surface) |old| old.renderer_state.hotty_layers.plays_feedback.store(false, .release);
+             if (comptime build_options.wayland) priv.layer_subsurfaces.drop();
++            priv.stage_clock.stop(); // hottyterm
+             priv.geometry.clearRetainingCapacity();
+             priv.layer_presenter.prune(&.{}, &.{});
+         }
+diff --git a/src/apprt/gtk/hotty_stage_clock.zig b/src/apprt/gtk/hotty_stage_clock.zig
+new file mode 100644
+index 00000000..f4f883af
+--- /dev/null
++++ b/src/apprt/gtk/hotty_stage_clock.zig
+@@ -0,0 +1,299 @@
++//! hottyterm: a hotty stage that moves by the clock gets one scene per frame
++//! of the display, made for the time that frame is shown.
++//!
++//! hotty-blitz makes a stage's scenes (a plan's move, a release settling, the
++//! camera's coast). Left to a timer, they come at their own pace and each
++//! has the pose of the time it was made: beside a display of another pace
++//! the picture runs a little fast and then stands for a frame. Here GTK's
++//! frame clock says when the next frame is shown, and the host is told
++//! (`hotty.stageShownAt`, then `hotty_host_frame_shown_in`), so the scene it
++//! makes next is the one of that time.
++//!
++//! While a stage moves (`hotty.stageMoves`), the clock is kept running
++//! (`gdk_frame_clock_begin_updating`) and each of its cycles names a time
++//! as it ends (`after-paint`):
++//!
++//! - A cycle that painted has committed, and GDK holds the next cycle back
++//!   until the compositor's frame callback. The scene made now is painted
++//!   in that cycle: it is shown one frame after this cycle's own frame.
++//! - A cycle that painted nothing leaves the clock free, and the scene made
++//!   now is painted as it arrives.
++//!
++//! When a painted frame is shown isn't asked of the compositor in advance:
++//! it is measured. `wp_presentation` (GDK's frame timings) says when each
++//! earlier frame was shown, which gives the display's grid, its period, and
++//! how long after a cycle its frame is shown (one refresh on some
++//! compositors, two on others). Without such timings no time is named, and
++//! the host paces the stage by its own grid, as it does for a window that
++//! is hidden: its timer (`hotty_host_next_frame`) stays armed throughout.
++//!
++//! Nothing runs when no stage moves: the snapshot that draws a moving
++//! stage's first scene starts it, and the first cycle that finds no stage
++//! moving ends it. Main thread only.
++const StageClock = @This();
++
++const std = @import("std");
++const gdk = @import("gdk");
++const gobject = @import("gobject");
++
++const hotty = @import("../../termio/hotty.zig");
++const CoreSurface = @import("../../Surface.zig");
++
++/// The clock it runs on, kept while it runs, and its handlers.
++clock: ?*gdk.FrameClock = null,
++on_paint: c_ulong = 0,
++on_after: c_ulong = 0,
++core: ?*CoreSurface = null,
++/// The cycle under way painted.
++painted: bool = false,
++/// The cycle under way is the first since it started. That one comes at
++/// any time in a refresh, when a plan arrives, and whether its frame makes
++/// the refresh a millisecond on can't be told: it names nothing, and the
++/// host's own pose (`Pace.unasked`) stands. The cycles after it follow a
++/// frame shown.
++first: bool = false,
++/// When the cycles of the last frames ended (`hotty.trace.clock`), by
++/// frame counter, for `latency`.
++ends: [16]End = @splat(.{}),
++/// The newest frame whose timings were read.
++upto: i64 = 0,
++pace: Pace = .{},
++
++const End = struct { frame: i64 = -1, at: u64 = 0 };
++
++/// What the compositor told of the frames shown so far.
++pub const Pace = struct {
++    /// When a frame was last shown, 0 before any was.
++    grid: u64 = 0,
++    /// The display's period, measured between two frames shown where it
++    /// could be, else as GDK has it.
++    period: u64 = 0,
++    /// From the end of a cycle that painted to its frame being shown.
++    latency: u64 = 0,
++
++    /// A scene takes about this long from the time named to its frame's
++    /// paint, when the clock is free.
++    const making = 2 * std.time.ns_per_ms;
++    /// A cycle that ends less than this before a refresh has missed it.
++    /// A cycle that follows another ends right after a refresh, as the
++    /// compositor asks for it then, so this is also how far the grid may
++    /// be off (a frame's time shown comes with some error) before a
++    /// neighbour is named.
++    const latch = std.time.ns_per_ms;
++    /// A pose that no cycle asked for is drawn about this long after it
++    /// is made (`unasked`).
++    const first = 4 * std.time.ns_per_ms;
++    /// The grid is carried on from the last frame shown for so many
++    /// periods. Past them the period's error adds up to where it could
++    /// name a neighbour of the frame meant, and frames are shown again
++    /// within two or three cycles of a move's first.
++    const carried = 8;
++
++    /// When the frame is shown that carries a scene asked for at `now`, the
++    /// end of a cycle that `painted` or didn't. 0 when it can't be told.
++    pub fn shownAt(self: Pace, now: u64, painted: bool) u64 {
++        if (self.grid == 0 or self.period == 0 or self.latency == 0) return 0;
++        if (now > self.grid + carried * self.period) return 0;
++        const p: i128 = self.period;
++        const g: i128 = self.grid;
++        // A frame is shown so many refreshes after the end of its cycle,
++        // wherever in a refresh that end falls.
++        const lead: i128 = self.refreshes();
++        if (painted) {
++            // This cycle's frame, and the next one after it.
++            const own = @as(i128, now) + latch - g;
++            return @intCast(g + (@divFloor(own, p) + lead + 1) * p);
++        }
++        // Painted as it arrives: shown as many refreshes after that paint
++        // as a frame is after its cycle.
++        const paint = @as(i128, now) + making - g;
++        return @intCast(g + (@divFloor(paint, p) + lead) * p);
++    }
++
++    /// How long a pose that no cycle asked for waits for its frame, about:
++    /// a move's first, made when its plan arrives. It is drawn as soon as
++    /// the clock runs a cycle, at any time in a refresh, so half a refresh
++    /// stands for the wait until the next one. 0 when it can't be told.
++    /// Never more than a cycle's own name less the pose's making: the
++    /// first name of a move comes after these poses.
++    pub fn unasked(self: Pace) u64 {
++        if (self.period == 0 or self.latency == 0) return 0;
++        return @min(first, self.period / 2) + self.period * self.refreshes() - self.period / 2;
++    }
++
++    /// How many refreshes after the end of its cycle a frame is shown. A
++    /// cycle ends right after a refresh, so `latency` is a little under a
++    /// whole number of periods, and a frame shown a little late puts it a
++    /// little over: an eighth of a period is allowed for that.
++    fn refreshes(self: Pace) u64 {
++        const slack = self.period / 8;
++        return @max(1, (self.latency -| slack + self.period - 1) / self.period);
++    }
++
++    /// A frame whose cycle ended at `ended` was shown at `shown`; GDK has
++    /// the period as `nominal`.
++    pub fn note(self: *Pace, ended: ?u64, shown: u64, nominal: u64) void {
++        if (shown == 0 or nominal == 0) return;
++        if (self.grid != 0 and shown > self.grid) measure: {
++            const gap = shown - self.grid;
++            const n = (gap + nominal / 2) / nominal;
++            if (n == 0 or n > 4) break :measure;
++            const one = gap / n;
++            // A display a little off its nominal rate is believed; a gap
++            // that is far off was something else.
++            if (one * 10 < nominal * 9 or one * 10 > nominal * 11) break :measure;
++            self.period = if (self.period == 0) one else (self.period * 3 + one) / 4;
++        }
++        if (self.period == 0) self.period = nominal;
++        self.grid = shown;
++        if (ended) |e| if (shown > e and shown - e < 4 * nominal) {
++            self.latency = shown - e;
++        };
++    }
++};
++
++/// In the render surface's snapshot: starts with the first frame drawn
++/// while a stage moves.
++pub fn snapshot(self: *StageClock, core: *CoreSurface, clock: *gdk.FrameClock) void {
++    if (self.clock != null or !hotty.stageMoves(core)) return;
++    const S = gdk.FrameClock.signals;
++    _ = clock.as(gobject.Object).ref();
++    self.clock = clock;
++    self.core = core;
++    // The cycle that calls this is painting.
++    self.painted = true;
++    self.first = true;
++    self.on_paint = S.paint.connect(clock, *StageClock, &onPaint, self, .{});
++    self.on_after = S.after_paint.connect(clock, *StageClock, &onAfterPaint, self, .{});
++    clock.beginUpdating();
++}
++
++/// The widget leaves its clock, or goes.
++pub fn stop(self: *StageClock) void {
++    const clock = self.clock orelse return;
++    clock.endUpdating();
++    gobject.signalHandlerDisconnect(clock.as(gobject.Object), self.on_paint);
++    gobject.signalHandlerDisconnect(clock.as(gobject.Object), self.on_after);
++    clock.as(gobject.Object).unref();
++    self.clock = null;
++    self.core = null;
++}
++
++fn onPaint(_: *gdk.FrameClock, self: *StageClock) callconv(.c) void {
++    self.painted = true;
++}
++
++fn onAfterPaint(clock: *gdk.FrameClock, self: *StageClock) callconv(.c) void {
++    const painted = self.painted;
++    self.painted = false;
++    const core = self.core orelse return;
++    if (!hotty.stageMoves(core)) {
++        // The next move's first poses are made before a cycle asks.
++        hotty.stageRests(core, self.pace.unasked());
++        return self.stop();
++    }
++    const now = hotty.trace.clock();
++    const n = clock.getFrameCounter();
++    self.read(clock, n);
++    const first = self.first;
++    self.first = false;
++    // The first cycle's end tells nothing of the cycles that follow.
++    if (painted and !first) self.ends[@intCast(@mod(n, self.ends.len))] = .{ .frame = n, .at = now };
++    const at = if (first) 0 else self.pace.shownAt(now, painted);
++    hotty.trace.emit("term.stage.named", hotty.trace.now(), null, "\"frame\":{d},\"painted\":{d},\"at\":{d}", .{ n, @intFromBool(painted), at });
++    if (at != 0) hotty.stageShownAt(core, at);
++}
++
++/// Takes in the timings of the frames that were shown since it last
++/// looked. GDK's times are g_get_monotonic_time's, the trace's clock, in µs.
++fn read(self: *StageClock, clock: *gdk.FrameClock, n: i64) void {
++    var k: i64 = @max(self.upto + 1, n - 8);
++    while (k < n) : (k += 1) {
++        const t = clock.getTimings(k) orelse continue;
++        if (t.getComplete() == 0) break;
++        self.upto = k;
++        const shown = t.getPresentationTime();
++        const nominal = t.getRefreshInterval();
++        if (shown <= 0 or nominal <= 0) continue;
++        const e = self.ends[@intCast(@mod(k, self.ends.len))];
++        self.pace.note(
++            if (e.frame == k) e.at else null,
++            @as(u64, @intCast(shown)) * std.time.ns_per_us,
++            @as(u64, @intCast(nominal)) * std.time.ns_per_us,
++        );
++    }
++}
++
++const ms = std.time.ns_per_ms;
++
++test "Pace: a scene asked for by a cycle that painted is shown one frame after that cycle's" {
++    // A compositor that shows a frame at the refresh after its cycle.
++    var p: Pace = .{};
++    p.note(1001 * ms, 1008 * ms, 8 * ms);
++    try std.testing.expectEqual(@as(u64, 8 * ms), p.period);
++    try std.testing.expectEqual(@as(u64, 7 * ms), p.latency);
++    // The cycle after the frame shown at 1008 ends at 1009: its frame is
++    // shown at 1016, and the scene asked for now at 1024.
++    try std.testing.expectEqual(@as(u64, 1024 * ms), p.shownAt(1009 * ms, true));
++    // A cycle that ends a little sooner or later names the same frame.
++    try std.testing.expectEqual(@as(u64, 1024 * ms), p.shownAt(1008 * ms + 100, true));
++    try std.testing.expectEqual(@as(u64, 1024 * ms), p.shownAt(1011 * ms, true));
++    // A cycle that ends late in a refresh: its frame is still shown at the
++    // next one, 1016, unless it ends right before it.
++    try std.testing.expectEqual(@as(u64, 1024 * ms), p.shownAt(1014 * ms, true));
++    try std.testing.expectEqual(@as(u64, 1032 * ms), p.shownAt(1016 * ms - 100, true));
++    // The grid a little ahead of the display, by a frame's time that came
++    // late: the cycle right after the refresh still names the same frame.
++    try std.testing.expectEqual(@as(u64, 1024 * ms), p.shownAt(1008 * ms - 500 * std.time.ns_per_us, true));
++    // A frame shown a little late doesn't make it two refreshes.
++    var late = p;
++    late.latency = 8 * ms + 300 * std.time.ns_per_us;
++    try std.testing.expectEqual(@as(u64, 1024 * ms), late.shownAt(1009 * ms, true));
++    // A pose that no cycle asked for: drawn 4 ms on, shown half a refresh
++    // after that on average. A cycle's own name is never before it.
++    try std.testing.expectEqual(@as(u64, 8 * ms), p.unasked());
++    try std.testing.expect(p.shownAt(1009 * ms, true) >= 1009 * ms + p.unasked());
++    try std.testing.expect(p.shownAt(1015 * ms, true) >= 1015 * ms + p.unasked());
++    // Frames later, with no newer timing: still on the grid.
++    try std.testing.expectEqual(@as(u64, 1048 * ms), p.shownAt(1033 * ms, true));
++    // Long after the last frame shown the grid is no longer trusted.
++    try std.testing.expectEqual(@as(u64, 0), p.shownAt(1008 * ms + 9 * 8 * ms, true));
++}
++
++test "Pace: a compositor that shows a frame two refreshes after its cycle" {
++    var p: Pace = .{};
++    p.note(1001 * ms, 1016 * ms, 8 * ms);
++    try std.testing.expectEqual(@as(u64, 15 * ms), p.latency);
++    try std.testing.expectEqual(@as(u64, 1040 * ms), p.shownAt(1017 * ms, true));
++    try std.testing.expectEqual(@as(u64, 16 * ms), p.unasked());
++}
++
++test "Pace: a scene asked for by a cycle that painted nothing is shown as soon as a paint is" {
++    var p: Pace = .{};
++    p.note(1001 * ms, 1008 * ms, 8 * ms);
++    // Painted at about 1011, shown at the next refresh.
++    try std.testing.expectEqual(@as(u64, 1016 * ms), p.shownAt(1009 * ms, false));
++    // Two refreshes after its cycle: the second refresh after that paint.
++    p.note(1017 * ms, 1032 * ms, 8 * ms);
++    try std.testing.expectEqual(@as(u64, 1048 * ms), p.shownAt(1033 * ms, false));
++}
++
++test "Pace: the display's own period is measured, and nothing is named before a frame was shown" {
++    var p: Pace = .{};
++    try std.testing.expectEqual(@as(u64, 0), p.shownAt(1000 * ms, true));
++    // A display at 8.1 ms that GDK has at 8.333.
++    const nominal = 8333 * std.time.ns_per_us;
++    const real = 8100 * std.time.ns_per_us;
++    var shown: u64 = 1000 * ms;
++    for (0..24) |_| {
++        p.note(shown - 7 * ms, shown, nominal);
++        shown += real;
++    }
++    try std.testing.expect(p.period > real - 20 * std.time.ns_per_us and p.period < real + 20 * std.time.ns_per_us);
++    // A frame that was skipped doesn't double the period.
++    p.note(null, shown + real, nominal);
++    try std.testing.expect(p.period > real - 20 * std.time.ns_per_us and p.period < real + 20 * std.time.ns_per_us);
++    // A gap that is no refresh at all (the window was hidden) leaves it.
++    p.note(null, shown + 500 * ms, nominal);
++    try std.testing.expect(p.period > real - 20 * std.time.ns_per_us and p.period < real + 20 * std.time.ns_per_us);
++}
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index 250b6679..a0e62299 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -75,6 +75,45 @@ pub fn noteSnapshot(s: *Surface, widget: anytype) void {
+     hs.cadence.snapshot.store(trace.clock(), .release);
+ }
+ 
++/// Whether a clock moves a stage, as the host last said. The apprt paces
++/// such a stage by its display while it does (apprt/gtk/hotty_stage_clock.zig).
++/// Any thread.
++pub fn stageMoves(s: *Surface) bool {
++    return s.io.terminal_stream.handler.hotty.stage.moves.load(.acquire);
++}
++
++/// The frame that carries the scene the host makes next is shown at `at`,
++/// on the trace's clock. The loop tells the host (`Hotty.nameFrame`), and
++/// what is then due is painted. The apprt's thread.
++pub fn stageShownAt(s: *Surface, at: u64) void {
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.stage.shown_at.swap(at, .acq_rel) == at) return;
++    if (hs.wakeup) |*w| w.notify() catch {};
++}
++
++/// No stage moves any more. A pose that no frame asked for, as the next
++/// move's first, waits `lead` ns for its frame (0: not known). The loop
++/// tells the host (`Hotty.nameFrame`). The apprt's thread.
++pub fn stageRests(s: *Surface, lead: u64) void {
++    if (lead == 0) return;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    hs.stage.rest.store(lead, .release);
++    if (hs.wakeup) |*w| w.notify() catch {};
++}
++
++/// A stage that moves by the clock, paced by the display. The apprt reads
++/// `moves` and writes `shown_at`; the thread that has the host does the
++/// rest.
++const StagePace = struct {
++    moves: std.atomic.Value(bool) = .init(false),
++    shown_at: std.atomic.Value(u64) = .init(0),
++    /// The time the host was last told.
++    named: u64 = 0,
++    /// The lead to tell the host once no stage moves (`stageRests`), 0
++    /// when it was told.
++    rest: std.atomic.Value(u64) = .init(0),
++};
++
+ /// Only the paint thread waits. Deltas still reach Blitz and replies
+ /// still leave in order. Never extend the deadline for a waiting paint.
+ const Cadence = struct {
+@@ -516,7 +555,8 @@ pub const trace = struct {
+         return clock();
+     }
+ 
+-    fn clock() u64 {
++    /// The time on the shared clock, in ns, stamps on or off.
++    pub fn clock() u64 {
+         var ts: std.c.timespec = undefined;
+         _ = std.c.clock_gettime(clock_id, &ts);
+         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+@@ -961,11 +1001,18 @@ extern fn hotty_inlet_set_updating(i: *const Inlet, open: bool) u64;
+ extern fn hotty_host_update_owed(h: *Host, after: u64, waited_us: *u64) u64;
+ extern fn hotty_host_has_dirty(h: *const Host) bool;
+ extern fn hotty_host_next_frame(h: *Host) i64;
++/// A stage paced by the display. Whether a clock moves a stage that is
++/// placed and seen; and that what the next render makes is shown `us` from
++/// now. While a stage moves, that names the frame its next pose is of.
++/// Between moves it names none: it is then how long a pose that no call
++/// names waits for its frame.
++extern fn hotty_host_stage_moves(h: *const Host) bool;
++extern fn hotty_host_frame_shown_in(h: *Host, us: u64) bool;
+ extern fn hotty_host_redeliver(h: *Host, surface: [*:0]const u8) void;
+ extern fn hotty_host_render(h: *Host, ctx: ?*anyopaque, cb: FrameFn) void;
+ extern fn hotty_host_set_loops(h: *Host, cb: ?LoopsFn) void;
+ const FeedbackFn = *const fn (?*anyopaque, [*:0]const u8, *const hotty_layers.FeedbackUpdate) callconv(.c) bool;
+-const SetFeedbackFn = *const fn (*Host, u32, ?FeedbackFn) callconv(.c) bool;
++extern fn hotty_host_set_feedback_layers(h: *Host, kind: u32, cb: ?FeedbackFn) bool;
+ extern fn hotty_host_events(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_reset(h: *Host, fx: ?*const Effects) void;
+ extern fn hotty_host_unplaced(h: *Host, surface: [*:0]const u8, fx: ?*const Effects) void;
+@@ -1507,6 +1554,7 @@ pub const Hotty = struct {
+     paint_thread: ?std.Thread = null,
+     paint_wanted: bool = false,
+     cadence: Cadence = .{},
++    stage: StagePace = .{},
+     /// The paint asked for shows the program's output (`wantPaint`), and
+     /// holds the renderer until it is in. A paint for input the host
+     /// handles alone (`inputPaint`) holds nothing: no cells change with
+@@ -2692,6 +2740,7 @@ pub const Hotty = struct {
+             if (self.host) |h| paint: {
+                 // A batch begun since waits for its own end.
+                 if (t.modes.get(.synchronized_output)) break :paint;
++                self.nameFrame(h);
+                 if (hotty_host_has_dirty(h)) {
+                     // A worker can wake us again to collect an asynchronous
+                     // render. Only time the paint requested by output.
+@@ -2876,6 +2925,7 @@ pub const Hotty = struct {
+         const loop = self.loop orelse return;
+         const timer = self.timer orelse return;
+         self.see(t, h);
++        self.stage.moves.store(hotty_host_stage_moves(h), .release);
+         var ms = hotty_host_next_frame(h);
+         if (ms < 0) return; // nothing plays: a timer set before finds nothing and stops
+         if (self.loop_thread != std.Thread.getCurrentId()) {
+@@ -2927,11 +2977,40 @@ pub const Hotty = struct {
+         }
+         if (self.hostReady()) |h| {
+             self.redeliverAsked(h);
++            self.nameFrame(h);
+             if (!t.modes.get(.synchronized_output) and hotty_host_has_dirty(h)) self.wantPaint(t, null);
+         }
+         self.schedule(t);
+     }
+ 
++    /// Tells the host when the frame is shown that carries its next scene
++    /// of a stage that moves, if the apprt named a time since it was last
++    /// told (`stageShownAt`). The stage is then due, with the pose of that
++    /// time, so the paint that follows makes one scene for one frame of the
++    /// display. A time that has passed is now. Without it the host paces
++    /// the stage by its own grid (`hotty_host_next_frame`). The caller
++    /// holds the lock and has the host.
++    fn nameFrame(self: *Hotty, h: *Host) void {
++        // Between moves the call sets the lead of the poses that no name
++        // made, and asks for nothing: a move's first poses are then of
++        // about the time their frames are shown, and the first name comes
++        // after them. During a move every call sets it, so this one waits
++        // until none moves.
++        if (self.stage.rest.load(.acquire) != 0 and !hotty_host_stage_moves(h)) {
++            const lead = self.stage.rest.swap(0, .acq_rel) / std.time.ns_per_us;
++            _ = hotty_host_frame_shown_in(h, lead);
++            trace.emit("term.stage.rest", trace.now(), null, "\"us\":{d}", .{lead});
++        }
++        const shown = self.stage.shown_at.load(.acquire);
++        if (shown == 0 or shown == self.stage.named) return;
++        self.stage.named = shown;
++        // Only while one moves: a call before that sets the lead above.
++        if (!hotty_host_stage_moves(h)) return;
++        const in = (shown -| trace.clock()) / std.time.ns_per_us;
++        _ = hotty_host_frame_shown_in(h, in);
++        trace.emit("term.stage.shown_in", trace.now(), null, "\"us\":{d}", .{in});
++    }
++
+     /// What became of a surface's placement since `prune` last looked.
+     const Fate = enum {
+         /// As it was: placed, or hidden with its image kept.
+@@ -3124,12 +3203,8 @@ pub const Hotty = struct {
+                 self.feedback_checked = true;
+                 const opt = std.posix.system.getenv("HOTTY_FEEDBACK_LAYERS");
+                 if (opt == null or !std.mem.eql(u8, std.mem.span(opt.?), "0")) {
+-                    // The pinned library may predate the optional presenter.
+-                    const register: ?SetFeedbackFn = @extern(SetFeedbackFn, .{
+-                        .name = "hotty_host_set_feedback_layers",
+-                        .linkage = .weak,
+-                    });
+-                    if (register) |set| {
++                    {
++                        const set = hotty_host_set_feedback_layers;
+                         const panes = std.posix.system.getenv("HOTTY_PANE_LAYERS");
+                         const paired = panes == null or !std.mem.eql(u8, std.mem.span(panes.?), "0");
+                         ls.pane_layers.store(paired, .release);
