@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Wed, 30 Dec 2026 22:49:44 +0100
+Subject: [PATCH 74/74] hottyterm: a hidden surface placed again gets its
+ picture in its layer
+
+A surface that is a layer (above the text) and is hidden kept its image,
+but the image had missed whatever its layer took alone: parts of
+frames, a stage's scenes. So it could rarely be shown again, and a place
+made a new one: the frame converted to straight alpha, transmitted, and
+converted back to seed a new layer, 15 ms for a surface of 2700 by 1400
+pixels, on the thread that reads the program's output, inside the update
+that placed it. Where the image had missed nothing it was shown as it
+was at the hide, and what the program changed while it was hidden came
+a frame later: outside an update the old picture was on the screen
+first.
+
+Now such a surface's image is behind from the hide on, and is kept for
+its id, its size and its placement only. Placed again at its size, the
+surface keeps the image and its placement, its layer starts clear, and
+the host is asked for the surface's frame, which goes into the layer
+alone, one copy. It is painted on the paint thread, and nothing on the
+reader's, when the place stands alone; when the same update places
+another surface anew, that place renders at once and takes this frame
+with it, on the reader's thread (2.2 ms of paint and 2.2 ms of delivery
+at 3.88 MP). The picture is always the surface as it is. The layer
+starts with clear pixels at a version of its own, because the presenters
+keep a texture for an image's id and would show the one from before the
+hide; a frame of a part can't be its first, and asks for a whole one.
+
+The image takes no frames while the surface is such a layer. Its pixels
+are cleared at the hide, and where the system can take the memory under
+them back in place (Linux), it does: the image stays a valid, clear
+image of its size to whoever reads it, and holds no memory until
+something is written there, 15 MB for a surface of that size, hidden or
+shown. A surface that stops being a layer (the other screen, a window
+whose layers go) gets its image back from a whole frame, and shows
+nothing of an old one meanwhile.
+
+Surfaces that are no layers (under the text, backdrops) keep their
+image through a hide, as before.
+
+No line is added to upstream's files: the change is in
+src/termio/hotty.zig and src/renderer/hotty_layers.zig.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/renderer/hotty_layers.zig | 129 +++++++++++++++-
+ src/termio/hotty.zig          | 269 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 392 insertions(+), 6 deletions(-)
+
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 00490a92..05e0bc9c 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -795,6 +795,12 @@ const Layer = struct {
+     pending: Damage = .{},
+     /// It took a part of a frame, which its image did not (`behind`).
+     parts: bool = false,
++    /// Its image has none of its pixels and takes none (`Layers.keepAlone`):
++    /// a whole frame is the layer's only.
++    alone: bool = false,
++    /// It has no picture yet, only clear pixels (`Layers.keepAlone`), and
++    /// takes a whole frame first.
++    blank: bool = false,
+     /// Stamped at each write from the layers' count (`Layers.stamp`), so
+     /// no two layers' pixels share one: what the apprt took is current
+     /// while its version is this one.
+@@ -1061,6 +1067,7 @@ const Layer = struct {
+         if (replaces) self.pending.len = 0;
+         for (rs) |r| self.pending.add(r);
+         self.newest = b;
++        self.blank = false;
+         self.version = version;
+         if (self.take_off) self.dropLoops();
+         return copied;
+@@ -1536,6 +1543,11 @@ pub const Layers = struct {
+         defer self.unlock();
+         const l = self.layers.getPtr(name) orelse return false;
+         if (l.feedback != null and !full) return false;
++        // A part of a picture it has none of: the whole is asked for.
++        if (l.blank and !full) {
++            _ = self.appendRedelivery(name, null);
++            return false;
++        }
+         const stamp = self.stamp + 1;
+         var waits = false;
+         if (l.w == w and l.h == h) {
+@@ -1735,6 +1747,8 @@ pub const Layers = struct {
+         premultiply(l.newest.?.data);
+         l.dropFeedback();
+         l.parts = false;
++        // The image has these pixels: it takes the whole frames again.
++        l.alone = false;
+         l.cells = cells;
+         self.stamp = stamp;
+         return true;
+@@ -1883,7 +1897,72 @@ pub const Layers = struct {
+     /// (within a sync): an image takes only the whole frames.
+     pub fn behind(self: *Layers, name: []const u8) bool {
+         const l = self.layers.getPtr(name) orelse return false;
+-        return l.parts or l.feedback != null;
++        return l.parts or l.feedback != null or l.alone;
++    }
++
++    /// Surface `name` is a layer of image `image_id` from now on, `w` by
++    /// `h`, and its image is behind for good (`Layer.alone`): a surface
++    /// that was hidden and is placed again at its size, whose image missed
++    /// what its layer took before the hide. The layer starts with clear
++    /// pixels at a version of their own, so no presenter keeps a texture
++    /// of the image's from before the hide, and the picture is the first
++    /// whole frame (`blank`), which the caller asks for. Nothing is
++    /// converted and no image is made: the frame is copied once, into the
++    /// layer.
++    ///
++    /// One that is such a layer already stays as it is. False if `name`
++    /// is another kind of layer, or there is no memory: the caller places
++    /// it with a new image, as before. Not within a sync.
++    pub fn keepAlone(self: *Layers, name: []const u8, image_id: u32, w: u32, h: u32) bool {
++        if (!self.on() or w == 0 or h == 0) return false;
++        self.lock();
++        defer self.unlock();
++        if (self.layers.getPtr(name)) |l| return l.alone and l.image_id == image_id and l.w == w and l.h == h;
++        const owned = alloc.dupe(u8, name) catch return false;
++        var l: Layer = .{
++            .image_id = image_id,
++            .w = w,
++            .h = h,
++            .version = self.stamp + 1,
++            .feedback_generation = self.feedback_generation,
++            .alone = true,
++            .blank = true,
++        };
++        const b = l.writable() orelse {
++            alloc.free(owned);
++            return false;
++        };
++        @memset(b.data, 0);
++        b.stale.len = 0;
++        l.newest = b;
++        self.layers.put(alloc, owned, l) catch {
++            alloc.free(owned);
++            l.deinit();
++            return false;
++        };
++        self.stamp += 1;
++        return true;
++    }
++
++    /// Whether layer `name` has no picture yet (`keepAlone`).
++    pub fn blank(self: *Layers, name: []const u8) bool {
++        self.lock();
++        defer self.unlock();
++        const l = self.layers.getPtr(name) orelse return false;
++        return l.blank;
++    }
++
++    /// Whether layer `name`'s image takes none of its frames (`keepAlone`).
++    pub fn alone(self: *Layers, name: []const u8) bool {
++        self.lock();
++        defer self.unlock();
++        return self.aloneSynced(name);
++    }
++
++    /// `alone`, within a sync.
++    pub fn aloneSynced(self: *Layers, name: []const u8) bool {
++        const l = self.layers.getPtr(name) orelse return false;
++        return l.alone;
+     }
+ 
+     /// Lets go of surface `name`'s layer (within a sync).
+@@ -2176,6 +2255,54 @@ test "a layer's image is behind until a whole frame" {
+     try std.testing.expect(!ls.behind("b"));
+ }
+ 
++test "a layer of its own starts clear, takes a whole frame first, and stays through a sync" {
++    var ls: Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var changed: std.ArrayListUnmanaged(Rect) = .empty;
++    defer Layers.freeRects(&changed);
++    // The image's pixels, from before the hide: the layer has none of them.
++    const old: [16]u8 = @splat(255);
++    try std.testing.expect(ls.keepAlone("s", 7, 2, 2));
++    try std.testing.expect(ls.blank("s") and ls.alone("s") and ls.composited(7));
++    {
++        const t = ls.take(7, 0, &changed).?;
++        defer t.buffer.release();
++        try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), t.buffer.data);
++    }
++    // A sync that names it with its image leaves it as it is.
++    ls.beginSync();
++    ls.keep("s", 7, 2, 2, &old);
++    _ = ls.endSync();
++    try std.testing.expect(ls.blank("s"));
++    // A part of a frame is not taken, and the whole is asked for.
++    const new: [16]u8 = @splat(9);
++    try std.testing.expect(!ls.write("s", 2, 2, &new, 8, &.{.{ .x = 0, .y = 0, .w = 1, .h = 1 }}, false));
++    var names: std.ArrayListUnmanaged(Redelivery) = .empty;
++    defer Layers.freeNames(&names);
++    ls.takeRedelivers(&names);
++    try std.testing.expectEqual(1, names.items.len);
++    try std.testing.expectEqualStrings("s", names.items[0].name);
++    // The whole frame is its picture; the image is behind from then on.
++    try std.testing.expect(ls.write("s", 2, 2, &new, 8, &.{}, true));
++    try std.testing.expect(!ls.blank("s") and ls.alone("s"));
++    ls.beginSync();
++    try std.testing.expect(ls.behind("s"));
++    ls.keep("s", 7, 2, 2, &old);
++    _ = ls.endSync();
++    const t = ls.take(7, 0, &changed).?;
++    defer t.buffer.release();
++    try std.testing.expectEqualSlices(u8, &new, t.buffer.data);
++    // Again for the same image it stays; a layer of another kind refuses.
++    try std.testing.expect(ls.keepAlone("s", 7, 2, 2));
++    try std.testing.expect(!ls.blank("s"));
++    ls.beginSync();
++    ls.keep("s", 7, 2, 2, &old);
++    ls.keep("o", 8, 2, 2, &old);
++    _ = ls.endSync();
++    try std.testing.expect(!ls.keepAlone("o", 8, 2, 2));
++}
++
+ test "a sync lets go of what it does not keep" {
+     var ls: Layers = .{};
+     defer ls.deinit();
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index a0e62299..a836c8a4 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -1272,8 +1272,12 @@ const Placed = struct {
+     /// Hidden (SPEC §5.4): no placement, and the image kept to show again.
+     hidden: bool = false,
+     /// The image missed what its layer took before the layer went, so it
+-    /// can't be shown again without a new frame.
++    /// can't be shown again without a new frame. Placed again at its size
++    /// as a layer, the surface keeps the image for its placement only
++    /// (`showKept`), and this stays until the image has a whole frame.
+     behind: bool = false,
++    /// Its image's pixels were let go (`hidAway`): it is clear since.
++    cleared: bool = false,
+     /// A backdrop (hotty 0.6's V6-06): drawn under the cells.
+     backdrop: bool = false,
+     /// The screen whose image storage holds it.
+@@ -1755,6 +1759,10 @@ pub const Hotty = struct {
+             const layer = !p.hidden and !p.backdrop and p.z >= 0 and p.screen == t.screens.active_key;
+             if (!layer) {
+                 if (ls.has(name)) {
++                    // Placed, with an image from before a hide
++                    // (`showKept`): none of that is shown while the whole
++                    // frame, asked for below, is on its way.
++                    if (!p.hidden and ls.aloneSynced(name)) self.clearImage(t, p.*);
+                     letGo(ls, name, p);
+                     if (self.host) |h| if (!self.painting) {
+                         const z = self.alloc.dupeSentinel(u8, name, 0) catch continue;
+@@ -1762,6 +1770,7 @@ pub const Hotty = struct {
+                         hotty_host_redeliver(h, z.ptr);
+                     };
+                 }
++                self.hidAway(t, p);
+                 continue;
+             }
+             const img = t.screens.active.kitty_images.imageById(p.image_id) orelse continue;
+@@ -2264,9 +2273,14 @@ pub const Hotty = struct {
+         var pending = false;
+         for (self.places.items) |*p| {
+             const elsewhere = self.placesElsewhere(t, p.*);
+-            p.shown = self.show(t, p.*);
++            p.shown = self.showKept(t, self.layers(), p.*) or self.show(t, p.*);
+             if (p.shown) {
+                 if (elsewhere) self.moved(p.surface);
++                // Its layer has no picture yet (`showKept`): the whole
++                // frame comes with the next paint, to the layer alone.
++                if (self.layers().blank(p.surface)) {
++                    if (self.hostReady()) |h| self.redeliver(h, p.surface.ptr);
++                }
+                 continue;
+             }
+             pending = true;
+@@ -2354,6 +2368,102 @@ pub const Hotty = struct {
+         return true;
+     }
+ 
++    /// Places a surface again whose image is behind (`Placed.behind`), at
++    /// its size and as a layer: the image and its placement are kept, for
++    /// the place alone, and the layer has the picture, none of it yet
++    /// (`Layers.keepAlone`). So nothing of the surface is shown until its
++    /// whole frame is in the layer, as with a new placement, but no image
++    /// is made for it and nothing is drawn on this thread: making the
++    /// frame the image again took 15 ms for a surface of 2700 by 1400
++    /// pixels, inside the update that placed it. The old pixels stay in
++    /// the image, which nothing draws while the surface is a layer
++    /// (`syncLayers` clears them if it stops being one).
++    ///
++    /// False if it is not such a surface, or can't be a layer: `show`
++    /// decides then, and what it refuses is placed with a new image.
++    fn showKept(self: *Hotty, t: *terminal.Terminal, ls: *hotty_layers.Layers, p: Place) bool {
++        const e = self.placed.getPtr(p.surface) orelse return false;
++        if (!e.behind or !ls.on()) return false;
++        if (e.cols != p.cols or e.rows != p.rows or e.screen != t.screens.active_key) return false;
++        if (p.backdrop or p.z < 0) return false;
++        const screen = t.screens.get(e.screen) orelse return false;
++        const img = screen.kitty_images.images.get(e.image_id) orelse return false;
++        if (img.format != .rgba or img.compression != .none) return false;
++        // A cell of another height since: the frame is of another size,
++        // and goes the way of a new placement.
++        if (e.row_px != self.cell_h) return false;
++        var cmd: kitty.graphics.Command = .{
++            .control = .{ .display = self.display(e.image_id, p) },
++            .quiet = .ok,
++        };
++        if (!self.exec(t, &cmd)) return false;
++        if (!ls.keepAlone(p.surface, e.image_id, img.width, img.height)) {
++            self.deletePlacement(t, e.*);
++            return false;
++        }
++        trace.instant("term.place.kept");
++        e.win = p.win;
++        e.cut_top = 0;
++        e.cut_bottom = 0;
++        e.row_px = self.cell_h;
++        e.z = p.z;
++        e.created = p.created;
++        e.backdrop = p.backdrop;
++        e.hidden = false;
++        keepImage(t, e.*);
++        if (p.move_cursor) moveCursor(t, p.win.h);
++        return true;
++    }
++
++    /// A hidden surface that is a layer when it is shown gets its picture
++    /// in the layer when it is placed again (`showKept`), drawn then: what
++    /// changed while it was hidden is in it, where its image would show
++    /// the surface as it was at the hide. So its image is behind from the
++    /// hide on, whether or not it missed a frame, and is never drawn
++    /// again. It is kept for its id, its size and its placement, and its
++    /// pixels go (`clearPixels`): 15 MB for a surface of 2700 by 1400. It
++    /// is a clear image then, to whoever reads it. (`syncLayers`, with the
++    /// layers on.)
++    fn hidAway(self: *Hotty, t: *terminal.Terminal, p: *Placed) void {
++        if (!p.hidden or p.backdrop or p.z < 0) return;
++        p.behind = true;
++        if (p.cleared) return;
++        self.clearImage(t, p.*);
++        p.cleared = true;
++    }
++
++    /// Clears a surface's image, which has an old picture.
++    fn clearImage(self: *Hotty, t: *terminal.Terminal, p: Placed) void {
++        const screen = t.screens.get(p.screen) orelse return;
++        const storage = &screen.kitty_images;
++        const img = storage.images.getPtr(p.image_id) orelse return;
++        if (img.compression != .none) return;
++        const pixels = img.data.bytes() orelse return;
++        clearPixels(@constCast(pixels));
++        storage.markImageRegionChanged(global.io(), self.alloc, img, .{ .x = 0, .y = 0, .width = img.width, .height = img.height });
++    }
++
++    /// Sets `px` to zero. Where the system can take the memory under it
++    /// back and give zeros when it is next read (Linux, for memory of the
++    /// process's own), the whole pages of it go that way, and cost
++    /// nothing until something is written there. The buffer stays whole
++    /// and valid: a clear image of its size.
++    fn clearPixels(px: []u8) void {
++        const page = std.heap.pageSize();
++        if (builtin.os.tag == .linux and px.len >= 16 * page) {
++            const start = @intFromPtr(px.ptr);
++            const from = std.mem.alignForward(usize, start, page);
++            const to = std.mem.alignBackward(usize, start + px.len, page);
++            const whole: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(from);
++            if (std.posix.madvise(whole, to - from, std.posix.MADV.DONTNEED)) {
++                @memset(px[0 .. from - start], 0);
++                @memset(px[to - start ..], 0);
++                return;
++            } else |_| {}
++        }
++        @memset(px, 0);
++    }
++
+     /// Sets every placement's source rectangle to its window at the cell
+     /// size now. A placement keeps the one `display` gave it, in device
+     /// pixels, so after a zoom-in it showed only the top left of the new,
+@@ -3549,6 +3659,8 @@ pub const Hotty = struct {
+             {
+                 sink.layered = true;
+                 if (!full) return;
++                // Its image takes none of it (`showKept`).
++                if (sink.layers.alone(std.mem.span(surface))) return;
+             }
+             self.collect(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, rects[0..nrects], full) catch
+                 log.warn("hotty: surface {s} not updated, out of memory", .{surface});
+@@ -3616,7 +3728,7 @@ pub const Hotty = struct {
+             return true;
+         }
+ 
+-        const placed = self.placed.get(name) orelse return true;
++        const placed = self.placed.getPtr(name) orelse return true;
+         const screen = t.screens.get(placed.screen) orelse return true;
+         const storage = &screen.kitty_images;
+         const img = storage.images.getPtr(placed.image_id) orelse return true;
+@@ -3633,6 +3745,8 @@ pub const Hotty = struct {
+         };
+         // The image has the pixels now.
+         f.data = &.{};
++        placed.cleared = false;
++        if (!placed.hidden) placed.behind = false;
+         return true;
+     }
+ 
+@@ -3749,13 +3863,14 @@ pub const Hotty = struct {
+         // A layer's frame needs no image, only its size when that changes.
+         if (self.layers().writeCells(name, w, h, frame, stride, layerRects(rects, nrects), full, sink.cells, sink.mark)) {
+             self.layered = true;
+-            if (!full) {
++            // A part, or a whole that its image takes none of (`showKept`).
++            if (!full or self.layers().alone(name)) {
+                 ctx.drew = drew;
+                 return;
+             }
+         }
+ 
+-        const placed = self.placed.get(name) orelse return;
++        const placed = self.placed.getPtr(name) orelse return;
+         const screen = t.screens.get(placed.screen) orelse return;
+         const storage = &screen.kitty_images;
+         const img = storage.images.getPtr(placed.image_id) orelse return;
+@@ -3774,7 +3889,10 @@ pub const Hotty = struct {
+             if (self.layers().takeLeft(name, w, h, data, sink.cells)) self.layered = true;
+             self.alloc.free(data);
+             log.warn("hotty: surface {s} not updated: {}", .{ name, err });
++            return;
+         };
++        placed.cleared = false;
++        if (!placed.hidden) placed.behind = false;
+     }
+ 
+     /// Writes each rectangle into the image's pixels, as an `a=f` edit of
+@@ -7610,6 +7728,147 @@ test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
+     }
+ }
+ 
++test "Hotty.clearPixels: a large buffer is clear and whole after its pages went" {
++    const t = std.testing;
++    const page = std.heap.pageSize();
++    // Not on a page's edge at either end.
++    const all = try t.allocator.alloc(u8, 64 * page + 300);
++    defer t.allocator.free(all);
++    @memset(all, 255);
++    const px = all[100 .. all.len - 50];
++    Hotty.clearPixels(px);
++    try t.expect(std.mem.allEqual(u8, px, 0));
++    // What is beside it is untouched, and it can be written again.
++    try t.expect(std.mem.allEqual(u8, all[0..100], 255) and std.mem.allEqual(u8, all[all.len - 50 ..], 255));
++    @memset(px, 7);
++    try t.expect(std.mem.allEqual(u8, px, 7));
++}
++
++test "Hotty.showKept: a hidden surface whose image is behind is placed again with a layer that has none of the old picture" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const old: [64]u8 = @splat(255);
++    try s.kitty_images.addImage(io, alloc, s, .{ .id = id_base, .width = 4, .height = 4, .format = .rgba, .data = .{ .complete = try alloc.dupe(u8, &old) } });
++
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    const win: Window = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .screen = .primary, .row_px = 4, .hidden = true });
++    const placed = hs.placed.getPtr("s").?;
++    // Under the text it is no layer: its image stays as it is, to be shown.
++    placed.z = -1;
++    hs.hidAway(&term, placed);
++    try t.expect(!placed.behind and !placed.cleared);
++    placed.z = 1;
++    placed.behind = true;
++    var place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .move_cursor = false };
++    defer alloc.free(place.surface);
++    const key: kitty.graphics.ImageStorage.PlacementKey = .{ .image_id = id_base, .placement_id = .{ .tag = .external, .id = 1 } };
++
++    var ls: hotty_layers.Layers = .{};
++    defer ls.deinit();
++    var changed: std.ArrayListUnmanaged(hotty_layers.Rect) = .empty;
++    defer hotty_layers.Layers.freeRects(&changed);
++
++    // With no layers the image would be drawn: not this way. Nor under
++    // the text, at another size, or at a cell of another height.
++    try t.expect(!hs.showKept(&term, &ls, place));
++    ls.enabled.store(true, .release);
++    place.z = -1;
++    try t.expect(!hs.showKept(&term, &ls, place));
++    place.z = 1;
++    place.cols = 2;
++    try t.expect(!hs.showKept(&term, &ls, place));
++    place.cols = 1;
++    hs.cell_h = 5;
++    try t.expect(!hs.showKept(&term, &ls, place));
++    hs.cell_h = 4;
++    try t.expect(placed.hidden and s.kitty_images.placements.get(key) == null and !ls.composited(id_base));
++
++    // Hidden, the image is never drawn again, whether it missed a frame
++    // or not: its pixels go, and it is kept for its id, its size and its
++    // place, a clear image.
++    placed.behind = false;
++    hs.hidAway(&term, placed);
++    try t.expect(placed.behind and placed.cleared);
++    {
++        const img = s.kitty_images.images.get(id_base).?;
++        try t.expectEqual([2]u32{ 4, 4 }, [2]u32{ img.width, img.height });
++        try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), img.data.bytes().?);
++    }
++
++    // Placed: the image and its id stay, the placement is back, and the
++    // layer is clear, at a version no presenter has.
++    try t.expect(hs.showKept(&term, &ls, place));
++    try t.expect(!placed.hidden and placed.behind and placed.image_id == id_base);
++    try t.expect(s.kitty_images.placements.get(key) != null);
++    try t.expect(ls.composited(id_base) and ls.blank("s"));
++    var version: u64 = 0;
++    {
++        const taken = ls.take(id_base, 0, &changed).?;
++        defer taken.buffer.release();
++        version = taken.version;
++        try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), taken.buffer.data);
++    }
++
++    // The whole frame is the layer's, and the image takes none of it: no
++    // frame is collected for the terminal.
++    const new: [64]u8 = @splat(7);
++    const none: [*]const Rect = &[_]Rect{};
++    {
++        var paint: Hotty.Paint = .{ .alloc = alloc, .sink = .{ .layers = &ls }, .placing = &.{} };
++        defer paint.deinit();
++        Hotty.Paint.onFrame(&paint.sink, "s", 4, 4, &new, 16, none, 0, true);
++        try t.expect(paint.sink.layered);
++        try t.expectEqual(0, paint.frames.items.len);
++    }
++    {
++        const taken = ls.take(id_base, version, &changed).?;
++        defer taken.buffer.release();
++        try t.expectEqualSlices(u8, &new, taken.buffer.data);
++    }
++    // The image took nothing of it: clear, at its size.
++    try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), s.kitty_images.images.get(id_base).?.data.bytes().?);
++
++    // Placed again while shown (a move): the same layer, with its picture.
++    try t.expect(hs.showKept(&term, &ls, place));
++    try t.expect(!ls.blank("s"));
++
++    // Hidden again, its image is behind as before, and the next place
++    // starts clear again: nothing of an older picture.
++    hs.deletePlacement(&term, placed.*);
++    placed.hidden = true;
++    ls.beginSync();
++    Hotty.letGo(&ls, "s", placed);
++    _ = ls.endSync();
++    try t.expect(placed.behind and !hs.show(&term, place));
++    try t.expect(hs.showKept(&term, &ls, place));
++    try t.expect(ls.blank("s"));
++    const taken = ls.take(id_base, 0, &changed).?;
++    defer taken.buffer.release();
++    try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), taken.buffer.data);
++}
++
++test "Hotty.clearImage: a placed surface that stops being a layer shows none of an image from before its hide" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const old: [64]u8 = @splat(255);
++    try s.kitty_images.addImage(io, alloc, s, .{ .id = id_base, .width = 4, .height = 4, .format = .rgba, .data = .{ .complete = try alloc.dupe(u8, &old) } });
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 1, .rows = 1, .win = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .z = 1, .created = 0, .screen = .primary, .behind = true });
++    hs.clearImage(&term, hs.placed.get("s").?);
++    try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), s.kitty_images.images.get(id_base).?.data.bytes().?);
++}
++
+ /// A surface of 2 by 4 cells at a cell of 4 by 4 pixels, shown at (1, 2)
+ /// of a terminal of 6 by 8, for the tests of a placement a scroll cuts.
+ const CutCase = struct {

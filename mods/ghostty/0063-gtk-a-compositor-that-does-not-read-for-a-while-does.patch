@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Thu, 24 Dec 2026 01:26:27 +0100
-Subject: [PATCH 63/73] gtk: a compositor that does not read for a while does
+Subject: [PATCH 63/74] gtk: a compositor that does not read for a while does
  not end the window
 
 GTK flushes the display before it polls, and exits the process when the

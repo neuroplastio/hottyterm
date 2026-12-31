@@ -11,12 +11,13 @@ update begins and ends (`hotty_inlet_set_updating`), and the hold asks
 which update still waits for a frame (`hotty_host_update_owed`). Only a
 change of layout holds: an update in which a surface was placed anew,
 moved, resized, hidden or deleted. A placement that says what the surface
-has already is no change. An update of content alone is shown as it
-comes, its cells at once, so typing waits for nothing. When the oldest
-update is in and a later one still waits, the renderer draws a frame
-before it is held again. The hold ends 250 ms after the end of the oldest
-update that isn't shown (it was 100 ms), and reaching that is stamped in
-the trace (`term.hold.limit`).
+has already is no change; one of a hidden surface is, and its frame is
+asked for anew (the hidden-layer patch), so that update waits for it. An
+update of content alone is shown as it comes, its cells at once, so typing
+waits for nothing. When the oldest update is in and a later one still
+waits, the renderer draws a frame before it is held again. The hold ends
+250 ms after the end of the oldest update that isn't shown (it was 100
+ms), and reaching that is stamped in the trace (`term.hold.limit`).
 
 **Why we carry it:** a terminal must not show a state from inside a
 synchronized update (SPEC §6.3). A surface drawn on another thread is

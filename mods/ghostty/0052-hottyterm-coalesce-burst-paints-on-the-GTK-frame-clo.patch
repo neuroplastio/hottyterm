@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Sun, 20 Dec 2026 21:06:27 +0100
-Subject: [PATCH 52/73] hottyterm: coalesce burst paints on the GTK frame clock
+Subject: [PATCH 52/74] hottyterm: coalesce burst paints on the GTK frame clock
 
 Apply each delta and briefly wait for the next pose if two would land in the same refresh. Use the Zig 0.17 condition wait that accounts for signals racing with timeout. Two added lines in upstream files.
 ---

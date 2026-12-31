@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Tue, 22 Dec 2026 22:22:30 +0100
-Subject: [PATCH 53/73] hottyterm: keep GTK touch ownership and cancels
+Subject: [PATCH 53/74] hottyterm: keep GTK touch ownership and cancels
 
 Check whether hotty owns a touch again when the press bubbles up, since
 GTK's capture-phase drag can run first, and pass a touch cancel on even
