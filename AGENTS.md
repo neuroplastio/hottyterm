@@ -34,7 +34,7 @@ neuroplastio/hotty) through hotty-blitz's C ABI, and nothing else.
   requires a vouch and discloses AI use; contributing there is the
   maintainer's own act.
 - **Not Ghostty.** Ghostty's name and icon are its non-profit's trademarks.
-  Say "a fork of Ghostty", never call hottyterm Ghostty, and do not publish a
+  Say "a modified Ghostty", never call hottyterm Ghostty, and do not publish a
   build under Ghostty's name or icon.
 - **Branding is generated, not patched.** `scripts/brand.py` applies
   `brand/` as one commit on top of the patches and regenerates it every time.
