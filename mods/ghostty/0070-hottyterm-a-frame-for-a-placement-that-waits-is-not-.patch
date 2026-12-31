@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 28 Dec 2026 05:42:05 +0100
-Subject: [PATCH 70/74] hottyterm: a frame for a placement that waits is not
+Subject: [PATCH 70/75] hottyterm: a frame for a placement that waits is not
  the old layer's
 
 A surface placed again at another size has no image of that size, so

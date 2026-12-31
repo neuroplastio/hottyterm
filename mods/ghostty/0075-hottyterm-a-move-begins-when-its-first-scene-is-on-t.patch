@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hotty Agent <hotty@neuroplast.io>
+Date: Thu, 31 Dec 2026 04:02:01 +0100
+Subject: [PATCH 75/75] hottyterm: a move begins when its first scene is on the
+ screen
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A stage's move begins when the frame that carries its first scene is on
+the screen (SPEC §9.14). The fork told the host that a scene was shown
+when it had drawn it, with no time, a wake later, and the host counted
+the move from the time the first pose was made for. That pose is made
+when the plan arrives, and its frame is shown 4 to 20 ms after that,
+later when the first paint is heavy. The second frame was named exactly
+and made up the difference at once: a step of 9 to 24 ms at the second
+frame of a move whose first paint is heavy.
+
+Now the host hears when each scene's frame is on the screen
+(`hotty_host_scene_shown_in`, with `hotty_host_set_tells_shown_time`
+set), before the name of the frame after it, and sets the move's start
+by the first scene's. GTK's frame clock gives the times. The first
+scene is drawn in a cycle that no frame shown asked for, so its frame's
+time is a guess there: on the display's grid, or, where the display has
+shown such frames at once (a variable rate, a compositor that draws on
+demand), as long after the cycle as those were. When the display says
+when it showed that frame, the time is said again if it was off, and
+the host moves the start by the difference. The frame between the two
+was made on the guess and carries its error; the frames after it don't.
+
+With that the first cycle of a move names a frame again, the one after
+its own, where the stage clock's patch had it name nothing.
+
+A scene that is never drawn (a window on another workspace) is told
+nothing; the host ends its wait itself after a second and the move runs
+whole from there.
+
+Where no frame clock tells the time (macOS), a scene is told as shown
+now, as before.
+
+In src/renderer/hotty_layers.zig, src/termio/hotty.zig and
+src/apprt/gtk/hotty_stage_clock.zig. No line is added to an upstream
+file: the stage clock's hook in render_surface.zig moves to the end of
+the snapshot, after the layers are drawn.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/apprt/gtk/class/render_surface.zig |   2 +-
+ src/apprt/gtk/hotty_stage_clock.zig    | 357 +++++++++++++++++++++++--
+ src/renderer/hotty_layers.zig          | 115 +++++++-
+ src/termio/hotty.zig                   |  44 ++-
+ 4 files changed, 483 insertions(+), 35 deletions(-)
+
+diff --git a/src/apprt/gtk/class/render_surface.zig b/src/apprt/gtk/class/render_surface.zig
+index c1d96d20..367d9971 100644
+--- a/src/apprt/gtk/class/render_surface.zig
++++ b/src/apprt/gtk/class/render_surface.zig
+@@ -277,7 +277,7 @@ pub const RenderSurface = extern struct {
+         const ls = &core.renderer_state.hotty_layers;
+         if (!ls.on()) return;
+         hotty.noteSnapshot(core, self.as(gtk.Widget));
+-        if (self.as(gtk.Widget).getFrameClock()) |clock| priv.stage_clock.snapshot(core, clock);
++        defer if (self.as(gtk.Widget).getFrameClock()) |clock| priv.stage_clock.snapshot(core, clock); // hottyterm: after the layers
+         priv.layer_presenter.beginCells(priv.texture.?);
+         defer priv.layer_presenter.endCells();
+         const policy = priv.layer_presenter.prepare(ls, priv.geometry.items);
+diff --git a/src/apprt/gtk/hotty_stage_clock.zig b/src/apprt/gtk/hotty_stage_clock.zig
+index f4f883af..478db979 100644
+--- a/src/apprt/gtk/hotty_stage_clock.zig
++++ b/src/apprt/gtk/hotty_stage_clock.zig
+@@ -27,9 +27,19 @@
+ //! the host paces the stage by its own grid, as it does for a window that
+ //! is hidden: its timer (`hotty_host_next_frame`) stays armed throughout.
+ //!
+-//! Nothing runs when no stage moves: the snapshot that draws a moving
+-//! stage's first scene starts it, and the first cycle that finds no stage
+-//! moving ends it. Main thread only.
++//! A move begins when its first scene is on the screen (SPEC §9.14), so the
++//! host also hears when the frame that carries a scene is shown
++//! (`hotty.stageSceneAt`, then `hotty_host_scene_shown_in`), and sets the
++//! move's start by it. That first frame is drawn in a cycle that comes at
++//! any time in a refresh, and when it is shown can only be guessed then;
++//! the cycle after it follows that frame, and knows. So the frames of a run
++//! are counted on from the guess, one period each, which keeps every step
++//! whole, and when the display's own time is known the host is told the
++//! first frame's again (`Labels`).
++//!
++//! Nothing runs when no stage moves: the snapshot that draws a stage's
++//! scene starts it, and a cycle that finds no stage moving, some cycles
++//! after the last scene, ends it. Main thread only.
+ const StageClock = @This();
+ 
+ const std = @import("std");
+@@ -48,10 +58,13 @@ core: ?*CoreSurface = null,
+ painted: bool = false,
+ /// The cycle under way is the first since it started. That one comes at
+ /// any time in a refresh, when a plan arrives, and whether its frame makes
+-/// the refresh a millisecond on can't be told: it names nothing, and the
+-/// host's own pose (`Pace.unasked`) stands. The cycles after it follow a
+-/// frame shown.
++/// the refresh a millisecond on can't be told. The cycles after it follow
++/// a frame shown.
+ first: bool = false,
++/// Cycles to go on for with no stage moving: a move waits for its first
++/// scene's time, and that time for the cycle that knows it.
++linger: u8 = 0,
++labels: Labels = .{},
+ /// When the cycles of the last frames ended (`hotty.trace.clock`), by
+ /// frame counter, for `latency`.
+ ends: [16]End = @splat(.{}),
+@@ -70,6 +83,17 @@ pub const Pace = struct {
+     period: u64 = 0,
+     /// From the end of a cycle that painted to its frame being shown.
+     latency: u64 = 0,
++    /// A run's first frame is drawn in a cycle that no frame shown asked
++    /// for. Some displays show it on their grid all the same, others at
++    /// once (a variable rate, a compositor that draws on demand). So:
++    /// how long after its cycle's end such a frame was shown lately, how
++    /// far off that word was and how far the grid's, and how many of
++    /// each were seen.
++    idle: u64 = 0,
++    off_idle: u64 = 0,
++    off_grid: u64 = 0,
++    firsts: u8 = 0,
++    grids: u8 = 0,
+ 
+     /// A scene takes about this long from the time named to its frame's
+     /// paint, when the clock is free.
+@@ -92,24 +116,78 @@ pub const Pace = struct {
+     /// When the frame is shown that carries a scene asked for at `now`, the
+     /// end of a cycle that `painted` or didn't. 0 when it can't be told.
+     pub fn shownAt(self: Pace, now: u64, painted: bool) u64 {
++        if (painted) {
++            // This cycle's frame, and the next one after it.
++            const own = self.ownAt(now);
++            return if (own == 0) 0 else own + self.period;
++        }
+         if (self.grid == 0 or self.period == 0 or self.latency == 0) return 0;
+         if (now > self.grid + carried * self.period) return 0;
+         const p: i128 = self.period;
+         const g: i128 = self.grid;
+-        // A frame is shown so many refreshes after the end of its cycle,
+-        // wherever in a refresh that end falls.
+         const lead: i128 = self.refreshes();
+-        if (painted) {
+-            // This cycle's frame, and the next one after it.
+-            const own = @as(i128, now) + latch - g;
+-            return @intCast(g + (@divFloor(own, p) + lead + 1) * p);
+-        }
+         // Painted as it arrives: shown as many refreshes after that paint
+         // as a frame is after its cycle.
+         const paint = @as(i128, now) + making - g;
+         return @intCast(g + (@divFloor(paint, p) + lead) * p);
+     }
+ 
++    /// When the frame of a cycle that painted and ends at `now` is shown. 0
++    /// when it can't be told.
++    pub fn ownAt(self: Pace, now: u64) u64 {
++        if (self.grid == 0 or self.period == 0 or self.latency == 0) return 0;
++        if (now > self.grid + carried * self.period) return 0;
++        const p: i128 = self.period;
++        const g: i128 = self.grid;
++        // A frame is shown so many refreshes after the end of its cycle,
++        // wherever in a refresh that end falls.
++        const lead: i128 = self.refreshes();
++        return @intCast(g + (@divFloor(@as(i128, now) + latch - g, p) + lead) * p);
++    }
++
++    /// The same where the grid isn't known any more: half a period stands
++    /// for the wait until the next refresh. 0 without a period.
++    pub fn guess(self: Pace, now: u64) u64 {
++        if (self.period == 0) return 0;
++        return now + self.period / 2 + (self.refreshes() - 1) * self.period;
++    }
++
++    /// When a run's first frame is shown, whose cycle ends at `now`: on
++    /// the grid, unless the display has shown such frames nearer to
++    /// their cycle's end than to the grid; half a period on where there
++    /// is no grid. 0 without a period.
++    pub fn firstAt(self: Pace, now: u64) u64 {
++        const grid = self.ownAt(now);
++        const at_once = self.firsts >= 2 and (grid == 0 or (self.grids > 0 and self.off_idle < self.off_grid));
++        if (at_once) return now + self.idle;
++        return if (grid != 0) grid else self.guess(now);
++    }
++
++    /// A run's first frame was shown at `shown`. Its cycle ended at
++    /// `ended`, and the grid said `grid` then (0: nothing).
++    pub fn noteFirst(self: *Pace, ended: u64, grid: u64, shown: u64) void {
++        const waited = shown -| ended;
++        // Another cycle's frame.
++        if (self.period == 0 or waited > 4 * self.period) return;
++        const mix = struct {
++            fn f(old: u64, new: u64, seen: bool) u64 {
++                return if (seen) (old * 3 + new) / 4 else new;
++            }
++        }.f;
++        const dist = struct {
++            fn f(a: u64, b: u64) u64 {
++                return if (a > b) a - b else b - a;
++            }
++        }.f;
++        if (self.firsts > 0) self.off_idle = mix(self.off_idle, dist(shown, ended + self.idle), self.firsts > 1);
++        if (grid != 0) {
++            self.off_grid = mix(self.off_grid, dist(shown, grid), self.grids > 0);
++            self.grids +|= 1;
++        }
++        self.idle = mix(self.idle, waited, self.firsts > 0);
++        self.firsts +|= 1;
++    }
++
+     /// How long a pose that no cycle asked for waits for its frame, about:
+     /// a move's first, made when its plan arrives. It is drawn as soon as
+     /// the clock runs a cycle, at any time in a refresh, so half a refresh
+@@ -126,6 +204,7 @@ pub const Pace = struct {
+     /// whole number of periods, and a frame shown a little late puts it a
+     /// little over: an eighth of a period is allowed for that.
+     fn refreshes(self: Pace) u64 {
++        if (self.latency == 0 or self.period == 0) return 1;
+         const slack = self.period / 8;
+         return @max(1, (self.latency -| slack + self.period - 1) / self.period);
+     }
+@@ -152,10 +231,103 @@ pub const Pace = struct {
+     }
+ };
+ 
+-/// In the render surface's snapshot: starts with the first frame drawn
+-/// while a stage moves.
++/// When the frames of a run are said to be shown: the first by a guess,
++/// those after it one period on each, and all by the display's own grid
++/// once a cycle that follows a frame shown knows it. The first frame's
++/// time is then said again, if it was off.
++pub const Labels = struct {
++    /// The last cycle that painted: when its frame is shown, and its
++    /// frame counter. 0 when not known.
++    own: u64 = 0,
++    n: i64 = 0,
++    /// The times are the display's own.
++    exact: bool = false,
++    /// What was said for the run's first frame, while it may be off, and
++    /// that frame's counter.
++    told: u64 = 0,
++    first: i64 = 0,
++    /// When the display says it showed that frame. 0 until it does.
++    truth: u64 = 0,
++    /// That frame's cycle was the run's first, ended then, and the grid
++    /// said this for it (0: nothing): for `Pace.noteFirst`.
++    idle: bool = false,
++    ended: u64 = 0,
++    grid: u64 = 0,
++    /// The run's first frame was said.
++    begun: bool = false,
++
++    pub const Said = struct {
++        /// When this cycle's frame is shown, 0 when it can't be said.
++        own: u64 = 0,
++        /// The frame said to be shown at `was` is shown at `better`.
++        was: u64 = 0,
++        better: u64 = 0,
++    };
++
++    /// The display showed frame `n` at `at`. True when that is a run's
++    /// first frame, drawn in its first cycle, and news.
++    pub fn shown(self: *Labels, n: i64, at: u64) bool {
++        if (self.told == 0 or n != self.first or self.truth != 0) return false;
++        self.truth = at;
++        return self.idle;
++    }
++
++    /// A cycle that painted ends at `now`, with frame counter `n`. It is
++    /// the `first` of its run or not, and its frame carries a scene that
++    /// waits for its time (`stamping`) or not.
++    pub fn painted(self: *Labels, pace: Pace, now: u64, n: i64, first: bool, stamping: bool) Said {
++        const p = pace.period;
++        const display = pace.ownAt(now);
++        // A cycle may skip a refresh, so this holds only until the
++        // display's own times are in.
++        const counted: u64 = if (self.own != 0 and p != 0 and n > self.n and n - self.n < 8)
++            self.own + @as(u64, @intCast(n - self.n)) * p
++        else
++            0;
++        var said: Said = .{};
++        if (self.told != 0 and self.truth != 0) {
++            const off = @as(i64, @intCast(self.truth)) - @as(i64, @intCast(self.told));
++            // Under an eighth of a period it is the same time.
++            if (@abs(off) > p / 8) {
++                said.was = self.told;
++                said.better = self.truth;
++            }
++            self.told = 0;
++        }
++        if (display != 0 and !first) {
++            self.exact = true;
++            said.own = display;
++        } else if (counted != 0) {
++            said.own = counted;
++        } else if (stamping) {
++            // A run's first frame: a guess, set right when the display
++            // says when it showed that frame.
++            said.own = if (first) pace.firstAt(now) else if (display != 0) display else pace.guess(now);
++        }
++        self.own = said.own;
++        self.n = n;
++        if (stamping and !self.begun and said.own != 0) {
++            self.begun = true;
++            if (!self.exact) {
++                self.told = said.own;
++                self.first = n;
++                self.idle = first;
++                self.ended = now;
++                self.grid = display;
++            }
++        }
++        return said;
++    }
++};
++
++/// In the render surface's snapshot, after the layers were drawn: starts
++/// with the first frame drawn while a stage moves, or that carries a scene
++/// which waits for its time.
+ pub fn snapshot(self: *StageClock, core: *CoreSurface, clock: *gdk.FrameClock) void {
+-    if (self.clock != null or !hotty.stageMoves(core)) return;
++    if (self.clock != null) return;
++    if (!hotty.stageMoves(core) and !hotty.stageWaits(core)) return;
++    self.labels = .{};
++    self.linger = 0;
+     const S = gdk.FrameClock.signals;
+     _ = clock.as(gobject.Object).ref();
+     self.clock = clock;
+@@ -187,10 +359,14 @@ fn onAfterPaint(clock: *gdk.FrameClock, self: *StageClock) callconv(.c) void {
+     const painted = self.painted;
+     self.painted = false;
+     const core = self.core orelse return;
+-    if (!hotty.stageMoves(core)) {
+-        // The next move's first poses are made before a cycle asks.
+-        hotty.stageRests(core, self.pace.unasked());
+-        return self.stop();
++    const waits = hotty.stageWaits(core);
++    if (!hotty.stageMoves(core) and !waits) {
++        if (self.linger == 0) {
++            // The next move's first poses are made before a cycle asks.
++            hotty.stageRests(core, self.pace.unasked());
++            return self.stop();
++        }
++        self.linger -= 1;
+     }
+     const now = hotty.trace.clock();
+     const n = clock.getFrameCounter();
+@@ -199,8 +375,17 @@ fn onAfterPaint(clock: *gdk.FrameClock, self: *StageClock) callconv(.c) void {
+     self.first = false;
+     // The first cycle's end tells nothing of the cycles that follow.
+     if (painted and !first) self.ends[@intCast(@mod(n, self.ends.len))] = .{ .frame = n, .at = now };
+-    const at = if (first) 0 else self.pace.shownAt(now, painted);
+-    hotty.trace.emit("term.stage.named", hotty.trace.now(), null, "\"frame\":{d},\"painted\":{d},\"at\":{d}", .{ n, @intFromBool(painted), at });
++    var at: u64 = 0;
++    var said: Labels.Said = .{};
++    if (painted) {
++        // The scenes this frame carries, with its time, then the frame
++        // after it: the host hears them in that order.
++        said = self.labels.painted(self.pace, now, n, first, waits);
++        hotty.stageSceneAt(core, said.own, said.was, said.better);
++        if (waits) self.linger = 4;
++        if (said.own != 0) at = said.own + self.pace.period;
++    } else if (self.labels.exact) at = self.pace.shownAt(now, false);
++    hotty.trace.emit("term.stage.named", hotty.trace.now(), null, "\"frame\":{d},\"painted\":{d},\"at\":{d},\"own\":{d},\"was\":{d},\"better\":{d}", .{ n, @intFromBool(painted), at, said.own, said.was, said.better });
+     if (at != 0) hotty.stageShownAt(core, at);
+ }
+ 
+@@ -215,6 +400,8 @@ fn read(self: *StageClock, clock: *gdk.FrameClock, n: i64) void {
+         const shown = t.getPresentationTime();
+         const nominal = t.getRefreshInterval();
+         if (shown <= 0 or nominal <= 0) continue;
++        const at = @as(u64, @intCast(shown)) * std.time.ns_per_us;
++        if (self.labels.shown(k, at)) self.pace.noteFirst(self.labels.ended, self.labels.grid, at);
+         const e = self.ends[@intCast(@mod(k, self.ends.len))];
+         self.pace.note(
+             if (e.frame == k) e.at else null,
+@@ -260,6 +447,132 @@ test "Pace: a scene asked for by a cycle that painted is shown one frame after t
+     try std.testing.expectEqual(@as(u64, 0), p.shownAt(1008 * ms + 9 * 8 * ms, true));
+ }
+ 
++test "Labels: a run's first frame is a guess, and is said again when the display says when it showed it" {
++    const t = std.testing;
++    var p: Pace = .{};
++    p.note(1001 * ms, 1008 * ms, 8 * ms);
++    const half = ms / 2;
++
++    // The guess was right: nothing is said again.
++    {
++        var l: Labels = .{};
++        var said = l.painted(p, 1010 * ms, 5, true, true);
++        try t.expectEqual(@as(u64, 1016 * ms), said.own);
++        try t.expectEqual(@as(u64, 0), said.was);
++        _ = l.shown(5, 1016 * ms);
++        said = l.painted(p, 1016 * ms + half, 6, false, false);
++        try t.expectEqual(@as(u64, 1024 * ms), said.own);
++        try t.expectEqual(@as(u64, 0), said.was);
++        try t.expect(l.exact);
++    }
++    // The first frame missed its refresh, and is said again, once.
++    {
++        var l: Labels = .{};
++        _ = l.painted(p, 1010 * ms, 5, true, true);
++        _ = l.shown(5, 1024 * ms);
++        const said = l.painted(p, 1024 * ms + half, 6, false, false);
++        try t.expectEqual(@as(u64, 1032 * ms), said.own);
++        try t.expectEqual(@as(u64, 1016 * ms), said.was);
++        try t.expectEqual(@as(u64, 1024 * ms), said.better);
++        try t.expectEqual(@as(u64, 0), l.painted(p, 1032 * ms + half, 7, false, false).was);
++    }
++    // It made a refresh the guess had given up: a period sooner.
++    {
++        var l: Labels = .{};
++        var said = l.painted(p, 1016 * ms - half, 5, true, true);
++        try t.expectEqual(@as(u64, 1024 * ms), said.own);
++        _ = l.shown(5, 1016 * ms);
++        said = l.painted(p, 1016 * ms + half, 6, false, false);
++        try t.expectEqual(@as(u64, 1024 * ms), said.own);
++        try t.expectEqual(@as(u64, 1024 * ms), said.was);
++        try t.expectEqual(@as(u64, 1016 * ms), said.better);
++    }
++    // The guess was right and the second cycle skipped a refresh: the
++    // first frame's time stands, whatever the second's is.
++    {
++        var l: Labels = .{};
++        _ = l.painted(p, 1010 * ms, 5, true, true);
++        _ = l.shown(5, 1016 * ms);
++        const said = l.painted(p, 1024 * ms + half, 6, false, false);
++        try t.expectEqual(@as(u64, 1032 * ms), said.own);
++        try t.expectEqual(@as(u64, 0), said.was);
++    }
++    // The display hasn't said yet when the second cycle ends: nothing
++    // is said again until it has, and another frame's time says nothing.
++    {
++        var l: Labels = .{};
++        _ = l.painted(p, 1010 * ms, 5, true, true);
++        _ = l.shown(4, 1008 * ms);
++        try t.expectEqual(@as(u64, 0), l.painted(p, 1016 * ms + half, 6, false, false).was);
++        _ = l.shown(5, 1024 * ms);
++        const said = l.painted(p, 1032 * ms + half, 7, false, false);
++        try t.expectEqual(@as(u64, 1016 * ms), said.was);
++        try t.expectEqual(@as(u64, 1024 * ms), said.better);
++    }
++    // After a rest the grid isn't known: a guess, then counted on, then
++    // the display's own times.
++    {
++        var l: Labels = .{};
++        var said = l.painted(p, 2000 * ms, 5, true, true);
++        try t.expectEqual(@as(u64, 2004 * ms), said.own);
++        said = l.painted(p, 2009 * ms, 6, false, false);
++        try t.expectEqual(@as(u64, 2012 * ms), said.own);
++        try t.expectEqual(@as(u64, 0), said.was);
++        try t.expect(!l.exact);
++        var q = p;
++        q.note(null, 2016 * ms, 8 * ms);
++        _ = l.shown(5, 2008 * ms);
++        said = l.painted(q, 2016 * ms + half, 7, false, false);
++        try t.expectEqual(@as(u64, 2024 * ms), said.own);
++        try t.expectEqual(@as(u64, 2004 * ms), said.was);
++        try t.expectEqual(@as(u64, 2008 * ms), said.better);
++    }
++    // A first cycle with no scene to say a time for names nothing, and
++    // the first scene's frame after it has the display's own time.
++    {
++        var l: Labels = .{};
++        try t.expectEqual(@as(u64, 0), l.painted(p, 1010 * ms, 5, true, false).own);
++        try t.expectEqual(@as(u64, 1024 * ms), l.painted(p, 1016 * ms + half, 6, false, true).own);
++        _ = l.shown(6, 1032 * ms);
++        try t.expectEqual(@as(u64, 0), l.painted(p, 1024 * ms + half, 7, false, false).was);
++    }
++}
++
++test "Pace: a run's first frame is on the grid, unless the display shows such frames at once" {
++    const t = std.testing;
++    var p: Pace = .{};
++    p.note(1001 * ms, 1008 * ms, 8 * ms);
++    // Nothing seen yet: the grid.
++    try t.expectEqual(@as(u64, 1016 * ms), p.firstAt(1010 * ms));
++    // A display that keeps its grid: the grid stays the word.
++    {
++        var q = p;
++        q.noteFirst(1010 * ms, 1016 * ms, 1016 * ms);
++        q.noteFirst(1013 * ms, 1016 * ms, 1016 * ms);
++        q.noteFirst(1009 * ms, 1016 * ms, 1016 * ms);
++        try t.expectEqual(@as(u64, 1016 * ms), q.firstAt(1010 * ms));
++    }
++    // One that shows a first frame a millisecond after its cycle, where
++    // the grid had it up to a period later.
++    {
++        var q = p;
++        q.noteFirst(1010 * ms, 1016 * ms, 1011 * ms);
++        try t.expectEqual(@as(u64, 1016 * ms), q.firstAt(1010 * ms));
++        q.noteFirst(1012 * ms, 1016 * ms, 1013 * ms);
++        try t.expectEqual(@as(u64, 1011 * ms), q.firstAt(1010 * ms));
++        // And where no grid is known.
++        try t.expectEqual(@as(u64, 3001 * ms), q.firstAt(3000 * ms));
++    }
++    // Without a grid and with nothing seen: half a period on.
++    try t.expectEqual(@as(u64, 3004 * ms), p.firstAt(3000 * ms));
++    // A frame shown long after is another cycle's.
++    {
++        var q = p;
++        q.noteFirst(1010 * ms, 0, 1500 * ms);
++        try t.expectEqual(@as(u8, 0), q.firsts);
++    }
++}
++
+ test "Pace: a compositor that shows a frame two refreshes after its cycle" {
+     var p: Pace = .{};
+     p.note(1001 * ms, 1016 * ms, 8 * ms);
+diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
+index 05e0bc9c..eed5a26b 100644
+--- a/src/renderer/hotty_layers.zig
++++ b/src/renderer/hotty_layers.zig
+@@ -783,6 +783,10 @@ pub const CellPose = extern struct {
+     live: bool,
+ };
+ 
++/// A scene of views (generation, sequence) and when its frame is on the
++/// screen.
++const Stamped = struct { scene: [2]u64 = @splat(0), at: u64 = 0 };
++
+ const Layer = struct {
+     /// The native cells its newest version has a hole for.
+     cells: ?CellPose = null,
+@@ -847,6 +851,14 @@ const Layer = struct {
+     /// last, and whether the host is yet to hear of it.
+     shown: [2]u64 = @splat(0),
+     untold: bool = false,
++    /// `shown` waits for the apprt to say when its frame is on the screen
++    /// (`stampShown`), where the apprt does (`Layers.stamps`).
++    unstamped: bool = false,
++    /// The last scene whose frame's time was said, and that time, on the
++    /// trace's clock: 0 when none was, or it isn't known.
++    stamped: Stamped = .{},
++    /// A scene told before, whose time is now known better (`restampShown`).
++    retold: ?Stamped = null,
+     feedback: ?FeedbackScene = null,
+     /// A newer scene of views, for when the apprt shows its cells (`needs`).
+     next: ?FeedbackScene = null,
+@@ -1154,6 +1166,11 @@ pub const Layers = struct {
+     /// The mark (`State.hotty_cells_mark`) of the terminal's frame that the
+     /// apprt shows.
+     cells_shown: std.atomic.Value(u64) = .init(0),
++    /// The apprt says when a frame that carries a scene is on the screen
++    /// (`stampShown`): GTK, by its frame clock.
++    stamps: std.atomic.Value(bool) = .init(false),
++    /// A scene waits for that (`Layer.unstamped`).
++    unstamped: std.atomic.Value(bool) = .init(false),
+     /// And its count of moved placements (`Marks.places`).
+     places_shown: std.atomic.Value(u64) = .init(0),
+     /// In place of the clock, for a test (`now`).
+@@ -1275,7 +1292,9 @@ pub const Layers = struct {
+         return true;
+     }
+ 
+-    /// The apprt draws this scene of views in the frame it is making.
++    /// The apprt draws this scene of views in the frame it is making. Where
++    /// the apprt says when that frame is on the screen, the host hears of
++    /// the scene with that time (`stampShown`), else as soon as it looks.
+     pub fn noteShown(self: *Layers, image_id: u32, generation: u64, sequence: u64) void {
+         self.lock();
+         defer self.unlock();
+@@ -1283,22 +1302,68 @@ pub const Layers = struct {
+         const scene: [2]u64 = .{ generation, sequence };
+         if (std.meta.eql(l.shown, scene)) return;
+         l.shown = scene;
+-        l.untold = true;
++        if (self.stamps.load(.acquire)) {
++            l.unstamped = true;
++            self.unstamped.store(true, .release);
++        } else l.untold = true;
++    }
++
++    /// The frame that carries the scenes noted since the last call is on
++    /// the screen at `at`, on the trace's clock (0: not known, which the
++    /// host takes as now). Whether any waited for it.
++    pub fn stampShown(self: *Layers, at: u64) bool {
++        if (!self.unstamped.swap(false, .acq_rel)) return false;
++        self.lock();
++        defer self.unlock();
++        var any = false;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (!l.unstamped) continue;
++            l.unstamped = false;
++            l.stamped = .{ .scene = l.shown, .at = at };
++            l.untold = true;
++            any = true;
++        }
++        return any;
++    }
++
++    /// The frame said to be on the screen at `was` is so at `at`: the host
++    /// hears of its scenes again, with that time. Before `stampShown` for
++    /// the frame after it. Whether any scene had that time.
++    pub fn restampShown(self: *Layers, was: u64, at: u64) bool {
++        if (was == 0 or at == 0) return false;
++        self.lock();
++        defer self.unlock();
++        var any = false;
++        var it = self.layers.valueIterator();
++        while (it.next()) |l| {
++            if (l.stamped.at != was) continue;
++            l.stamped.at = at;
++            // Not yet told: told once, with the better time.
++            if (!(l.untold and std.meta.eql(l.shown, l.stamped.scene))) l.retold = l.stamped;
++            any = true;
++        }
++        return any;
+     }
+ 
+-    /// Calls `f` with each scene shown since the last call. With the lock
++    /// Calls `f` with each scene shown since the last call, and when its
++    /// frame is on the screen (0: not known); a scene whose time is known
++    /// better comes again, before a newer one of its surface. With the lock
+     /// held: `f` may not come back here.
+-    pub fn takeShown(self: *Layers, ctx: *anyopaque, f: *const fn (*anyopaque, [*:0]const u8, u64, u64) void) void {
++    pub fn takeShown(self: *Layers, ctx: *anyopaque, f: *const fn (*anyopaque, [*:0]const u8, u64, u64, u64) void) void {
+         self.lock();
+         defer self.unlock();
+         var it = self.layers.iterator();
+         while (it.next()) |e| {
+             const l = e.value_ptr;
+-            if (!l.untold) continue;
+-            l.untold = false;
++            if (!l.untold and l.retold == null) continue;
+             var buf: [256]u8 = undefined;
+             const name = std.fmt.bufPrintSentinel(&buf, "{s}", .{e.key_ptr.*}, 0) catch continue;
+-            f(ctx, name.ptr, l.shown[0], l.shown[1]);
++            if (l.retold) |r| f(ctx, name.ptr, r.scene[0], r.scene[1], r.at);
++            l.retold = null;
++            if (!l.untold) continue;
++            l.untold = false;
++            f(ctx, name.ptr, l.shown[0], l.shown[1], if (std.meta.eql(l.shown, l.stamped.scene)) l.stamped.at else 0);
+         }
+     }
+ 
+@@ -3166,10 +3231,13 @@ test "the host hears once of each scene the apprt drew, and of the last one" {
+         n: usize = 0,
+         last: [2]u64 = @splat(0),
+ 
+-        fn f(ctx: *anyopaque, name: [*:0]const u8, generation: u64, sequence: u64) void {
++        at: u64 = 0,
++
++        fn f(ctx: *anyopaque, name: [*:0]const u8, generation: u64, sequence: u64, at: u64) void {
+             const self: *@This() = @ptrCast(@alignCast(ctx));
+             if (std.mem.eql(u8, std.mem.span(name), "a")) self.n += 1;
+             self.last = .{ generation, sequence };
++            self.at = at;
+         }
+     };
+     var ls: Layers = .{};
+@@ -3190,6 +3258,37 @@ test "the host hears once of each scene the apprt drew, and of the last one" {
+     ls.takeShown(&heard, Heard.f);
+     try std.testing.expectEqual(1, heard.n);
+     try std.testing.expectEqual([2]u64{ 3, 12 }, heard.last);
++    try std.testing.expectEqual(0, heard.at);
++
++    // Where the apprt says when a frame is on the screen, a scene is told
++    // with that time, and not before it is said.
++    ls.stamps.store(true, .release);
++    ls.noteShown(7, 3, 13);
++    try std.testing.expect(ls.unstamped.load(.acquire));
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(1, heard.n);
++    try std.testing.expect(ls.stampShown(1000));
++    try std.testing.expect(!ls.stampShown(1000));
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(2, heard.n);
++    try std.testing.expectEqual([2]u64{ 3, 13 }, heard.last);
++    try std.testing.expectEqual(1000, heard.at);
++    // The time known better: the scene is told again, also when a newer
++    // one of its surface waits, and before that one.
++    ls.noteShown(7, 3, 14);
++    try std.testing.expect(!ls.restampShown(999, 1008));
++    try std.testing.expect(ls.restampShown(1000, 1008));
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(3, heard.n);
++    try std.testing.expectEqual([2]u64{ 3, 13 }, heard.last);
++    try std.testing.expectEqual(1008, heard.at);
++    try std.testing.expect(ls.stampShown(1016));
++    // Known better before it was told at all: told once.
++    try std.testing.expect(ls.restampShown(1016, 1024));
++    ls.takeShown(&heard, Heard.f);
++    try std.testing.expectEqual(4, heard.n);
++    try std.testing.expectEqual([2]u64{ 3, 14 }, heard.last);
++    try std.testing.expectEqual(1024, heard.at);
+ }
+ 
+ test "a scene waits for the cells it belongs to" {
+diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
+index a836c8a4..e74d6e4c 100644
+--- a/src/termio/hotty.zig
++++ b/src/termio/hotty.zig
+@@ -91,6 +91,24 @@ pub fn stageShownAt(s: *Surface, at: u64) void {
+     if (hs.wakeup) |*w| w.notify() catch {};
+ }
+ 
++/// Whether a scene drawn since waits to hear when its frame is on the
++/// screen (`stageSceneAt`). Any thread.
++pub fn stageWaits(s: *Surface) bool {
++    return s.renderer_state.hotty_layers.unstamped.load(.acquire);
++}
++
++/// The frame that carries the scenes drawn since the last call is on the
++/// screen at `at`, on the trace's clock (0: not known). If `was` isn't 0,
++/// the frame said before to be on the screen at `was` is so at `better`.
++/// The loop tells the host (`Hotty.nameFrame`). The apprt's thread.
++pub fn stageSceneAt(s: *Surface, at: u64, was: u64, better: u64) void {
++    const ls = &s.renderer_state.hotty_layers;
++    const again = ls.restampShown(was, better);
++    if (!ls.stampShown(at) and !again) return;
++    const hs = &s.io.terminal_stream.handler.hotty;
++    if (hs.wakeup) |*w| w.notify() catch {};
++}
++
+ /// No stage moves any more. A pose that no frame asked for, as the next
+ /// move's first, waits `lead` ns for its frame (0: not known). The loop
+ /// tells the host (`Hotty.nameFrame`). The apprt's thread.
+@@ -1067,7 +1085,8 @@ extern fn hotty_host_set_updating(h: *Host, open: bool) void;
+ /// Whether, and which of a stage's scenes are on the screen: a move begins
+ /// with the first that is.
+ extern fn hotty_host_set_tells_shown(h: *Host, on: bool) void;
+-extern fn hotty_host_scene_shown(h: *Host, surface: [*:0]const u8, generation: u64, sequence: u64) void;
++extern fn hotty_host_scene_shown_in(h: *Host, surface: [*:0]const u8, generation: u64, sequence: u64, us: i64) void;
++extern fn hotty_host_set_tells_shown_time(h: *Host, on: bool) void;
+ /// And which of the terminal's cells are: a view that is to show live cells
+ /// keeps its picture until those that the program wrote for it are drawn.
+ extern fn hotty_host_cells_mark(h: *Host) u64;
+@@ -3101,6 +3120,9 @@ pub const Hotty = struct {
+     /// the stage by its own grid (`hotty_host_next_frame`). The caller
+     /// holds the lock and has the host.
+     fn nameFrame(self: *Hotty, h: *Host) void {
++        // The scenes shown first: a move stands in its first pose, and a
++        // name asks for nothing, until the host knows that pose's frame.
++        if (comptime draws_stages) self.layers().takeShown(h, onShown);
+         // Between moves the call sets the lead of the poses that no name
+         // made, and asks for nothing: a move's first poses are then of
+         // about the time their frames are shown, and the first name comes
+@@ -3321,7 +3343,14 @@ pub const Hotty = struct {
+                         const stages = std.posix.system.getenv("HOTTY_STAGE_LAYERS");
+                         const retain = stages == null or !std.mem.eql(u8, std.mem.span(stages.?), "0");
+                         const scenes = retain and set(h, 5, onFeedback);
+-                        if (scenes) hotty_host_set_tells_shown(h, true);
++                        if (scenes) {
++                            hotty_host_set_tells_shown(h, true);
++                            // GTK's frame clock says when a scene's frame is
++                            // on the screen (apprt/gtk/hotty_stage_clock.zig).
++                            const stamps = apprt.runtime == apprt.gtk;
++                            ls.stamps.store(stamps, .release);
++                            hotty_host_set_tells_shown_time(h, stamps);
++                        }
+                         if (scenes or (paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
+                     }
+                 }
+@@ -3336,8 +3365,15 @@ pub const Hotty = struct {
+         self.loops_on = true;
+     }
+ 
+-    fn onShown(ctx: *anyopaque, surface: [*:0]const u8, generation: u64, sequence: u64) void {
+-        hotty_host_scene_shown(@ptrCast(@alignCast(ctx)), surface, generation, sequence);
++    /// A scene is on the screen at `shown` on the trace's clock, which may be
++    /// to come or past; 0 is not known, and the host is told now. A move
++    /// begins with its first scene's frame (SPEC §9.14), so the host sets
++    /// the move's start by this time, and by a better one that follows.
++    fn onShown(ctx: *anyopaque, surface: [*:0]const u8, generation: u64, sequence: u64, shown: u64) void {
++        const now = trace.clock();
++        const us: i64 = if (shown == 0) 0 else @divTrunc(@as(i64, @intCast(shown)) - @as(i64, @intCast(now)), std.time.ns_per_us);
++        hotty_host_scene_shown_in(@ptrCast(@alignCast(ctx)), surface, generation, sequence, us);
++        trace.emit("term.stage.scene", trace.now(), null, "\"generation\":{d},\"sequence\":{d},\"us\":{d}", .{ generation, sequence, us });
+     }
+ 
+     fn onFeedback(ctx: ?*anyopaque, surface: [*:0]const u8, update: *const hotty_layers.FeedbackUpdate) callconv(.c) bool {

@@ -13,10 +13,10 @@ comes from the compositor's presentation times (GDK's frame timings):
 the display's grid, its period as it really is, and how long after a
 frame clock cycle its frame is shown. A cycle that painted names the
 frame after its own, because GDK holds the next cycle back until the
-frame callback; a cycle that painted nothing names the next frame. A
-move's first cycle names nothing: for the poses made before it the host
-is told, between moves, how long such a pose waits for its frame. The
-clock is kept running only while a stage moves. The logic is a file of
+frame callback; a cycle that painted nothing names the next frame. For
+the poses made before a move's first cycle the host is told, between
+moves, how long such a pose waits for its frame. The clock is kept
+running only while a stage moves. The logic is a file of
 its own, `src/apprt/gtk/hotty_stage_clock.zig`; the host's side is in
 `src/termio/hotty.zig`; four lines are added to
 `src/apprt/gtk/class/render_surface.zig`.

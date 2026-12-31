@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hotty Agent <hotty@neuroplast.io>
 Date: Mon, 28 Dec 2026 09:17:55 +0100
-Subject: [PATCH 68/74] termio: read what the pty still holds when the child
+Subject: [PATCH 68/75] termio: read what the pty still holds when the child
  hangs up
 
 The gather stage reads the pty until it is dry and then waits in poll.
