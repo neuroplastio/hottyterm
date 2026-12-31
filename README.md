@@ -4,7 +4,7 @@
 
 **A terminal that speaks [hotty](https://github.com/neuroplastio/hotty) natively.**
 
-A fork of Ghostty with [hotty-blitz](https://github.com/neuroplastio/hotty-blitz)
+A modified Ghostty with [hotty-blitz](https://github.com/neuroplastio/hotty-blitz)
 built in. A program that prints hotty **surfaces** gets HTML and CSS laid out and
 drawn into cells — no script, no network, no kitty graphics across the pty.
 Everything else is Ghostty.
