@@ -26,11 +26,12 @@ the image had missed nothing it was shown as it was at the hide, and
 what the program changed meanwhile came a frame later: outside an update
 the old picture was on the screen first. Now a place costs one copy, the
 picture is always the surface as it is, and such a surface holds 15 MB
-less at that size. Nothing is drawn on the reader's thread when the
-place stands alone; when the same update places another surface anew,
-that place renders at once and takes this frame with it (2.2 ms of
-paint, 2.2 of delivery at 3.88 MP). The layer starts with clear pixels
-at a version of their own because the presenters keep a texture for an
-image's id, and would show the one from before the hide.
+less at that size. The frame is asked for when the output that placed
+the surface is read to its end, or its update ends: asked at the place,
+a new surface's render on the reader's thread took it along (3.9 MP
+there in real plx). So the paint thread paints it. The layer starts
+with clear pixels at a version of their own because the presenters keep
+a texture for an image's id, and would show the one from before the
+hide.
 
 **What upstream would make of it:** nothing; it is hotty's.

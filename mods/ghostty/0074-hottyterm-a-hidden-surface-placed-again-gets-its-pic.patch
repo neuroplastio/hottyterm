@@ -19,14 +19,19 @@ Now such a surface's image is behind from the hide on, and is kept for
 its id, its size and its placement only. Placed again at its size, the
 surface keeps the image and its placement, its layer starts clear, and
 the host is asked for the surface's frame, which goes into the layer
-alone, one copy. It is painted on the paint thread, and nothing on the
-reader's, when the place stands alone; when the same update places
-another surface anew, that place renders at once and takes this frame
-with it, on the reader's thread (2.2 ms of paint and 2.2 ms of delivery
-at 3.88 MP). The picture is always the surface as it is. The layer
-starts with clear pixels at a version of its own, because the presenters
-keep a texture for an image's id and would show the one from before the
-hide; a frame of a part can't be its first, and asks for a whole one.
+alone, one copy. It is asked for when the output that placed the
+surface is read to its end, or its update ends, and before a paint; an
+update that the terminal's timeout ends is looked at by the timer. Not
+at the place: a surface that is new renders on the thread that reads
+the program's output, in the same command or a later one of the same
+output, and that render took a frame asked for by then along, 3.9 MP
+painted and delivered there for a view of 2125 by 1715 pixels in a
+real program. Now the paint thread paints it, and the reader's thread
+only the surface that is new, 0.24 MP there. The picture is always the
+surface as it is. The layer starts with clear pixels at a version of
+its own, because the presenters keep a texture for an image's id and
+would show the one from before the hide; a frame of a part can't be its
+first, and asks for a whole one.
 
 The image takes no frames while the surface is such a layer. Its pixels
 are cleared at the hide, and where the system can take the memory under
@@ -45,9 +50,9 @@ src/termio/hotty.zig and src/renderer/hotty_layers.zig.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- src/renderer/hotty_layers.zig | 129 +++++++++++++++-
- src/termio/hotty.zig          | 269 +++++++++++++++++++++++++++++++++-
- 2 files changed, 392 insertions(+), 6 deletions(-)
+ src/renderer/hotty_layers.zig | 129 ++++++++-
+ src/termio/hotty.zig          | 491 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 608 insertions(+), 12 deletions(-)
 
 diff --git a/src/renderer/hotty_layers.zig b/src/renderer/hotty_layers.zig
 index 00490a92..05e0bc9c 100644
@@ -225,10 +230,10 @@ index 00490a92..05e0bc9c 100644
      var ls: Layers = .{};
      defer ls.deinit();
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index a0e62299..a836c8a4 100644
+index a0e62299..2703a838 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
-@@ -1272,8 +1272,12 @@ const Placed = struct {
+@@ -1272,8 +1272,15 @@ const Placed = struct {
      /// Hidden (SPEC §5.4): no placement, and the image kept to show again.
      hidden: bool = false,
      /// The image missed what its layer took before the layer went, so it
@@ -239,10 +244,23 @@ index a0e62299..a836c8a4 100644
      behind: bool = false,
 +    /// Its image's pixels were let go (`hidAway`): it is clear since.
 +    cleared: bool = false,
++    /// Its layer has no picture yet, and its frame is still to be asked
++    /// for (`askOwed`).
++    owes: bool = false,
      /// A backdrop (hotty 0.6's V6-06): drawn under the cells.
      backdrop: bool = false,
      /// The screen whose image storage holds it.
-@@ -1755,6 +1759,10 @@ pub const Hotty = struct {
+@@ -1561,6 +1568,9 @@ pub const Hotty = struct {
+     /// it, and the renderer, held paint after paint as a finger drags,
+     /// would draw nothing at all.
+     paint_holds: bool = false,
++    /// A placed surface's layer waits for a frame that is still to be
++    /// asked for (`Placed.owes`).
++    owes: bool = false,
+     paint_quit: bool = false,
+     /// Threads waiting in `hostReady`: they have the host before the paint
+     /// thread paints again.
+@@ -1755,13 +1765,22 @@ pub const Hotty = struct {
              const layer = !p.hidden and !p.backdrop and p.z >= 0 and p.screen == t.screens.active_key;
              if (!layer) {
                  if (ls.has(name)) {
@@ -251,9 +269,14 @@ index a0e62299..a836c8a4 100644
 +                    // frame, asked for below, is on its way.
 +                    if (!p.hidden and ls.aloneSynced(name)) self.clearImage(t, p.*);
                      letGo(ls, name, p);
-                     if (self.host) |h| if (!self.painting) {
+-                    if (self.host) |h| if (!self.painting) {
++                    // A hidden surface is asked for its frame when it is
++                    // placed (`apply`): asked here too, the surface was
++                    // dirty all over by then, and the render that the
++                    // place's update needs at once took it along.
++                    if (!p.hidden) if (self.host) |h| if (!self.painting) {
                          const z = self.alloc.dupeSentinel(u8, name, 0) catch continue;
-@@ -1762,6 +1770,7 @@ pub const Hotty = struct {
+                         defer self.alloc.free(z);
                          hotty_host_redeliver(h, z.ptr);
                      };
                  }
@@ -261,7 +284,72 @@ index a0e62299..a836c8a4 100644
                  continue;
              }
              const img = t.screens.active.kitty_images.imageById(p.image_id) orelse continue;
-@@ -2264,9 +2273,14 @@ pub const Hotty = struct {
+@@ -1777,6 +1796,64 @@ pub const Hotty = struct {
+         return false;
+     }
+ 
++    /// The places of this command that were shown with a layer that has
++    /// no picture yet (`showKept`) owe their frame: noted here, and asked
++    /// for later (`askOwed`).
++    fn noteOwed(self: *Hotty, ls: *hotty_layers.Layers) void {
++        for (self.places.items) |p| {
++            if (!p.shown or !ls.blank(p.surface)) continue;
++            const e = self.placed.getPtr(p.surface) orelse continue;
++            e.owes = true;
++            self.owes = true;
++        }
++    }
++
++    /// The surfaces whose frame is owed, into `out`, each once: the
++    /// caller asks for them and frees the names. One that was hidden
++    /// again since has no layer, and is owed nothing.
++    fn takeOwed(self: *Hotty, out: *std.ArrayListUnmanaged([:0]u8)) void {
++        if (!self.owes) return;
++        self.owes = false;
++        var it = self.placed.iterator();
++        while (it.next()) |e| {
++            const p = e.value_ptr;
++            if (!p.owes) continue;
++            p.owes = false;
++            if (p.hidden) continue;
++            const z = self.alloc.dupeSentinel(u8, e.key_ptr.*, 0) catch continue;
++            out.append(self.alloc, z) catch self.alloc.free(z);
++        }
++    }
++
++    /// Asks the host for the whole frames that placed layers with no
++    /// picture yet wait for (`noteOwed`): at the end of an update or of a
++    /// batch of output, and before a paint, so that the paint thread
++    /// paints them. True if it asked for any. The caller holds the lock
++    /// and has the host.
++    fn askOwed(self: *Hotty, h: *Host) bool {
++        if (!self.owes) return false;
++        var names: std.ArrayListUnmanaged([:0]u8) = .empty;
++        defer names.deinit(self.alloc);
++        self.takeOwed(&names);
++        for (names.items) |z| {
++            self.redeliver(h, z.ptr);
++            self.alloc.free(z);
++        }
++        return names.items.len > 0;
++    }
++
++    /// How long the timer waits, in milliseconds; negative for no timer.
++    /// `next` is the host's next frame (negative: nothing plays). A frame
++    /// that is still to be asked for is looked at at once, whatever else
++    /// has a timer: an update that the terminal's timeout ended has no
++    /// end to ask at. While the program holds its output, a tenth of a
++    /// second: the end of the update renders anyway.
++    fn timerMs(next: i64, owes: bool, updating: bool) i64 {
++        const ms: i64 = if (owes) 0 else next;
++        if (ms < 0) return ms;
++        return if (updating) @max(ms, 100) else ms;
++    }
++
+     /// Lets go of a placed surface's layer (within a sync). A hidden one
+     /// is shown from its image next (`show`), if that has its last frame.
+     fn letGo(ls: *hotty_layers.Layers, name: []const u8, p: *Placed) void {
+@@ -2264,7 +2341,7 @@ pub const Hotty = struct {
          var pending = false;
          for (self.places.items) |*p| {
              const elsewhere = self.placesElsewhere(t, p.*);
@@ -269,15 +357,21 @@ index a0e62299..a836c8a4 100644
 +            p.shown = self.showKept(t, self.layers(), p.*) or self.show(t, p.*);
              if (p.shown) {
                  if (elsewhere) self.moved(p.surface);
-+                // Its layer has no picture yet (`showKept`): the whole
-+                // frame comes with the next paint, to the layer alone.
-+                if (self.layers().blank(p.surface)) {
-+                    if (self.hostReady()) |h| self.redeliver(h, p.surface.ptr);
-+                }
                  continue;
-             }
-             pending = true;
-@@ -2354,6 +2368,102 @@ pub const Hotty = struct {
+@@ -2273,6 +2350,12 @@ pub const Hotty = struct {
+             if (self.hostReady()) |h| self.redeliver(h, p.surface.ptr);
+         }
+         if (pending) _ = self.renderUnlocked(t, true);
++        // A layer with no picture yet (`showKept`): its whole frame comes
++        // with the paint that this output ends in, to the layer alone.
++        // It is asked for then (`askOwed`), not here: a render on this
++        // thread, for a place that waits in this command or a later one
++        // of the same output, would take the frame along.
++        self.noteOwed(self.layers());
+         self.clearPlaces();
+     }
+ 
+@@ -2354,6 +2437,102 @@ pub const Hotty = struct {
          return true;
      }
  
@@ -380,7 +474,80 @@ index a0e62299..a836c8a4 100644
      /// Sets every placement's source rectangle to its window at the cell
      /// size now. A placement keeps the one `display` gave it, in device
      /// pixels, so after a zoom-in it showed only the top left of the new,
-@@ -3549,6 +3659,8 @@ pub const Hotty = struct {
+@@ -2491,6 +2670,7 @@ pub const Hotty = struct {
+         self.syncScreen(t);
+         defer self.schedule(t);
+         if (t.modes.get(.synchronized_output)) return self.unhold();
++        _ = self.askOwed(h);
+         // Nothing left to paint, and no paint under way: the update's
+         // surfaces are in, unless the raster thread still has one.
+         if (!hotty_host_has_dirty(h)) return self.release();
+@@ -2506,6 +2686,8 @@ pub const Hotty = struct {
+         const h = self.host orelse return;
+         self.noteUpdate(false);
+         if (self.paint_thread == null) return;
++        // The frames its places wait for are the update's too.
++        if (!self.painting) _ = self.askOwed(h);
+         // While a paint has the host, the update holds: the paint asks
+         // what it owes when it is done (`release`).
+         if (self.painting or self.updateOwed(h)) self.holdRenderer(true);
+@@ -2741,6 +2923,7 @@ pub const Hotty = struct {
+                 // A batch begun since waits for its own end.
+                 if (t.modes.get(.synchronized_output)) break :paint;
+                 self.nameFrame(h);
++                _ = self.askOwed(h);
+                 if (hotty_host_has_dirty(h)) {
+                     // A worker can wake us again to collect an asynchronous
+                     // render. Only time the paint requested by output.
+@@ -2754,6 +2937,12 @@ pub const Hotty = struct {
+                 const fx = self.effects();
+                 hotty_host_events(h, &fx);
+             }
++            // A place that came while this paint had the host: its
++            // frame is asked for before the hold is looked at, and the
++            // next paint brings it.
++            if (self.host) |h| {
++                if (!t.modes.get(.synchronized_output) and self.askOwed(h)) self.paint_wanted = true;
++            }
+             // The surfaces are in: the renderer shows them, unless an
+             // update that ended still waits for a frame, or output came
+             // during an input's paint.
+@@ -2913,9 +3102,8 @@ pub const Hotty = struct {
+     }
+ 
+     /// Sets the timer for the next frame of an animated image, if one
+-    /// plays and the timer is not already set for then or sooner. While
+-    /// the program holds its output (mode 2026), it looks again in a
+-    /// tenth of a second instead: the end of the batch renders anyway.
++    /// plays and the timer is not already set for then or sooner, and
++    /// for a frame that is still to be asked for (`timerMs`).
+     /// Off the loop's thread (the stream, a key, the pointer) it wakes the
+     /// loop instead, whose `tick` comes back here: kqueue's timer cancel
+     /// edits the loop's timer heap at once, and every backend takes a new
+@@ -2926,13 +3114,12 @@ pub const Hotty = struct {
+         const timer = self.timer orelse return;
+         self.see(t, h);
+         self.stage.moves.store(hotty_host_stage_moves(h), .release);
+-        var ms = hotty_host_next_frame(h);
++        const ms = timerMs(hotty_host_next_frame(h), self.owes, t.modes.get(.synchronized_output));
+         if (ms < 0) return; // nothing plays: a timer set before finds nothing and stops
+         if (self.loop_thread != std.Thread.getCurrentId()) {
+             if (self.wakeup) |*w| w.notify() catch {};
+             return;
+         }
+-        if (t.modes.get(.synchronized_output)) ms = @max(ms, 100);
+         const now = std.Io.Timestamp.now(global.io(), .awake).nanoseconds;
+         const due = now + @as(i96, ms) * std.time.ns_per_ms;
+         if (self.timer_c.state() == .active and self.timer_at <= due) return;
+@@ -2978,6 +3165,7 @@ pub const Hotty = struct {
+         if (self.hostReady()) |h| {
+             self.redeliverAsked(h);
+             self.nameFrame(h);
++            if (!t.modes.get(.synchronized_output)) _ = self.askOwed(h);
+             if (!t.modes.get(.synchronized_output) and hotty_host_has_dirty(h)) self.wantPaint(t, null);
+         }
+         self.schedule(t);
+@@ -3549,6 +3737,8 @@ pub const Hotty = struct {
              {
                  sink.layered = true;
                  if (!full) return;
@@ -389,7 +556,7 @@ index a0e62299..a836c8a4 100644
              }
              self.collect(std.mem.span(surface), w, h, rgba[0 .. stride * h], stride, rects[0..nrects], full) catch
                  log.warn("hotty: surface {s} not updated, out of memory", .{surface});
-@@ -3616,7 +3728,7 @@ pub const Hotty = struct {
+@@ -3616,7 +3806,7 @@ pub const Hotty = struct {
              return true;
          }
  
@@ -398,7 +565,7 @@ index a0e62299..a836c8a4 100644
          const screen = t.screens.get(placed.screen) orelse return true;
          const storage = &screen.kitty_images;
          const img = storage.images.getPtr(placed.image_id) orelse return true;
-@@ -3633,6 +3745,8 @@ pub const Hotty = struct {
+@@ -3633,6 +3823,8 @@ pub const Hotty = struct {
          };
          // The image has the pixels now.
          f.data = &.{};
@@ -407,7 +574,7 @@ index a0e62299..a836c8a4 100644
          return true;
      }
  
-@@ -3749,13 +3863,14 @@ pub const Hotty = struct {
+@@ -3749,13 +3941,14 @@ pub const Hotty = struct {
          // A layer's frame needs no image, only its size when that changes.
          if (self.layers().writeCells(name, w, h, frame, stride, layerRects(rects, nrects), full, sink.cells, sink.mark)) {
              self.layered = true;
@@ -424,7 +591,7 @@ index a0e62299..a836c8a4 100644
          const screen = t.screens.get(placed.screen) orelse return;
          const storage = &screen.kitty_images;
          const img = storage.images.getPtr(placed.image_id) orelse return;
-@@ -3774,7 +3889,10 @@ pub const Hotty = struct {
+@@ -3774,7 +3967,10 @@ pub const Hotty = struct {
              if (self.layers().takeLeft(name, w, h, data, sink.cells)) self.layered = true;
              self.alloc.free(data);
              log.warn("hotty: surface {s} not updated: {}", .{ name, err });
@@ -435,7 +602,7 @@ index a0e62299..a836c8a4 100644
      }
  
      /// Writes each rectangle into the image's pixels, as an `a=f` edit of
-@@ -7610,6 +7728,147 @@ test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
+@@ -7610,6 +7806,279 @@ test "Hotty.show: a surface whose image missed a frame waits for its pixels" {
      }
  }
  
@@ -562,6 +729,138 @@ index a0e62299..a836c8a4 100644
 +    const taken = ls.take(id_base, 0, &changed).?;
 +    defer taken.buffer.release();
 +    try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), taken.buffer.data);
++}
++
++test "Hotty.owes: a placed layer's frame is asked for when its output ends, once, and by the timer after an update that timed out" {
++    const t = std.testing;
++    const alloc = t.allocator;
++    const io = t.io;
++    var term = try terminal.Terminal.init(io, alloc, .{ .cols = 4, .rows = 3 });
++    defer term.deinit(alloc);
++    const s = term.screens.active;
++    const old: [64]u8 = @splat(255);
++    try s.kitty_images.addImage(io, alloc, s, .{ .id = id_base, .width = 4, .height = 4, .format = .rgba, .data = .{ .complete = try alloc.dupe(u8, &old) } });
++
++    var hs: Hotty = .{ .alloc = alloc, .cell_w = 4, .cell_h = 4 };
++    defer hs.placed.deinit(alloc);
++    defer {
++        hs.clearPlaces();
++        hs.places.deinit(alloc);
++    }
++    const win: Window = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
++    try hs.placed.put(alloc, "s", .{ .image_id = id_base, .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .screen = .primary, .row_px = 4, .hidden = true, .behind = true });
++    // A surface that is new: it has no image yet, and its place renders
++    // on the thread that reads the output.
++    try hs.placed.put(alloc, "n", .{ .image_id = id_base + 1, .cols = 1, .rows = 1, .win = win, .z = 1, .created = 1, .screen = .primary, .row_px = 4 });
++    const placed = hs.placed.getPtr("s").?;
++    const place: Hotty.Place = .{ .surface = try alloc.dupeSentinel(u8, "s", 0), .cols = 1, .rows = 1, .win = win, .z = 1, .created = 0, .move_cursor = false };
++    defer alloc.free(place.surface);
++
++    var ls: hotty_layers.Layers = .{};
++    defer ls.deinit();
++    ls.enabled.store(true, .release);
++    var names: std.ArrayListUnmanaged([:0]u8) = .empty;
++    defer names.deinit(alloc);
++    const frame: [64]u8 = @splat(7);
++    const none: [*]const Rect = &[_]Rect{};
++    const C = struct {
++        /// The command that placed `p` ends (`apply`).
++        fn command(h: *Hotty, l: *hotty_layers.Layers, a: Allocator, p: Hotty.Place, shown: bool) !void {
++            var q = p;
++            q.surface = try a.dupeSentinel(u8, p.surface, 0);
++            q.shown = shown;
++            h.places.append(a, q) catch |e| {
++                a.free(q.surface);
++                return e;
++            };
++            h.noteOwed(l);
++            h.clearPlaces();
++        }
++        /// What is asked for now, as `askOwed` asks.
++        fn asked(h: *Hotty, a: Allocator, out: *std.ArrayListUnmanaged([:0]u8)) usize {
++            for (out.items) |z| a.free(z);
++            out.clearRetainingCapacity();
++            h.takeOwed(out);
++            return out.items.len;
++        }
++        /// The surface's whole frame comes, as a paint delivers it.
++        fn paints(l: *hotty_layers.Layers, a: Allocator, px: []const u8, rects: [*]const Rect) bool {
++            var paint: Hotty.Paint = .{ .alloc = a, .sink = .{ .layers = l }, .placing = &.{} };
++            defer paint.deinit();
++            Hotty.Paint.onFrame(&paint.sink, "s", 4, 4, px.ptr, 16, rects, 0, true);
++            return paint.sink.layered;
++        }
++        /// Hidden again: its placement and its layer go.
++        fn hides(h: *Hotty, term_: *terminal.Terminal, l: *hotty_layers.Layers, p: *Placed) void {
++            h.deletePlacement(term_, p.*);
++            p.hidden = true;
++            l.beginSync();
++            Hotty.letGo(l, "s", p);
++            _ = l.endSync();
++        }
++    };
++    defer for (names.items) |z| alloc.free(z);
++
++    // 1. A place that stands alone. Its command asks for nothing: the
++    // layer is clear and its frame is owed. The output's end asks for it,
++    // once, and the paint that follows is the paint thread's.
++    try t.expect(hs.showKept(&term, &ls, place));
++    try C.command(&hs, &ls, alloc, place, true);
++    try t.expect(hs.owes and placed.owes and ls.blank("s"));
++    try t.expectEqual(1, C.asked(&hs, alloc, &names));
++    try t.expectEqualStrings("s", names.items[0]);
++    try t.expect(!hs.owes and !placed.owes);
++    try t.expectEqual(0, C.asked(&hs, alloc, &names));
++    try t.expect(C.paints(&ls, alloc, &frame, none) and !ls.blank("s"));
++    // Placed again while shown, it has its picture and owes nothing.
++    try t.expect(hs.showKept(&term, &ls, place));
++    try C.command(&hs, &ls, alloc, place, true);
++    try t.expect(!hs.owes and !placed.owes);
++
++    // 2. A kept place, and a new surface in a later command of the same
++    // output. The new one's command renders on the reader's thread: by
++    // then nothing is asked for the kept one, so that render has none of
++    // it to paint. The output's end asks for the kept one alone.
++    C.hides(&hs, &term, &ls, placed);
++    try t.expect(hs.showKept(&term, &ls, place));
++    try C.command(&hs, &ls, alloc, place, true);
++    var new = place;
++    new.surface = try alloc.dupeSentinel(u8, "n", 0);
++    defer alloc.free(new.surface);
++    try C.command(&hs, &ls, alloc, new, false);
++    try t.expect(hs.owes and placed.owes and !hs.placed.get("n").?.owes and ls.blank("s"));
++    try t.expectEqual(1, C.asked(&hs, alloc, &names));
++    try t.expectEqualStrings("s", names.items[0]);
++    try t.expect(C.paints(&ls, alloc, &frame, none) and !ls.blank("s"));
++
++    // 3. Placed in an update that the terminal's timeout ends: no end
++    // asks. The timer looks at once, whatever else it waits for (a
++    // caret's blink in half a second, nothing at all), and every tenth of
++    // a second while the update is open. Its tick asks, and then the
++    // timer is the host's again.
++    C.hides(&hs, &term, &ls, placed);
++    try t.expect(hs.showKept(&term, &ls, place));
++    try C.command(&hs, &ls, alloc, place, true);
++    try t.expectEqual(100, Hotty.timerMs(500, hs.owes, true));
++    try t.expectEqual(100, Hotty.timerMs(-1, hs.owes, true));
++    try t.expectEqual(0, Hotty.timerMs(500, hs.owes, false));
++    try t.expectEqual(0, Hotty.timerMs(-1, hs.owes, false));
++    try t.expectEqual(1, C.asked(&hs, alloc, &names));
++    try t.expectEqual(500, Hotty.timerMs(500, hs.owes, false));
++    try t.expectEqual(-1, Hotty.timerMs(-1, hs.owes, false));
++    try t.expectEqual(100, Hotty.timerMs(16, hs.owes, true));
++    try t.expect(C.paints(&ls, alloc, &frame, none) and !ls.blank("s"));
++
++    // 4. Placed and hidden again before it was asked for: nothing is
++    // asked, nothing stays owed, and no layer of it is left to be empty.
++    C.hides(&hs, &term, &ls, placed);
++    try t.expect(hs.showKept(&term, &ls, place));
++    try C.command(&hs, &ls, alloc, place, true);
++    try t.expect(hs.owes and placed.owes);
++    C.hides(&hs, &term, &ls, placed);
++    try t.expectEqual(0, C.asked(&hs, alloc, &names));
++    try t.expect(!hs.owes and !placed.owes and !ls.composited(id_base));
++    try t.expectEqual(-1, Hotty.timerMs(-1, hs.owes, false));
 +}
 +
 +test "Hotty.clearImage: a placed surface that stops being a layer shows none of an image from before its hide" {

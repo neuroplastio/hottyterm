@@ -690,7 +690,7 @@ index 05e0bc9c..eed5a26b 100644
  
  test "a scene waits for the cells it belongs to" {
 diff --git a/src/termio/hotty.zig b/src/termio/hotty.zig
-index a836c8a4..e74d6e4c 100644
+index 2703a838..5f2c3424 100644
 --- a/src/termio/hotty.zig
 +++ b/src/termio/hotty.zig
 @@ -91,6 +91,24 @@ pub fn stageShownAt(s: *Surface, at: u64) void {
@@ -728,7 +728,7 @@ index a836c8a4..e74d6e4c 100644
  /// And which of the terminal's cells are: a view that is to show live cells
  /// keeps its picture until those that the program wrote for it are drawn.
  extern fn hotty_host_cells_mark(h: *Host) u64;
-@@ -3101,6 +3120,9 @@ pub const Hotty = struct {
+@@ -3179,6 +3198,9 @@ pub const Hotty = struct {
      /// the stage by its own grid (`hotty_host_next_frame`). The caller
      /// holds the lock and has the host.
      fn nameFrame(self: *Hotty, h: *Host) void {
@@ -738,7 +738,7 @@ index a836c8a4..e74d6e4c 100644
          // Between moves the call sets the lead of the poses that no name
          // made, and asks for nothing: a move's first poses are then of
          // about the time their frames are shown, and the first name comes
-@@ -3321,7 +3343,14 @@ pub const Hotty = struct {
+@@ -3399,7 +3421,14 @@ pub const Hotty = struct {
                          const stages = std.posix.system.getenv("HOTTY_STAGE_LAYERS");
                          const retain = stages == null or !std.mem.eql(u8, std.mem.span(stages.?), "0");
                          const scenes = retain and set(h, 5, onFeedback);
@@ -754,7 +754,7 @@ index a836c8a4..e74d6e4c 100644
                          if (scenes or (paired and set(h, 3, onFeedback)) or set(h, 2, onFeedback) or set(h, 1, onFeedback)) ls.setWaker(.{ .ctx = self, .f = &wake });
                      }
                  }
-@@ -3336,8 +3365,15 @@ pub const Hotty = struct {
+@@ -3414,8 +3443,15 @@ pub const Hotty = struct {
          self.loops_on = true;
      }
  
